@@ -44,6 +44,7 @@
 #include "core/extension/gdextension_manager.h"
 #include "core/input/input.h"
 #include "core/io/file_access.h"
+#include "core/object/message_queue.h"
 #include "core/os/main_loop.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
@@ -1202,8 +1203,15 @@ static void prepare_guarded_main_loop_finalize() {
 	if (!manager) {
 		return;
 	}
-	// macOS finalizes the main loop before Main::cleanup. Retire ordinary
-	// prepare callbacks here before this earlier strict preflight can seal.
+	// macOS finalizes the main loop before Main::cleanup. Dispatch shutdown
+	// callbacks, flush queued calls, and retire ordinary prepare callbacks here
+	// before this earlier strict preflight can seal.
+	GDExtensionDeviceExit::require_close_success(
+			manager->shutdown(),
+			GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
+	if (MessageQueue::get_singleton()) {
+		MessageQueue::get_singleton()->flush();
+	}
 	GDExtensionDeviceExit::require_close_success(
 			Main::prepare_extensions_for_natural_close(GDExtensionDeviceExit::CloseRoute::SHUTDOWN),
 			GDExtensionDeviceExit::CloseRoute::SHUTDOWN);

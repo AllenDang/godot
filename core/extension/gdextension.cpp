@@ -1063,6 +1063,7 @@ void GDExtension::_register_main_loop_callbacks(GDExtensionClassLibraryPtr p_lib
 	self->startup_callback = p_callbacks->startup_func;
 	self->shutdown_callback = p_callbacks->shutdown_func;
 	self->frame_callback = p_callbacks->frame_func;
+	self->shutdown_callback_dispatched = false;
 	self->main_loop_callback_mask =
 			(self->startup_callback ? (1u << int(MainLoopCallback::STARTUP)) : 0) |
 			(self->shutdown_callback ? (1u << int(MainLoopCallback::SHUTDOWN)) : 0) |
@@ -1156,6 +1157,11 @@ Error GDExtension::open_library(const String &p_path, const Ref<GDExtensionLoade
 	scene_ready_load_error = OK;
 	library_exit_route = GDExtensionDeviceExit::CloseRoute::LAST_REF;
 	library_exit_route_selected = false;
+	startup_callback = nullptr;
+	shutdown_callback = nullptr;
+	frame_callback = nullptr;
+	main_loop_callback_mask = 0;
+	shutdown_callback_dispatched = false;
 	registry.attach(library_exit_ref);
 	{
 		GDExtensionDeviceExit::BootstrapScope scope(std::move(scope_ref), this);
@@ -1171,6 +1177,9 @@ Error GDExtension::open_library(const String &p_path, const Ref<GDExtensionLoade
 	library_opening = false; // Actual entry returned; init-abort cleanup may now close.
 	if (err != OK) {
 		// Errors already logged in initialize(). Retained views keep the actual outcome.
+		startup_callback = shutdown_callback = frame_callback = nullptr;
+		main_loop_callback_mask = 0;
+		shutdown_callback_dispatched = false;
 		GDExtensionDeviceExit::require_close_success(_close_library(GDExtensionDeviceExit::CloseRoute::INIT_ABORT), GDExtensionDeviceExit::CloseRoute::INIT_ABORT);
 		return err;
 	}
@@ -1215,8 +1224,13 @@ Error GDExtension::preflight_exit(GDExtensionDeviceExit::CloseRoute p_route) {
 	// Initialized teardown and main-loop shutdown have no typed issuer in
 	// this build. Refuse them before sealing or touching the image.
 	auto &registry = GDExtensionDeviceExit::Registry::get_singleton();
+	const bool shutdown_required = shutdown_callback && !shutdown_callback_dispatched &&
+			p_route != GDExtensionDeviceExit::CloseRoute::INIT_ABORT &&
+			p_route != GDExtensionDeviceExit::CloseRoute::SETUP_ABORT &&
+			p_route != GDExtensionDeviceExit::CloseRoute::DISPLAY_ABORT &&
+			p_route != GDExtensionDeviceExit::CloseRoute::TEST_CLEANUP;
 	if (registry.guard_qualified(library_exit_ref)) {
-		if (shutdown_callback && !shutdown_callback_dispatched) {
+		if (shutdown_required) {
 			return ERR_UNAVAILABLE;
 		} // Control census not activated.
 		const Error result = registry.guarded_preflight(library_exit_ref, p_route);
@@ -1226,7 +1240,7 @@ Error GDExtension::preflight_exit(GDExtensionDeviceExit::CloseRoute p_route) {
 		}
 		return result;
 	}
-	if (level_initialized >= 0 || shutdown_callback) {
+	if (level_initialized >= 0 || shutdown_required) {
 		return ERR_UNAVAILABLE;
 	}
 	// An active bootstrap/ordinary frame seals normal admission and returns
@@ -1345,6 +1359,10 @@ Error GDExtension::deinitialize_library(InitializationLevel p_level) {
 	ERR_FAIL_COND_V(callback_scope.get_error() != OK, callback_scope.get_error());
 	level_initialized = int32_t(p_level) - 1;
 	initialization.deinitialize(initialization.userdata, GDExtensionInitializationLevel(p_level));
+	if (level_initialized < 0) {
+		startup_callback = shutdown_callback = frame_callback = nullptr;
+		main_loop_callback_mask = 0;
+	}
 	return OK; // Dispatch completion only; not a successful finalization witness.
 }
 

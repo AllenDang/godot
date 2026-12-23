@@ -288,8 +288,21 @@ static Vector3 gravity;
 static Vector3 magnetometer;
 static Vector3 gyroscope;
 
+void cleanup_android_singletons() {
+	unregister_plugins_singletons();
+
+	if (java_class_wrapper) {
+		if (Engine::get_singleton() && Engine::get_singleton()->has_singleton("JavaClassWrapper")) {
+			Engine::get_singleton()->remove_singleton("JavaClassWrapper");
+		}
+		memdelete(java_class_wrapper);
+		java_class_wrapper = nullptr;
+	}
+}
+
 static void _terminate(JNIEnv *env, bool p_restart = false) {
-	if (step.get() == STEP_TERMINATED) {
+	const int previous_step = step.get();
+	if (previous_step == STEP_TERMINATED) {
 		return;
 	}
 
@@ -300,25 +313,34 @@ static void _terminate(JNIEnv *env, bool p_restart = false) {
 #endif
 
 	// lets cleanup
-	// Unregister android plugins
-	unregister_plugins_singletons();
+	if (previous_step <= STEP_SETUP) {
+		// Main::setup2() has not completed, so Main::cleanup() may take the
+		// core-only unwind path without calling OS_Android::finalize().
+		cleanup_android_singletons();
+	}
 
-	if (java_class_wrapper) {
-		memdelete(java_class_wrapper);
-	}
-	if (input_handler) {
-		delete input_handler;
-	}
 	// Whether restarting is handled by 'Main::cleanup()'
 	bool restart_on_cleanup = false;
 	if (os_android) {
 		restart_on_cleanup = os_android->is_restart_on_exit_set();
 		// Defer main_loop_end() into Main::cleanup() -> OS_Android::delete_main_loop()
-		// so guarded GDExtensions can preflight and deinitialize while SceneTree::root
-		// is still alive (matching desktop and iOS shutdown order).
+		// and Android singleton teardown into OS_Android::finalize() so guarded
+		// GDExtensions can preflight and deinitialize while SceneTree::root and
+		// Android plugin singletons are still alive (matching desktop and iOS shutdown order).
 		main_loop_begun.clear_if_set();
 		Main::cleanup();
+	}
+
+	if (Engine::get_singleton()) {
+		cleanup_android_singletons();
+	}
+	if (input_handler) {
+		delete input_handler;
+		input_handler = nullptr;
+	}
+	if (os_android) {
 		delete os_android;
+		os_android = nullptr;
 	}
 	if (godot_io_java) {
 		delete godot_io_java;

@@ -254,10 +254,7 @@ bool OS_LinuxBSD::is_sandboxed() const {
 }
 
 void OS_LinuxBSD::finalize() {
-	if (main_loop) {
-		memdelete(main_loop);
-	}
-	main_loop = nullptr;
+	delete_main_loop();
 
 #ifdef ALSAMIDI_ENABLED
 	driver_alsamidi.close();
@@ -276,6 +273,10 @@ MainLoop *OS_LinuxBSD::get_main_loop() const {
 
 void OS_LinuxBSD::delete_main_loop() {
 	if (main_loop) {
+		if (main_loop_started) {
+			main_loop_started = false;
+			main_loop->finalize();
+		}
 		memdelete(main_loop);
 	}
 	main_loop = nullptr;
@@ -283,6 +284,7 @@ void OS_LinuxBSD::delete_main_loop() {
 
 void OS_LinuxBSD::set_main_loop(MainLoop *p_main_loop) {
 	main_loop = p_main_loop;
+	main_loop_started = false;
 }
 
 String OS_LinuxBSD::get_identifier() const {
@@ -988,6 +990,7 @@ void OS_LinuxBSD::run() {
 	}
 
 	main_loop->initialize();
+	main_loop_started = true;
 
 	//uint64_t last_ticks=get_ticks_usec();
 
@@ -1007,8 +1010,6 @@ void OS_LinuxBSD::run() {
 			break;
 		}
 	}
-
-	main_loop->finalize();
 }
 
 void OS_LinuxBSD::disable_crash_handler() {

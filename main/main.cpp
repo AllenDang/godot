@@ -4369,7 +4369,6 @@ Error Main::setup2(bool p_show_boot_logo) {
 		String rendering_driver = OS::get_singleton()->get_current_rendering_driver_name();
 		display_server = DisplayServer::create(display_driver_idx, rendering_driver, window_mode, window_vsync_mode, window_flags, window_position, window_size, init_screen, context, init_embed_parent_window_id, err);
 		if (err != OK || display_server == nullptr) {
-			GDExtensionDeviceExit::require_close_success(GDExtensionManager::get_singleton()->preflight_exit(GDExtensionDeviceExit::CloseRoute::DISPLAY_ABORT), GDExtensionDeviceExit::CloseRoute::DISPLAY_ABORT);
 			String last_name = DisplayServer::get_create_function_name(display_driver_idx);
 
 			// We can't use this display server, try other ones as fallback.
@@ -4396,6 +4395,7 @@ Error Main::setup2(bool p_show_boot_logo) {
 				memdelete(display_server);
 			}
 
+			GDExtensionDeviceExit::require_close_success(GDExtensionManager::get_singleton()->preflight_exit(GDExtensionDeviceExit::CloseRoute::DISPLAY_ABORT), GDExtensionDeviceExit::CloseRoute::DISPLAY_ABORT);
 			GDExtensionDeviceExit::require_close_success(GDExtensionManager::get_singleton()->deinitialize_extensions(GDExtension::INITIALIZATION_LEVEL_SERVERS), GDExtensionDeviceExit::CloseRoute::DISPLAY_ABORT);
 			uninitialize_modules(MODULE_INITIALIZATION_LEVEL_SERVERS);
 			unregister_server_types();
@@ -6277,6 +6277,10 @@ void Main::cleanup(bool p_force) {
 		if (!GDExtensionManager::get_singleton()->scene_materialization_seam_has_been_reached() && !OS::get_singleton()->get_main_loop()) {
 			GDExtensionDeviceExit::require_close_success(GDExtensionManager::get_singleton()->cancel_pending_scene_ready_for_start_abort(GDExtensionDeviceExit::CloseRoute::SHUTDOWN), GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
 		}
+		GDExtensionDeviceExit::require_close_success(GDExtensionManager::get_singleton()->shutdown(), GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
+		if (message_queue) {
+			message_queue->flush();
+		}
 		GDExtensionDeviceExit::require_close_success(prepare_extensions_for_natural_close(GDExtensionDeviceExit::CloseRoute::SHUTDOWN), GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
 		GDExtensionDeviceExit::require_close_success(GDExtensionManager::get_singleton()->preflight_exit(GDExtensionDeviceExit::CloseRoute::SHUTDOWN), GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
 	}
@@ -6289,8 +6293,6 @@ void Main::cleanup(bool p_force) {
 		input->flush_frame_parsed_events();
 	}
 #endif
-
-	GDExtensionDeviceExit::require_close_success(GDExtensionManager::get_singleton()->shutdown(), GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
 
 	for (int i = 0; i < TextServerManager::get_singleton()->get_interface_count(); i++) {
 		TextServerManager::get_singleton()->get_interface(i)->cleanup();

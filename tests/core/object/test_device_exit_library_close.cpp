@@ -488,4 +488,97 @@ TEST_CASE("device_exit::library-close/manager-real-dynamic-close-fact") {
 	CHECK(DirAccess::remove_absolute(path) == OK);
 }
 
+static int unguarded_shutdown_calls = 0;
+static int unguarded_deinit_calls = 0;
+
+static void unguarded_shutdown_cb() {
+	unguarded_shutdown_calls++;
+}
+
+static void unguarded_deinit_level(void *, GDExtensionInitializationLevel) {
+	unguarded_deinit_calls++;
+}
+
+static GDExtensionBool unguarded_shutdown_entry(GDExtensionInterfaceGetProcAddress p_get, GDExtensionClassLibraryPtr p_library, GDExtensionInitialization *r_init) {
+	*r_init = {};
+	r_init->initialize = no_op_level;
+	r_init->deinitialize = unguarded_deinit_level;
+	auto register_callbacks = (GDExtensionInterfaceRegisterMainLoopCallbacks)p_get("register_main_loop_callbacks");
+	if (!register_callbacks) {
+		return false;
+	}
+	GDExtensionMainLoopCallbacks callbacks = {};
+	callbacks.shutdown_func = unguarded_shutdown_cb;
+	register_callbacks(p_library, &callbacks);
+	return true;
+}
+
+static GDExtensionBool unguarded_init_abort_with_shutdown_entry(GDExtensionInterfaceGetProcAddress p_get, GDExtensionClassLibraryPtr p_library, GDExtensionInitialization *r_init) {
+	*r_init = {};
+	auto register_callbacks = (GDExtensionInterfaceRegisterMainLoopCallbacks)p_get("register_main_loop_callbacks");
+	if (register_callbacks) {
+		GDExtensionMainLoopCallbacks callbacks = {};
+		callbacks.shutdown_func = unguarded_shutdown_cb;
+		register_callbacks(p_library, &callbacks);
+	}
+	return false;
+}
+
+TEST_CASE("device_exit::library-close/unguarded-shutdown-callback-and-init-abort") {
+	unguarded_shutdown_calls = 0;
+	unguarded_deinit_calls = 0;
+
+	// Init-abort after registering shutdown_callback must close cleanly without ERR_UNAVAILABLE.
+	{
+		Ref<GDExtensionFunctionLoader> abort_loader;
+		abort_loader.instantiate();
+		abort_loader->set_initialization_function(unguarded_init_abort_with_shutdown_entry);
+		Ref<GDExtension> abort_ext;
+		abort_ext.instantiate();
+		ERR_PRINT_OFF;
+		const Error abort_err = abort_ext->open_library("libgodot://unguarded-init-abort-shutdown", abort_loader);
+		ERR_PRINT_ON;
+		CHECK_NE(abort_err, OK);
+		CHECK_FALSE(abort_ext->is_library_open());
+		CHECK_EQ(unguarded_shutdown_calls, 0);
+	}
+
+	// Normal CORE deinit clears stale shutdown_callback so explicit/last-ref close succeeds.
+	{
+		Ref<GDExtensionFunctionLoader> loader;
+		loader.instantiate();
+		loader->set_initialization_function(unguarded_shutdown_entry);
+		Ref<GDExtension> extension;
+		extension.instantiate();
+		REQUIRE_EQ(extension->open_library("libgodot://unguarded-shutdown-close", loader), OK);
+		REQUIRE_EQ(extension->initialize_library(GDExtension::INITIALIZATION_LEVEL_CORE), OK);
+		CHECK_EQ(extension->preflight_exit(GDExtensionDeviceExit::CloseRoute::EXPLICIT), ERR_UNAVAILABLE);
+		REQUIRE_EQ(extension->deinitialize_library(GDExtension::INITIALIZATION_LEVEL_CORE), OK);
+		CHECK_EQ(extension->close_library(), OK);
+		CHECK_FALSE(extension->is_library_open());
+		CHECK_EQ(unguarded_deinit_calls, 1);
+	}
+}
+
+TEST_CASE("device_exit::library-close/unguarded-manager-unload-initialized") {
+	unguarded_shutdown_calls = 0;
+	unguarded_deinit_calls = 0;
+
+	GDExtensionManager *manager = GDExtensionManager::get_singleton();
+	REQUIRE(manager != nullptr);
+	const String path = "libgodot://unguarded-manager-unload";
+	Ref<GDExtensionFunctionLoader> loader;
+	loader.instantiate();
+	loader->set_initialization_function(unguarded_shutdown_entry);
+
+	REQUIRE_EQ(manager->load_extension_with_loader(path, loader), GDExtensionManager::LOAD_STATUS_OK);
+	Ref<GDExtension> extension = manager->get_extension(path);
+	REQUIRE(extension.is_valid());
+	CHECK_EQ(manager->unload_extension(path), GDExtensionManager::LOAD_STATUS_OK);
+	CHECK_FALSE(manager->is_extension_loaded(path));
+	CHECK_FALSE(extension->is_library_open());
+	CHECK_EQ(unguarded_shutdown_calls, 1);
+	CHECK_GE(unguarded_deinit_calls, 1);
+}
+
 } //namespace TestDeviceExitLibraryClose

@@ -97,6 +97,7 @@ class OS_Windows : public OS {
 
 	HINSTANCE hInstance;
 	MainLoop *main_loop = nullptr;
+	bool main_loop_started = false;
 
 #ifdef WASAPI_ENABLED
 	AudioDriverWASAPI driver_wasapi;

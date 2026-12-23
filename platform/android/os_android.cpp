@@ -34,6 +34,7 @@
 #include "display_server_android.h"
 #include "file_access_filesystem_jandroid.h"
 #include "java_godot_io_wrapper.h"
+#include "java_godot_lib_jni.h"
 #include "java_godot_wrapper.h"
 #include "net_socket_android.h"
 
@@ -162,6 +163,7 @@ void OS_Android::delete_main_loop() {
 }
 
 void OS_Android::finalize() {
+	cleanup_android_singletons();
 }
 
 OS_Android *OS_Android::get_singleton() {

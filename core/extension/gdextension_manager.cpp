@@ -119,7 +119,7 @@ GDExtensionManager::LoadStatus GDExtensionManager::_unload_extension_internal(co
 	emit_signal("extension_unloading", p_extension);
 #endif
 
-	if (!shutdown_callback_called) {
+	if (!shutdown_callback_called && !p_extension->is_shutdown_callback_dispatched()) {
 		// Extension is unloading before the shutdown callback has been called,
 		// which means the engine hasn't shutdown yet but we want to make sure
 		// to call the shutdown callback so it doesn't miss it.
@@ -213,7 +213,7 @@ GDExtensionManager::LoadStatus GDExtensionManager::reload_extension(const String
 
 	LoadStatus status;
 
-	if (extension->is_library_open() && extension->preflight_exit(GDExtensionDeviceExit::CloseRoute::RELOAD) != OK) {
+	if (extension->is_library_open() && extension->loader.is_valid() && extension->loader->get_device_exit_guard_version() == 1 && extension->preflight_exit(GDExtensionDeviceExit::CloseRoute::RELOAD) != OK) {
 		return LOAD_STATUS_FAILED;
 	}
 	extension->prepare_reload();
@@ -269,7 +269,7 @@ GDExtensionManager::LoadStatus GDExtensionManager::unload_extension(const String
 	if (!shutdown_callback_called && !extension->is_shutdown_callback_dispatched()) {
 		extension->_call_main_loop_callback(GDExtension::MainLoopCallback::SHUTDOWN);
 	}
-	if (extension->preflight_exit(GDExtensionDeviceExit::CloseRoute::LAST_REF) != OK) {
+	if (extension->loader.is_valid() && extension->loader->get_device_exit_guard_version() == 1 && extension->preflight_exit(GDExtensionDeviceExit::CloseRoute::LAST_REF) != OK) {
 		return LOAD_STATUS_FAILED;
 	}
 	LoadStatus status = _unload_extension_internal(extension);
@@ -707,15 +707,20 @@ void GDExtensionManager::startup() {
 }
 
 Error GDExtensionManager::shutdown() {
-	const Error preflight = preflight_exit(GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
-	if (preflight != OK) {
-		return preflight;
+	if (shutdown_callback_called) {
+		return OK;
 	}
 	shutdown_callback_called = true;
 
+	// A shutdown callback may load or unload extensions; snapshot strong refs.
+	Vector<Ref<GDExtension>> extensions;
 	for (const KeyValue<String, Ref<GDExtension>> &E : gdextension_map) {
-		const Ref<GDExtension> &extension = E.value;
-		extension->_call_main_loop_callback(GDExtension::MainLoopCallback::SHUTDOWN);
+		extensions.push_back(E.value);
+	}
+	for (const Ref<GDExtension> &extension : extensions) {
+		if (!extension->is_shutdown_callback_dispatched()) {
+			extension->_call_main_loop_callback(GDExtension::MainLoopCallback::SHUTDOWN);
+		}
 	}
 	return OK;
 }
