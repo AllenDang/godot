@@ -36,10 +36,8 @@
 // threads never create GDExtension BindingLifetime entries.
 
 #ifndef __cplusplus
-#include <stddef.h>
 #include <stdint.h>
 #else
-#include <cstddef>
 #include <cstdint>
 
 extern "C" {
