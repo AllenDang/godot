@@ -1417,6 +1417,7 @@ void RenderAngeUnified::_render_shadow_process() {
 	if (scene_state.shadow_passes.is_empty()) {
 		return;
 	}
+	_ensure_3d_resources();
 	const RendererRD::MaterialStorage::Samplers &default_samplers = RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default();
 	RenderPassUsetKey base_key;
 	_build_base_render_pass_uset_key(base_key, scene_shader.default_shader_rd, RENDER_LIST_SECONDARY, nullptr, false, RID(), default_samplers, false, 0u, false);

@@ -196,6 +196,9 @@ RID upload(const Vector<uint8_t> &bytes, RD::DataFormat format, int width, int h
 } // namespace
 
 void WaterTexturesLut::initialize() {
+	if (detail_atlas.is_valid()) {
+		return;
+	}
 	Vector<uint8_t> bytes;
 	bytes.resize(512 * 512 * 4);
 	bake_detail(bytes.ptrw());
@@ -212,8 +215,13 @@ void WaterTexturesLut::initialize() {
 
 void WaterTexturesLut::free() {
 	for (RID texture : { detail_atlas, rain_flipbook, breaker_lut }) {
-		RD::get_singleton()->free_rid(texture);
+		if (texture.is_valid()) {
+			RD::get_singleton()->free_rid(texture);
+		}
 	}
+	detail_atlas = RID();
+	rain_flipbook = RID();
+	breaker_lut = RID();
 }
 
 } // namespace RendererSceneRenderImplementation

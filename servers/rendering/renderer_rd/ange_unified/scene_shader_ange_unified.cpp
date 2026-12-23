@@ -687,7 +687,12 @@ void SceneShaderAngeUnified::ShaderData::_clear_vertex_input_mask_cache() {
 RID SceneShaderAngeUnified::ShaderData::get_shader_variant(ShaderVersion p_shader_version, bool p_ubershader) const {
 	if (version.is_valid()) {
 		ERR_FAIL_NULL_V(SceneShaderAngeUnified::singleton, RID());
-		return SceneShaderAngeUnified::singleton->shader.version_get_shader(version, p_shader_version + (SceneShaderAngeUnified::singleton->use_fp16 ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0));
+		const int variant_id = p_shader_version + (SceneShaderAngeUnified::singleton->use_fp16 ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
+		const int group = SceneShaderAngeUnified::singleton->shader.get_variant_to_group(variant_id);
+		if (!SceneShaderAngeUnified::singleton->shader.is_group_enabled(group)) {
+			SceneShaderAngeUnified::singleton->shader.version_enable_group(version, group);
+		}
+		return SceneShaderAngeUnified::singleton->shader.version_get_shader(version, variant_id);
 	}
 	return RID();
 }
@@ -821,7 +826,7 @@ SceneShaderAngeUnified::SceneShaderAngeUnified() {
 	singleton = this;
 }
 
-void SceneShaderAngeUnified::init(const String p_defines) {
+void SceneShaderAngeUnified::init(const String p_defines, bool p_disable_ubershaders) {
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 
 	// XR may supply an external depth image without input attachment usage.
@@ -854,10 +859,19 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		for (uint32_t fp16 = 0; fp16 < 2; fp16++) {
 			for (uint32_t ubershader = 0; ubershader < 2; ubershader++) {
 				String base_define = fp16 ? "\n#define EXPLICIT_FP16\n" : "";
-				int shader_group = fp16 ? SHADER_GROUP_FP16 : SHADER_GROUP_FP32;
+				const int core_group = fp16 ? (ubershader ? SHADER_GROUP_FP16_UBERSHADER : SHADER_GROUP_FP16) : (ubershader ? SHADER_GROUP_FP32_UBERSHADER : SHADER_GROUP_FP32);
+				const int lightmap_group = fp16 ? SHADER_GROUP_LIGHTMAP_FP16 : SHADER_GROUP_LIGHTMAP_FP32;
+				const int shadow_dp_group = fp16 ? SHADER_GROUP_SHADOW_DP_FP16 : SHADER_GROUP_SHADOW_DP_FP32;
+				const int depth_material_group = fp16 ? SHADER_GROUP_DEPTH_MATERIAL_FP16 : SHADER_GROUP_DEPTH_MATERIAL_FP32;
+				const int rsm_group = fp16 ? SHADER_GROUP_RSM_FP16 : SHADER_GROUP_RSM_FP32;
+				const int voxel_group = fp16 ? SHADER_GROUP_VOXEL_FP16 : SHADER_GROUP_VOXEL_FP32;
+				const int compact_group = fp16 ? SHADER_GROUP_COMPACT_FP16 : SHADER_GROUP_COMPACT_FP32;
+				const int motion_vectors_group = fp16 ? SHADER_GROUP_MOTION_VECTORS_FP16 : SHADER_GROUP_MOTION_VECTORS_FP32;
+				const int reactive_group = fp16 ? SHADER_GROUP_REACTIVE_FP16 : SHADER_GROUP_REACTIVE_FP32;
+				const int translucency_group = fp16 ? SHADER_GROUP_TRANSLUCENCY_FP16 : SHADER_GROUP_TRANSLUCENCY_FP32;
 				const int fog_group = fp16 ? SHADER_GROUP_FOG_FP16 : SHADER_GROUP_FOG_FP32;
 				const int fog_group_multiview = fp16 ? SHADER_GROUP_FOG_FP16_MULTIVIEW : SHADER_GROUP_FOG_FP32_MULTIVIEW;
-				int shader_group_multiview = fp16 ? SHADER_GROUP_FP16_MULTIVIEW : SHADER_GROUP_FP32_MULTIVIEW;
+				const int shader_group_multiview = fp16 ? SHADER_GROUP_FP16_MULTIVIEW : SHADER_GROUP_FP32_MULTIVIEW;
 				base_define += ubershader ? "\n#define UBERSHADER\n" : "";
 
 				String gbuf_define = base_define + "\n#define MODE_GBUFFER\n";
@@ -865,16 +879,16 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 					gbuf_define += "#define HAS_GBUF_DEPTH_OUT\n";
 				}
 
-				bool default_enabled = (uint32_t(use_fp16) == fp16);
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, gbuf_define, default_enabled)); // SHADER_VERSION_GBUFFER_PASS
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "", default_enabled)); // SHADER_VERSION_COLOR_PASS
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define USE_LIGHTMAP\n", default_enabled)); // SHADER_VERSION_LIGHTMAP_COLOR_PASS
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", default_enabled)); // SHADER_VERSION_SHADOW_PASS
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_DUAL_PARABOLOID\n#define SHADOW_PASS\n", default_enabled)); // SHADER_VERSION_SHADOW_PASS_DP
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_MATERIAL\n", default_enabled)); // SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RSM\n", default_enabled)); // SHADER_VERSION_RSM_PASS
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RSM\n#define MODE_VOXEL_CAPTURE\n", default_enabled));
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_MOTION_VECTORS\n", default_enabled)); // SHADER_VERSION_MOTION_VECTORS
+				const bool core_default_enabled = !ubershader && (uint32_t(use_fp16) == fp16);
+				shader_versions.push_back(ShaderRD::VariantDefine(core_group, gbuf_define, core_default_enabled)); // SHADER_VERSION_GBUFFER_PASS
+				shader_versions.push_back(ShaderRD::VariantDefine(core_group, base_define + "", core_default_enabled)); // SHADER_VERSION_COLOR_PASS
+				shader_versions.push_back(ShaderRD::VariantDefine(lightmap_group, base_define + "\n#define USE_LIGHTMAP\n", false)); // SHADER_VERSION_LIGHTMAP_COLOR_PASS
+				shader_versions.push_back(ShaderRD::VariantDefine(core_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", core_default_enabled)); // SHADER_VERSION_SHADOW_PASS
+				shader_versions.push_back(ShaderRD::VariantDefine(shadow_dp_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_DUAL_PARABOLOID\n#define SHADOW_PASS\n", false)); // SHADER_VERSION_SHADOW_PASS_DP
+				shader_versions.push_back(ShaderRD::VariantDefine(depth_material_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_MATERIAL\n", false)); // SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL
+				shader_versions.push_back(ShaderRD::VariantDefine(rsm_group, base_define + "\n#define MODE_RSM\n", false)); // SHADER_VERSION_RSM_PASS
+				shader_versions.push_back(ShaderRD::VariantDefine(voxel_group, base_define + "\n#define MODE_RSM\n#define MODE_VOXEL_CAPTURE\n", false)); // SHADER_VERSION_VOXEL_PASS
+				shader_versions.push_back(ShaderRD::VariantDefine(motion_vectors_group, base_define + "\n#define MODE_RENDER_MOTION_VECTORS\n", false)); // SHADER_VERSION_MOTION_VECTORS
 
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, gbuf_define + "\n#define USE_MULTIVIEW\n", false)); // SHADER_VERSION_GBUFFER_PASS_MULTIVIEW
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n", false)); // SHADER_VERSION_COLOR_PASS_MULTIVIEW
@@ -887,16 +901,16 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, gbuf_define + "\n#define DEFER_GBUFFER_FOG\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define USE_LIGHTMAP\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RSM\n#define MODE_COMPACT\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(compact_group, base_define + "\n#define MODE_RSM\n#define MODE_COMPACT\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define MODE_RSM\n#define MODE_COMPACT\n#define USE_MULTIVIEW\n", false));
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define WRITE_REACTIVE\n", default_enabled));
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(reactive_group, base_define + "\n#define WRITE_REACTIVE\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(reactive_group, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define WRITE_REACTIVE\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n#define USE_MULTIVIEW\n", false));
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define WRITE_REACTIVE\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(reactive_group, base_define + "\n#define WRITE_REACTIVE\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define WRITE_REACTIVE\n#define USE_MULTIVIEW\n", false));
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define SEPARATE_TRANSLUCENCY\n", default_enabled));
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_LIGHTMAP\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(translucency_group, base_define + "\n#define SEPARATE_TRANSLUCENCY\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(translucency_group, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_LIGHTMAP\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_LIGHTMAP\n#define USE_MULTIVIEW\n", false));
 				const int water_group = fp16 ? SHADER_GROUP_WATER_FP16 : SHADER_GROUP_WATER_FP32;
@@ -929,6 +943,15 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(RenderAngeUnified::RENDER_PASS_UNIFORM_SET, 0));
 		dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(RenderAngeUnified::RENDER_PASS_UNIFORM_SET, 1));
 		shader.initialize(shader_versions, p_defines, immutable_samplers, dynamic_buffers);
+
+		if (p_disable_ubershaders) {
+			for (uint32_t fp16 = 0; fp16 < 2; fp16++) {
+				const int base_idx = int(fp16 * SHADER_VERSION_MAX * 2 + SHADER_VERSION_MAX);
+				for (int v = 0; v < SHADER_VERSION_MAX; v++) {
+					shader.set_variant_enabled(base_idx + v, false);
+				}
+			}
+		}
 
 		if (RendererCompositorRD::get_singleton()->is_xr_enabled()) {
 			enable_multiview_shader_group();
@@ -1186,11 +1209,17 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 
 		compiler.initialize(actions);
 	}
+}
 
-	{
-		default_shader = material_storage->shader_allocate();
-		material_storage->shader_initialize(default_shader);
-		material_storage->shader_set_code(default_shader, R"(
+void SceneShaderAngeUnified::ensure_default_material() {
+	if (default_shader_rd.is_valid()) {
+		return;
+	}
+	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+
+	default_shader = material_storage->shader_allocate();
+	material_storage->shader_initialize(default_shader);
+	material_storage->shader_set_code(default_shader, R"(
 shader_type spatial;
 
 void vertex() {
@@ -1203,21 +1232,36 @@ void fragment() {
 	METALLIC = 0.2;
 }
 )");
-		default_material = material_storage->material_allocate();
-		material_storage->material_initialize(default_material);
-		material_storage->material_set_shader(default_material, default_shader);
+	default_material = material_storage->material_allocate();
+	material_storage->material_initialize(default_material);
+	material_storage->material_set_shader(default_material, default_shader);
 
-		MaterialData *md = static_cast<MaterialData *>(material_storage->material_get_data(default_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
-		default_shader_rd = shader.version_get_shader(md->shader_data->version, (use_fp16 ? SHADER_VERSION_MAX * 2 : 0) + SHADER_VERSION_GBUFFER_PASS);
+	MaterialData *md = static_cast<MaterialData *>(material_storage->material_get_data(default_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
+	default_shader_rd = shader.version_get_shader(md->shader_data->version, (use_fp16 ? SHADER_VERSION_MAX * 2 : 0) + SHADER_VERSION_GBUFFER_PASS);
 
-		default_material_shader_ptr = md->shader_data;
-		default_material_uniform_set = md->uniform_set;
+	default_material_shader_ptr = md->shader_data;
+	default_material_uniform_set = md->uniform_set;
+
+	default_vec4_xform_buffer = RD::get_singleton()->storage_buffer_create(256);
+	Vector<RD::Uniform> uniforms;
+	RD::Uniform u;
+	u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+	u.append_id(default_vec4_xform_buffer);
+	u.binding = 0;
+	uniforms.push_back(u);
+
+	default_vec4_xform_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, default_shader_rd, RenderAngeUnified::TRANSFORMS_UNIFORM_SET);
+}
+
+void SceneShaderAngeUnified::ensure_overdraw_material() {
+	if (overdraw_material.is_valid()) {
+		return;
 	}
+	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 
-	{
-		overdraw_material_shader = material_storage->shader_allocate();
-		material_storage->shader_initialize(overdraw_material_shader);
-		material_storage->shader_set_code(overdraw_material_shader, R"(
+	overdraw_material_shader = material_storage->shader_allocate();
+	material_storage->shader_initialize(overdraw_material_shader);
+	material_storage->shader_set_code(overdraw_material_shader, R"(
 shader_type spatial;
 render_mode blend_add, unshaded, fog_disabled;
 
@@ -1226,19 +1270,24 @@ void fragment() {
 	ALPHA = 0.1;
 }
 )");
-		overdraw_material = material_storage->material_allocate();
-		material_storage->material_initialize(overdraw_material);
-		material_storage->material_set_shader(overdraw_material, overdraw_material_shader);
+	overdraw_material = material_storage->material_allocate();
+	material_storage->material_initialize(overdraw_material);
+	material_storage->material_set_shader(overdraw_material, overdraw_material_shader);
 
-		MaterialData *md = static_cast<MaterialData *>(material_storage->material_get_data(overdraw_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
-		overdraw_material_shader_ptr = md->shader_data;
-		overdraw_material_uniform_set = md->uniform_set;
+	MaterialData *md = static_cast<MaterialData *>(material_storage->material_get_data(overdraw_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
+	overdraw_material_shader_ptr = md->shader_data;
+	overdraw_material_uniform_set = md->uniform_set;
+}
+
+void SceneShaderAngeUnified::ensure_debug_shadow_splits_material() {
+	if (debug_shadow_splits_material.is_valid()) {
+		return;
 	}
+	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 
-	{
-		debug_shadow_splits_material_shader = material_storage->shader_allocate();
-		material_storage->shader_initialize(debug_shadow_splits_material_shader);
-		material_storage->shader_set_code(debug_shadow_splits_material_shader, R"(
+	debug_shadow_splits_material_shader = material_storage->shader_allocate();
+	material_storage->shader_initialize(debug_shadow_splits_material_shader);
+	material_storage->shader_set_code(debug_shadow_splits_material_shader, R"(
 shader_type spatial;
 render_mode debug_shadow_splits, fog_disabled;
 
@@ -1246,26 +1295,13 @@ void fragment() {
 	ALBEDO = vec3(1.0, 1.0, 1.0);
 }
 )");
-		debug_shadow_splits_material = material_storage->material_allocate();
-		material_storage->material_initialize(debug_shadow_splits_material);
-		material_storage->material_set_shader(debug_shadow_splits_material, debug_shadow_splits_material_shader);
+	debug_shadow_splits_material = material_storage->material_allocate();
+	material_storage->material_initialize(debug_shadow_splits_material);
+	material_storage->material_set_shader(debug_shadow_splits_material, debug_shadow_splits_material_shader);
 
-		MaterialData *md = static_cast<MaterialData *>(material_storage->material_get_data(debug_shadow_splits_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
-		debug_shadow_splits_material_shader_ptr = md->shader_data;
-		debug_shadow_splits_material_uniform_set = md->uniform_set;
-	}
-
-	{
-		default_vec4_xform_buffer = RD::get_singleton()->storage_buffer_create(256);
-		Vector<RD::Uniform> uniforms;
-		RD::Uniform u;
-		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-		u.append_id(default_vec4_xform_buffer);
-		u.binding = 0;
-		uniforms.push_back(u);
-
-		default_vec4_xform_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, default_shader_rd, RenderAngeUnified::TRANSFORMS_UNIFORM_SET);
-	}
+	MaterialData *md = static_cast<MaterialData *>(material_storage->material_get_data(debug_shadow_splits_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
+	debug_shadow_splits_material_shader_ptr = md->shader_data;
+	debug_shadow_splits_material_uniform_set = md->uniform_set;
 }
 
 void SceneShaderAngeUnified::set_default_specialization(const ShaderSpecialization &p_specialization) {
@@ -1325,11 +1361,23 @@ SceneShaderAngeUnified::~SceneShaderAngeUnified() {
 		RD::get_singleton()->free_rid(shadow_sampler);
 	}
 
-	material_storage->shader_free(overdraw_material_shader);
-	material_storage->shader_free(default_shader);
-	material_storage->shader_free(debug_shadow_splits_material_shader);
+	if (overdraw_material_shader.is_valid()) {
+		material_storage->shader_free(overdraw_material_shader);
+	}
+	if (default_shader.is_valid()) {
+		material_storage->shader_free(default_shader);
+	}
+	if (debug_shadow_splits_material_shader.is_valid()) {
+		material_storage->shader_free(debug_shadow_splits_material_shader);
+	}
 
-	material_storage->material_free(overdraw_material);
-	material_storage->material_free(default_material);
-	material_storage->material_free(debug_shadow_splits_material);
+	if (overdraw_material.is_valid()) {
+		material_storage->material_free(overdraw_material);
+	}
+	if (default_material.is_valid()) {
+		material_storage->material_free(default_material);
+	}
+	if (debug_shadow_splits_material.is_valid()) {
+		material_storage->material_free(debug_shadow_splits_material);
+	}
 }

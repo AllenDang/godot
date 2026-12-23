@@ -1099,6 +1099,7 @@ static void dispatch_air_jobs(const HalfResAirJob (&jobs)[3]) {
 }
 
 void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
+	_ensure_3d_resources();
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -1291,6 +1292,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	bool use_reflection_cubemap = false;
 
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW) {
+		scene_shader.ensure_overdraw_material();
 		clear_color = Color(0, 0, 0, 1);
 	} else if (is_environment(p_render_data->environment)) {
 		RSE::EnvironmentAmbientSource ambient_source = environment_get_ambient_source(p_render_data->environment);
@@ -1723,11 +1725,21 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		water_early_z = water_pyramid && (float_depth || format == RD::DATA_FORMAT_D24_UNORM_S8_UINT) &&
 				(copy_water_depth || (!scene_state.has_custom_gbuffer_depth && !ce_has_pre_transparent));
 		if (water_early_z || water_subpass_early_z) {
-			scene_shader.shader.enable_group(scene_shader.use_fp16 ? SceneShaderAngeUnified::SHADER_GROUP_WATER_EARLY_Z_FP16 : SceneShaderAngeUnified::SHADER_GROUP_WATER_EARLY_Z_FP32);
+			const int early_group = scene_shader.use_fp16 ? SceneShaderAngeUnified::SHADER_GROUP_WATER_EARLY_Z_FP16 : SceneShaderAngeUnified::SHADER_GROUP_WATER_EARLY_Z_FP32;
+			for (uint32_t i = 0; i < water_count; i++) {
+				if (alpha_elements[i]->shader->version.is_valid()) {
+					scene_shader.shader.version_enable_group(alpha_elements[i]->shader->version, early_group);
+				}
+			}
 		}
 	}
 	if (fused_water_layout || water_pyramid || (camera_in_water && water_count && !is_multiview)) {
-		scene_shader.shader.enable_group(scene_shader.use_fp16 ? SceneShaderAngeUnified::SHADER_GROUP_WATER_FP16 : SceneShaderAngeUnified::SHADER_GROUP_WATER_FP32);
+		const int water_group = scene_shader.use_fp16 ? SceneShaderAngeUnified::SHADER_GROUP_WATER_FP16 : SceneShaderAngeUnified::SHADER_GROUP_WATER_FP32;
+		for (uint32_t i = 0; i < water_count; i++) {
+			if (alpha_elements[i]->shader->version.is_valid()) {
+				scene_shader.shader.version_enable_group(alpha_elements[i]->shader->version, water_group);
+			}
+		}
 	}
 	const bool flora_has_velocity = use_flora_tile_vis && motion_vectors_required && !has_override_velocity;
 	// A transient attachment cannot provide history, cross-pass transparency, post-AA,
@@ -3067,6 +3079,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 }
 
 void RenderAngeUnified::_render_material(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region, float p_exposure_normalization) {
+	_ensure_3d_resources();
 	_update_render_base_uniform_set();
 
 	RenderSceneDataRD scene_data;
@@ -3099,6 +3112,7 @@ void RenderAngeUnified::_render_material(const Transform3D &p_cam_transform, con
 }
 
 void RenderAngeUnified::_render_uv2(const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region) {
+	_ensure_3d_resources();
 	_update_render_base_uniform_set();
 
 	RenderSceneDataRD scene_data;
@@ -3139,6 +3153,7 @@ void RenderAngeUnified::_render_sdfgi(Ref<RenderSceneBuffersRD> p_render_buffers
 }
 
 void RenderAngeUnified::_render_particle_collider_heightfield(RID p_fb, const Transform3D &p_cam_transform, const Projection &p_cam_projection, const PagedArray<RenderGeometryInstance *> &p_instances) {
+	_ensure_3d_resources();
 	_update_render_base_uniform_set();
 
 	RenderSceneDataRD scene_data;
@@ -3204,7 +3219,7 @@ void RenderAngeUnified::enable_features(BitField<FeatureBits> p_feature_bits) {
 	if (p_feature_bits.has_flag(FEATURE_MULTIVIEW_BIT)) {
 		scene_shader.enable_multiview_shader_group();
 	}
-	if (p_feature_bits.has_flag(FEATURE_VRS_BIT)) {
+	if (p_feature_bits.has_flag(FEATURE_VRS_BIT) && is_dynamic_gi_supported()) {
 		gi.enable_vrs_shader_group();
 	}
 }
@@ -3326,13 +3341,48 @@ RenderAngeUnified::RenderAngeUnified() {
 	}
 #endif
 
-	// Initialize unified lighting & GI GPU subsystems:
-	kulla_conty_lut.initialize();
 	// The full depth interval forces the original PCSS path until the map is ready.
 	RD::TextureFormat neutral_bounds;
 	neutral_bounds.format = RD::DATA_FORMAT_R8G8_UNORM;
 	neutral_bounds.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
 	shadow_tiles.fallback = RD::get_singleton()->texture_create(neutral_bounds, RD::TextureView(), { Vector<uint8_t>{ 0, 255 } });
+
+	// Defer heavy 3D LUT bakes, Z-bin buffers, default 3D material compilation,
+	// and TileLightingPassShaderRD initialization until the first 3D scene/geometry use.
+	hybrid_gi.initialize();
+	driver_quirks.detect(RD::get_singleton());
+	world_voxels.initialize(is_using_radiance_octmap_array());
+
+	Vector<uint8_t> ubo_zero;
+	ubo_zero.resize(sizeof(AngeUnifiedParamsUBO));
+	memset(ubo_zero.ptrw(), 0, ubo_zero.size());
+	unified_params_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(AngeUnifiedParamsUBO), ubo_zero);
+
+	if (use_dual_src_tile_fog) {
+		defines += "\n#define ANGE_DUAL_SRC_TILE_FOG\n";
+	}
+	scene_shader.init(defines, disable_ubershaders);
+
+	tile_lighting_base_defines = defines;
+	{
+		RD *tile_rd = RD::get_singleton();
+		constexpr uint32_t subgroup_ops = RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_ARITHMETIC_BIT | RD::SUBGROUP_BALLOT_BIT;
+		if ((tile_rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_FRAGMENT_BIT) != 0 &&
+				(tile_rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & subgroup_ops) == subgroup_ops) {
+			tile_lighting_base_defines += "\n#define USE_SUBGROUP_OPS\n";
+		}
+	}
+
+	_update_shader_quality_settings();
+	_update_global_pipeline_data_requirements_from_project();
+}
+
+void RenderAngeUnified::_ensure_3d_resources() {
+	if (resources_3d_initialized) {
+		return;
+	}
+	scene_shader.ensure_default_material();
+	kulla_conty_lut.initialize();
 
 	// Encode the fourth root so even the last transmission sample is a normal half.
 	Vector<uint8_t> water_bytes;
@@ -3350,28 +3400,14 @@ RenderAngeUnified::RenderAngeUnified() {
 	water_absorption_lut = RD::get_singleton()->texture_create(water_format, RD::TextureView(), { water_bytes });
 	water_textures.initialize();
 	zbin_light_grid.initialize();
-	hybrid_gi.initialize();
-	driver_quirks.detect(RD::get_singleton());
-	world_voxels.initialize(is_using_radiance_octmap_array());
+	resources_3d_initialized = true;
+}
 
-	Vector<uint8_t> ubo_zero;
-	ubo_zero.resize(sizeof(AngeUnifiedParamsUBO));
-	memset(ubo_zero.ptrw(), 0, ubo_zero.size());
-	unified_params_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(AngeUnifiedParamsUBO), ubo_zero);
-
-	if (use_dual_src_tile_fog) {
-		defines += "\n#define ANGE_DUAL_SRC_TILE_FOG\n";
+void RenderAngeUnified::_ensure_tile_lighting_shader() {
+	if (tile_lighting_version.is_valid()) {
+		return;
 	}
-	scene_shader.init(defines);
-
-	// Initialize Subpass 1 TileLightingPassShaderRD with lazy per-feature shader groups:
-	{
-		RD *tile_rd = RD::get_singleton();
-		constexpr uint32_t subgroup_ops = RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_ARITHMETIC_BIT | RD::SUBGROUP_BALLOT_BIT;
-		if ((tile_rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_FRAGMENT_BIT) != 0 &&
-				(tile_rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & subgroup_ops) == subgroup_ops) {
-			defines += "\n#define USE_SUBGROUP_OPS\n";
-		}
+	if (!tile_lighting_shader_initialized) {
 		Vector<ShaderRD::VariantDefine> tile_variants;
 		tile_variants.resize(TILE_SHADER_VARIANT_MAX);
 		String fp16_def = scene_shader.use_fp16 ? "\n#define EXPLICIT_FP16\n" : "";
@@ -3395,7 +3431,7 @@ RenderAngeUnified::RenderAngeUnified() {
 			if (v & TILE_SHADER_MULTIVIEW) {
 				vdef += "\n#define USE_MULTIVIEW\n";
 			}
-			tile_variants.write[v] = ShaderRD::VariantDefine(int(v), vdef, v == 0u);
+			tile_variants.write[v] = ShaderRD::VariantDefine(int(v), vdef, false);
 			if ((v & (TILE_SHADER_MULTIVIEW | TILE_SHADER_AREA_LIGHTS)) == 0) {
 				const uint32_t base = _tile_base_variant(v);
 				String base_def = vdef + "\n#define TILE_PASS_BASE\n";
@@ -3443,14 +3479,10 @@ RenderAngeUnified::RenderAngeUnified() {
 			}
 		}
 		tile_variants.write[TILE_SHADER_FOG] = ShaderRD::VariantDefine(int(TILE_SHADER_FOG), fp16_def + "\n#define TILE_NATIVE_FOG\n#define TILE_PASS_FOG\n", false);
-		tile_lighting_shader.initialize(tile_variants, defines, imm, dyn_bufs);
-		tile_lighting_version = tile_lighting_shader.version_create();
-		// Initialize variant storage/placeholders before any lazy enable_group() call.
-		tile_lighting_shader.version_get_shader(tile_lighting_version, 0);
+		tile_lighting_shader.initialize(tile_variants, tile_lighting_base_defines, imm, dyn_bufs);
+		tile_lighting_shader_initialized = true;
 	}
-
-	_update_shader_quality_settings();
-	_update_global_pipeline_data_requirements_from_project();
+	tile_lighting_version = tile_lighting_shader.version_create();
 }
 
 RenderAngeUnified::~RenderAngeUnified() {
@@ -3503,7 +3535,10 @@ RenderAngeUnified::~RenderAngeUnified() {
 	water_rt.free();
 	hybrid_gi.free();
 	zbin_light_grid.free();
-	RD::get_singleton()->free_rid(water_absorption_lut);
+	if (water_absorption_lut.is_valid()) {
+		RD::get_singleton()->free_rid(water_absorption_lut);
+		water_absorption_lut = RID();
+	}
 	water_textures.free();
 	kulla_conty_lut.free();
 
