@@ -30,12 +30,18 @@
 
 #include "particles_mesh_light_sort_rd.h"
 
+#include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/os/os.h"
+#include "core/os/thread.h"
 #include "core/templates/hash_map.h"
+#include "servers/rendering/renderer_rd/shader_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_config.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
+
+#include <zlib.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1565,37 +1571,150 @@ void main() {
 }
 )GLSL";
 
+static constexpr uint32_t kLightBridgeSpvMagic = 0x42535056u;
+static constexpr uint32_t kLightBridgeSpvVersion = 1u;
+static constexpr uint32_t kLightBridgeSpvHeaderBytes = 16u;
+static constexpr uint32_t kLightBridgeSpvMaxBytes = 16u * 1024u * 1024u;
+
+static String resolve_light_bridge_spv_cache_path(const char *p_name, const String &p_glsl) {
+	String cache_dir = ShaderRD::get_shader_cache_user_dir();
+	if (cache_dir.is_empty() && OS::get_singleton() != nullptr) {
+		cache_dir = OS::get_singleton()->get_cache_path();
+	}
+	if (cache_dir.is_empty()) {
+		return String();
+	}
+	if (ProjectSettings::get_singleton() != nullptr) {
+		cache_dir = ProjectSettings::get_singleton()->globalize_path(cache_dir);
+	}
+	return cache_dir.path_join(String("ange_bridge_") + p_name + "_" + p_glsl.sha256_text().substr(0, 16) + ".spv");
+}
+
+static bool load_light_bridge_spv_cache(const String &p_cache_path, Vector<uint8_t> &r_spirv) {
+	r_spirv.clear();
+	if (p_cache_path.is_empty() || !FileAccess::exists(p_cache_path)) {
+		return false;
+	}
+	const int64_t fsize = FileAccess::get_size(p_cache_path);
+	if (fsize < int64_t(kLightBridgeSpvHeaderBytes + 20u) || fsize > int64_t(kLightBridgeSpvHeaderBytes + kLightBridgeSpvMaxBytes)) {
+		DirAccess::remove_absolute(p_cache_path);
+		return false;
+	}
+	Error err = OK;
+	Vector<uint8_t> raw = FileAccess::get_file_as_bytes(p_cache_path, &err);
+	if (err != OK || raw.size() != fsize) {
+		DirAccess::remove_absolute(p_cache_path);
+		return false;
+	}
+	uint32_t hdr[4] = {};
+	memcpy(hdr, raw.ptr(), kLightBridgeSpvHeaderBytes);
+	const uint32_t magic = hdr[0];
+	const uint32_t version = hdr[1];
+	const uint32_t payload_len = hdr[2];
+	const uint32_t stored_crc = hdr[3];
+	if (magic != kLightBridgeSpvMagic ||
+			version != kLightBridgeSpvVersion ||
+			payload_len < 20u ||
+			(payload_len % 4u) != 0u ||
+			payload_len > kLightBridgeSpvMaxBytes ||
+			int64_t(kLightBridgeSpvHeaderBytes) + int64_t(payload_len) != raw.size()) {
+		DirAccess::remove_absolute(p_cache_path);
+		return false;
+	}
+	const uint8_t *payload = raw.ptr() + kLightBridgeSpvHeaderBytes;
+	if (payload[0] != 0x03 || payload[1] != 0x02 || payload[2] != 0x23 || payload[3] != 0x07) {
+		DirAccess::remove_absolute(p_cache_path);
+		return false;
+	}
+	if (uint32_t(crc32(0, payload, payload_len)) != stored_crc) {
+		DirAccess::remove_absolute(p_cache_path);
+		return false;
+	}
+	r_spirv.resize(payload_len);
+	memcpy(r_spirv.ptrw(), payload, payload_len);
+	return true;
+}
+
+static void save_light_bridge_spv_cache_atomic(const String &p_cache_path, const Vector<uint8_t> &p_spirv) {
+	if (p_cache_path.is_empty() || p_spirv.size() < 20 || (p_spirv.size() % 4) != 0 || uint32_t(p_spirv.size()) > kLightBridgeSpvMaxBytes) {
+		return;
+	}
+	DirAccess::make_dir_recursive_absolute(p_cache_path.get_base_dir());
+	const int64_t pid = OS::get_singleton() != nullptr ? int64_t(OS::get_singleton()->get_process_id()) : 0;
+	const String tmp_path = vformat("%s.tmp.%d.%x", p_cache_path, pid, int64_t(Thread::get_caller_id()));
+	const uint32_t payload_len = uint32_t(p_spirv.size());
+	const uint32_t hdr[4] = {
+		kLightBridgeSpvMagic,
+		kLightBridgeSpvVersion,
+		payload_len,
+		uint32_t(crc32(0, p_spirv.ptr(), payload_len)),
+	};
+	bool write_ok = false;
+	{
+		Ref<FileAccess> fw = FileAccess::open(tmp_path, FileAccess::WRITE);
+		if (fw.is_valid()) {
+			fw->store_buffer(reinterpret_cast<const uint8_t *>(hdr), kLightBridgeSpvHeaderBytes);
+			fw->store_buffer(p_spirv.ptr(), p_spirv.size());
+			fw->flush();
+			write_ok = (fw->get_error() == OK);
+		}
+	}
+	if (write_ok) {
+		if (DirAccess::rename_absolute(tmp_path, p_cache_path) != OK) {
+			DirAccess::remove_absolute(tmp_path);
+		}
+	} else {
+		DirAccess::remove_absolute(tmp_path);
+	}
+}
+
 static Error compile_light_bridge_compute_pipeline(RenderingDevice &p_rd, const char *p_glsl, const char *p_name, RID &r_shader, RID &r_pipeline) {
 	String err;
 	RD::ShaderStageSPIRVData stage;
 	stage.shader_stage = RD::SHADER_STAGE_COMPUTE;
 	const String glsl_str = String::utf8(p_glsl);
-	const String cache_dir = "user://shader_cache";
-	const String cache_path = cache_dir.path_join(String("ange_bridge_") + p_name + "_" + glsl_str.sha256_text().substr(0, 16) + ".spv");
-	if (FileAccess::exists(cache_path)) {
-		Vector<uint8_t> cached = FileAccess::get_file_as_bytes(cache_path);
-		if (cached.size() >= 20 && (cached.size() % 4) == 0 && cached[0] == 0x03 && cached[1] == 0x02 && cached[2] == 0x23 && cached[3] == 0x07) {
-			stage.spirv = cached;
-		}
-	}
-	if (stage.spirv.is_empty()) {
+	const String cache_path = resolve_light_bridge_spv_cache_path(p_name, glsl_str);
+	const bool loaded_from_cache = load_light_bridge_spv_cache(cache_path, stage.spirv);
+
+	auto compile_online_and_save = [&]() -> bool {
 		stage.spirv = p_rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, glsl_str, RD::SHADER_LANGUAGE_GLSL, &err);
-		ERR_FAIL_COND_V_MSG(stage.spirv.is_empty(), ERR_COMPILATION_FAILED, String("ParticleLight64 GPU bridge shader compile failed: ") + err);
-		DirAccess::make_dir_recursive_absolute(cache_dir);
-		Ref<FileAccess> fw = FileAccess::open(cache_path, FileAccess::WRITE);
-		if (fw.is_valid()) {
-			fw->store_buffer(stage.spirv.ptr(), stage.spirv.size());
+		if (stage.spirv.is_empty()) {
+			return false;
 		}
+		save_light_bridge_spv_cache_atomic(cache_path, stage.spirv);
+		return true;
+	};
+
+	if (!loaded_from_cache) {
+		ERR_FAIL_COND_V_MSG(!compile_online_and_save(), ERR_COMPILATION_FAILED, String("ParticleLight64 GPU bridge shader compile failed: ") + err);
 	}
-	Vector<RD::ShaderStageSPIRVData> stages;
-	stages.push_back(stage);
-	r_shader = p_rd.shader_create_from_spirv(stages, p_name);
-	ERR_FAIL_COND_V(r_shader.is_null(), ERR_CANT_CREATE);
-	r_pipeline = p_rd.compute_pipeline_create(r_shader);
-	if (r_pipeline.is_null()) {
-		p_rd.free_rid(r_shader);
-		r_shader = RID();
-		return ERR_CANT_CREATE;
+
+	auto create_shader_and_pipeline = [&]() -> bool {
+		Vector<RD::ShaderStageSPIRVData> stages;
+		stages.push_back(stage);
+		r_shader = p_rd.shader_create_from_spirv(stages, p_name);
+		if (r_shader.is_null()) {
+			return false;
+		}
+		r_pipeline = p_rd.compute_pipeline_create(r_shader);
+		if (r_pipeline.is_null()) {
+			p_rd.free_rid(r_shader);
+			r_shader = RID();
+			return false;
+		}
+		return true;
+	};
+
+	if (!create_shader_and_pipeline()) {
+		if (loaded_from_cache) {
+			if (!cache_path.is_empty()) {
+				DirAccess::remove_absolute(cache_path);
+			}
+			ERR_FAIL_COND_V_MSG(!compile_online_and_save(), ERR_COMPILATION_FAILED, String("ParticleLight64 GPU bridge shader compile failed: ") + err);
+			ERR_FAIL_COND_V(!create_shader_and_pipeline(), ERR_CANT_CREATE);
+		} else {
+			return ERR_CANT_CREATE;
+		}
 	}
 	return OK;
 }

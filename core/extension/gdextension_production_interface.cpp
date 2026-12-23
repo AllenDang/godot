@@ -932,6 +932,8 @@ void register_production_interfaces() {
 	GDExtension::register_interface_function("ange_external_output_query_viewport_depth_triple_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_query_viewport_depth_triple_v1));
 	GDExtension::register_interface_function("ange_external_output_warm_render_pipeline_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_warm_render_pipeline_v1));
 	GDExtension::register_interface_function("ange_external_output_kick_render_pipeline_shaders_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_kick_render_pipeline_shaders_v1));
+	GDExtension::register_interface_function("ange_external_guard_warmup_status_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_guard_warmup_status_v1));
+	GDExtension::register_interface_function("ange_external_guard_warmup_step_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_guard_warmup_step_v1));
 	GDExtension::register_interface_function("ange_poll_completed_production_frames_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_poll_completed_production_frames_v1));
 	GDExtension::register_interface_function("ange_flush_command_queue_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_flush_command_queue_v1));
 	GDExtension::register_interface_function("ange_pump_compute_frame_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_pump_compute_frame_v1));

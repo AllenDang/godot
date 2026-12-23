@@ -42,17 +42,21 @@ namespace TestParticlesExternalGuard {
 using Guard = RendererRD::ParticlesExternalGuard;
 using GuardIndexed144 = RendererRD::ParticlesExternalGuardIndexed144;
 
-TEST_CASE("[ParticlesExternalGuard] Default state and fail-closed lazy mode guards") {
+TEST_CASE("[ParticlesExternalGuard] Default state and fail-closed guards") {
 	Guard guard;
 	CHECK_FALSE(guard.is_prepared());
-	CHECK_FALSE(guard.is_fused_supported());
+	CHECK(guard.is_bg_idle());
 
-	CHECK(guard.prepare_mode(Guard::Mode(-1)) == ERR_INVALID_PARAMETER);
-	CHECK(guard.prepare_mode(Guard::MODE_COUNT) == ERR_INVALID_PARAMETER);
+	uint32_t completed_groups = 99u;
+	uint32_t total_groups = 0u;
+	bool done = true;
+	guard.get_async_progress(completed_groups, total_groups, done);
+	CHECK(completed_groups == 0u);
+	CHECK(total_groups == Guard::GROUP_COUNT);
+	CHECK_FALSE(done);
 
 	for (int i = 0; i < Guard::MODE_COUNT; i++) {
 		const Guard::Mode mode = Guard::Mode(i);
-		CHECK(guard.prepare_mode(mode) == ERR_UNAVAILABLE);
 		CHECK(guard.get_pipeline(mode).is_null());
 		CHECK(guard.get_shader(mode).is_null());
 		CHECK(Guard::is_fused_mode(mode) == (mode >= Guard::INIT_FINALIZE));
@@ -60,25 +64,29 @@ TEST_CASE("[ParticlesExternalGuard] Default state and fail-closed lazy mode guar
 	CHECK_FALSE(Guard::is_fused_mode(Guard::MODE_COUNT));
 
 	if (RenderingDevice::get_singleton() == nullptr) {
+		CHECK(guard.initialize_shader_shell() == ERR_UNAVAILABLE);
 		CHECK(guard.prepare_pipelines() == ERR_UNAVAILABLE);
 		CHECK(guard.prepare_pipelines_standalone_rd() == ERR_UNAVAILABLE);
 		CHECK_FALSE(guard.is_prepared());
-		CHECK_FALSE(guard.is_fused_supported());
 		CHECK(guard.release_pipelines_standalone_rd() == ERR_UNAVAILABLE);
 	}
 }
 
-TEST_CASE("[ParticlesExternalGuardIndexed144] Default state and fail-closed lazy mode guards") {
+TEST_CASE("[ParticlesExternalGuardIndexed144] Default state and fail-closed guards") {
 	GuardIndexed144 guard;
 	CHECK_FALSE(guard.is_prepared());
-	CHECK_FALSE(guard.is_fused_supported());
+	CHECK(guard.is_bg_idle());
 
-	CHECK(guard.prepare_mode(GuardIndexed144::Mode(-1)) == ERR_INVALID_PARAMETER);
-	CHECK(guard.prepare_mode(GuardIndexed144::MODE_COUNT) == ERR_INVALID_PARAMETER);
+	uint32_t completed_groups = 99u;
+	uint32_t total_groups = 0u;
+	bool done = true;
+	guard.get_async_progress(completed_groups, total_groups, done);
+	CHECK(completed_groups == 0u);
+	CHECK(total_groups == GuardIndexed144::GROUP_COUNT);
+	CHECK_FALSE(done);
 
 	for (int i = 0; i < GuardIndexed144::MODE_COUNT; i++) {
 		const GuardIndexed144::Mode mode = GuardIndexed144::Mode(i);
-		CHECK(guard.prepare_mode(mode) == ERR_UNAVAILABLE);
 		CHECK(guard.get_pipeline(mode).is_null());
 		CHECK(guard.get_shader(mode).is_null());
 		CHECK(GuardIndexed144::is_fused_mode(mode) == (mode >= GuardIndexed144::INIT_FINALIZE));
@@ -86,10 +94,10 @@ TEST_CASE("[ParticlesExternalGuardIndexed144] Default state and fail-closed lazy
 	CHECK_FALSE(GuardIndexed144::is_fused_mode(GuardIndexed144::MODE_COUNT));
 
 	if (RenderingDevice::get_singleton() == nullptr) {
+		CHECK(guard.initialize_shader_shell() == ERR_UNAVAILABLE);
 		CHECK(guard.prepare_pipelines() == ERR_UNAVAILABLE);
 		CHECK(guard.prepare_pipelines_standalone_rd() == ERR_UNAVAILABLE);
 		CHECK_FALSE(guard.is_prepared());
-		CHECK_FALSE(guard.is_fused_supported());
 		CHECK(guard.release_pipelines_standalone_rd() == ERR_UNAVAILABLE);
 	}
 }

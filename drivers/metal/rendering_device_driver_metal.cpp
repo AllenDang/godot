@@ -57,12 +57,12 @@
 #include "core/version.h"
 
 #ifdef __APPLE__
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
 #include <malloc/malloc.h>
 #include <pwd.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#include <cerrno>
 #if TARGET_OS_OSX
 #include <fcntl.h>
 #include <signal.h>
@@ -3133,18 +3133,33 @@ static String _resolve_persistent_metal_cache_base_dir() {
 	if (!base_dir.is_empty()) {
 		return base_dir;
 	}
+#if defined(IOS_ENABLED)
+	base_dir = OS::get_singleton()->get_cache_path();
+	if (!base_dir.is_empty()) {
+		return base_dir;
+	}
+#endif
 	base_dir = OS::get_singleton()->get_user_data_dir();
 #ifdef __APPLE__
 	if (base_dir.is_empty() || base_dir.contains("ange_test_") || base_dir.contains("godot_home")) {
-		if (struct passwd *pw = ::getpwuid(::getuid()); pw != nullptr && pw->pw_dir != nullptr && pw->pw_dir[0] != '\0') {
-			return String::utf8(pw->pw_dir).path_join("Library/Caches/ANGE");
+		long buf_size = sysconf(_SC_GETPW_R_SIZE_MAX);
+		if (buf_size <= 0 || buf_size > 65536) {
+			buf_size = 4096;
+		}
+		Vector<char> pw_buf;
+		pw_buf.resize(buf_size);
+		struct passwd pwd = {};
+		struct passwd *result = nullptr;
+		if (::getpwuid_r(::getuid(), &pwd, pw_buf.ptrw(), static_cast<size_t>(buf_size), &result) == 0 &&
+				result != nullptr && result->pw_dir != nullptr && result->pw_dir[0] != '\0') {
+			return String::utf8(result->pw_dir).path_join("Library/Caches/ANGE");
 		}
 	}
 #endif
 	return base_dir;
 }
 
-String RenderingDeviceDriverMetal::_pipeline_cache_fingerprint() const {
+String RenderingDeviceDriverMetal::compute_pipeline_cache_fingerprint(const String &p_device_name, uint32_t p_api_major, uint32_t p_api_minor) {
 	if (OS *os = OS::get_singleton()) {
 		String env_fp = os->get_environment("ANGE_METAL_CACHE_FINGERPRINT").strip_edges();
 		if (!env_fp.is_empty()) {
@@ -3168,41 +3183,19 @@ String RenderingDeviceDriverMetal::_pipeline_cache_fingerprint() const {
 	if (build_str != nullptr) {
 		mix_bytes(reinterpret_cast<const uint8_t *>(build_str), strlen(build_str));
 	}
-	CharString dev_utf8 = context_device.name.utf8();
+	CharString dev_utf8 = p_device_name.utf8();
 	mix_bytes(reinterpret_cast<const uint8_t *>(dev_utf8.get_data()), static_cast<size_t>(dev_utf8.length()));
-	const uint32_t api_ver[2] = { capabilities.version_major, capabilities.version_minor };
+	const uint32_t api_ver[2] = { p_api_major, p_api_minor };
 	mix_bytes(reinterpret_cast<const uint8_t *>(api_ver), sizeof(api_ver));
 #ifdef __APPLE__
 	// Include OS build version (`kern.osversion`) so iOS/macOS OTA updates
-	// invalidate and prune stale MTLBinaryArchive caches cleanly.
+	// invalidate and prune stale MTLBinaryArchive caches cleanly, without
+	// hashing the Mach-O LC_UUID (which would invalidate caches across identical
+	// re-links/re-signs).
 	char os_build[64] = {};
 	size_t os_build_len = sizeof(os_build) - 1;
 	if (sysctlbyname("kern.osversion", os_build, &os_build_len, nullptr, 0) == 0 && os_build_len > 0) {
 		mix_bytes(reinterpret_cast<const uint8_t *>(os_build), os_build_len);
-	}
-	if (const mach_header *hdr = _dyld_get_image_header(0)) {
-		const uint8_t *cursor = nullptr;
-		uint32_t ncmds = 0;
-		if (hdr->magic == MH_MAGIC_64 || hdr->magic == MH_CIGAM_64) {
-			const mach_header_64 *hdr64 = reinterpret_cast<const mach_header_64 *>(hdr);
-			ncmds = hdr64->ncmds;
-			cursor = reinterpret_cast<const uint8_t *>(hdr64) + sizeof(mach_header_64);
-		} else if (hdr->magic == MH_MAGIC || hdr->magic == MH_CIGAM) {
-			ncmds = hdr->ncmds;
-			cursor = reinterpret_cast<const uint8_t *>(hdr) + sizeof(mach_header);
-		}
-		for (uint32_t i = 0; i < ncmds && cursor != nullptr; ++i) {
-			const load_command *lc = reinterpret_cast<const load_command *>(cursor);
-			if (lc->cmdsize < sizeof(load_command)) {
-				break;
-			}
-			if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(uuid_command)) {
-				const uuid_command *uc = reinterpret_cast<const uuid_command *>(cursor);
-				mix_bytes(uc->uuid, sizeof(uc->uuid));
-				break;
-			}
-			cursor += lc->cmdsize;
-		}
 	}
 #endif
 	char buf[20];
@@ -3210,12 +3203,23 @@ String RenderingDeviceDriverMetal::_pipeline_cache_fingerprint() const {
 	return String::utf8(buf);
 }
 
+String RenderingDeviceDriverMetal::_pipeline_cache_fingerprint() const {
+	return compute_pipeline_cache_fingerprint(context_device.name, capabilities.version_major, capabilities.version_minor);
+}
+
+#ifdef TESTS_ENABLED
+String metal_compute_pipeline_cache_fingerprint(const String &p_device_name, uint32_t p_api_major, uint32_t p_api_minor) {
+	return RenderingDeviceDriverMetal::compute_pipeline_cache_fingerprint(p_device_name, p_api_major, p_api_minor);
+}
+#endif
+
 String RenderingDeviceDriverMetal::_make_archive_temp_path(const String &p_cache_path) const {
 	const int pid = OS::get_singleton() != nullptr ? OS::get_singleton()->get_process_id() : 0;
 	return p_cache_path + vformat(".%d.%s.tmp", pid, String::num_uint64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this))));
 }
 
 void RenderingDeviceDriverMetal::_rotate_cache_generation_file(const String &p_cache_path, uint64_t p_cap_bytes) {
+	(void)p_cap_bytes;
 	if (p_cache_path.is_empty()) {
 		return;
 	}
@@ -3224,14 +3228,7 @@ void RenderingDeviceDriverMetal::_rotate_cache_generation_file(const String &p_c
 		DirAccess::remove_absolute(gen1_path);
 	}
 	if (FileAccess::exists(p_cache_path)) {
-		const int64_t existing_size = FileAccess::get_size(p_cache_path);
-		if (existing_size > 0 && static_cast<uint64_t>(existing_size) <= p_cap_bytes) {
-			if (DirAccess::rename_absolute(p_cache_path, gen1_path) != OK) {
-				DirAccess::remove_absolute(p_cache_path);
-			}
-		} else {
-			DirAccess::remove_absolute(p_cache_path);
-		}
+		DirAccess::remove_absolute(p_cache_path);
 	}
 }
 
@@ -3331,9 +3328,14 @@ String RenderingDeviceDriverMetal::_pipeline_get_cache_path() const {
 			String entry = prune_da->get_next();
 			while (!entry.is_empty()) {
 				if (!prune_da->current_is_dir()) {
-					const bool is_old_render = entry.begins_with(render_prefix) && !entry.begins_with(render_keep);
-					const bool is_old_compute = entry.begins_with(compute_prefix) && !entry.begins_with(compute_keep);
-					if (is_old_render || is_old_compute) {
+					const bool is_render_entry = entry.begins_with(render_prefix);
+					const bool is_compute_entry = entry.begins_with(compute_prefix);
+					const bool is_old_render = is_render_entry && !entry.begins_with(render_keep);
+					const bool is_old_compute = is_compute_entry && !entry.begins_with(compute_keep);
+					const bool is_orphan_tmp = (is_render_entry || is_compute_entry) &&
+							(entry.ends_with(".tmp") || entry.contains(".tmp."));
+					const bool is_legacy_gen1 = (is_render_entry || is_compute_entry) && entry.ends_with(".gen1");
+					if (is_old_render || is_old_compute || is_orphan_tmp || is_legacy_gen1) {
 						prune_da->remove(entry);
 					}
 				}
@@ -3749,7 +3751,10 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_load_archive_laye
 		if (shipped) {
 			WARN_PRINT(vformat("Metal could not load shipped binary archive '%s'.", path));
 		} else {
-			print_verbose(vformat("Metal binary archive load missed (%s); ignoring stale cache.", path));
+			WARN_PRINT(vformat("Metal could not load user binary archive '%s'; removing corrupt cache file.", path));
+			MutexLock global_disk_lock(get_global_archive_disk_flush_mutex());
+			MutexLock disk_flush_lock(archive_disk_flush_mutex);
+			DirAccess::remove_absolute(path);
 		}
 		return nullptr;
 	}
@@ -4516,7 +4521,7 @@ bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchiv
 		if (p_enforce_cap) {
 			const int64_t serialized_size = FileAccess::get_size(target_tmp_path);
 			if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > archive_max_bytes) {
-				print_verbose(vformat("Metal binary archive self-healed (quarantined %d: [%s]) and hit cap ('%s' %.1f MiB > %s bytes); rotating to .gen1.",
+				print_verbose(vformat("Metal binary archive self-healed (quarantined %d: [%s]) and hit cap ('%s' %.1f MiB > %s bytes); purging and starting fresh archive.",
 						quarantined_names.size(), names_joined, target_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes)));
 				DirAccess::remove_absolute(target_tmp_path);
 				_rotate_cache_generation_file(target_path, archive_max_bytes);
@@ -4633,6 +4638,33 @@ bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchiv
 	return true;
 }
 
+static bool _is_out_of_space_ns_error(NS::Error *p_error) {
+	NS::Error *cur = p_error;
+	for (int depth = 0; cur != nullptr && depth < 4; ++depth) {
+		const NS::Integer code = cur->code();
+		NS::ErrorDomain domain = cur->domain();
+		String domain_str;
+		if (domain != nullptr && domain->utf8String() != nullptr) {
+			domain_str = String::utf8(domain->utf8String());
+		}
+		if (domain_str == "NSCocoaErrorDomain" && code == 640) { // NSFileWriteOutOfSpaceError
+			return true;
+		}
+		if (domain_str == "NSPOSIXErrorDomain" && code == ENOSPC) {
+			return true;
+		}
+		if (cur->localizedDescription() != nullptr && cur->localizedDescription()->utf8String() != nullptr) {
+			String desc_lower = String::utf8(cur->localizedDescription()->utf8String()).to_lower();
+			if (desc_lower.contains("no space left on device") || desc_lower.contains("out of space")) {
+				return true;
+			}
+		}
+		NS::Dictionary *info = cur->userInfo();
+		cur = info != nullptr ? info->object<NS::Error>(NS::UnderlyingErrorKey) : nullptr;
+	}
+	return false;
+}
+
 void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path, uint32_t p_archive_count) {
 	if (!p_archive || p_cache_path.is_empty() || archive_disk_write_disabled.load(std::memory_order_acquire)) {
 		return;
@@ -4670,7 +4702,7 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 			if (enforce_cap) {
 				const int64_t serialized_size = FileAccess::get_size(tmp_path);
 				if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > archive_max_bytes) {
-					print_verbose(vformat("Metal binary archive ('%s' %.1f MiB > %s bytes cap); rotating to .gen1 and starting fresh active archive.",
+					print_verbose(vformat("Metal binary archive ('%s' %.1f MiB > %s bytes cap); purging capped cache and starting fresh active archive.",
 							p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes)));
 					DirAccess::remove_absolute(tmp_path);
 					_rotate_cache_generation_file(p_cache_path, archive_max_bytes);
@@ -4764,6 +4796,15 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 			if (FileAccess::exists(tmp_path)) {
 				DirAccess::remove_absolute(tmp_path);
 			}
+			if (_is_out_of_space_ns_error(error)) {
+				String msg = String("Metal binary archive serialize aborted due to insufficient disk space (ENOSPC): ") + err_desc;
+				if (!archive_serialize_failure_warned.exchange(true, std::memory_order_acq_rel)) {
+					WARN_PRINT(msg);
+				} else {
+					print_verbose(msg);
+				}
+				return;
+			}
 			String heal_diag;
 			if (!_try_self_heal_render_archive(p_archive, p_cache_path, tmp_path, err_desc, enforce_cap, &heal_diag)) {
 				if (!err_desc.is_empty() || !heal_diag.is_empty()) {
@@ -4838,7 +4879,7 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 			}
 			const int64_t serialized_size = FileAccess::get_size(tmp_path);
 			if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > compute_archive_max_disk_bytes) {
-				print_verbose(vformat("Metal compute binary archive ('%s' %.1f MiB > %s bytes cap); rotating to .gen1 and starting fresh active archive.",
+				print_verbose(vformat("Metal compute binary archive ('%s' %.1f MiB > %s bytes cap); purging capped cache and starting fresh active archive.",
 						p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(compute_archive_max_disk_bytes)));
 				DirAccess::remove_absolute(tmp_path);
 				_rotate_cache_generation_file(p_cache_path, compute_archive_max_disk_bytes);
@@ -4852,6 +4893,21 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 				DirAccess::remove_absolute(tmp_path);
 			}
 		} else {
+			if (FileAccess::exists(tmp_path)) {
+				DirAccess::remove_absolute(tmp_path);
+			}
+			if (_is_out_of_space_ns_error(error)) {
+				if (error != nullptr && error->localizedDescription() != nullptr && error->localizedDescription()->utf8String() != nullptr) {
+					String msg = String("Metal compute binary archive serialize aborted due to insufficient disk space (ENOSPC): ") + error->localizedDescription()->utf8String();
+					if (!compute_archive_serialize_failure_warned.exchange(true, std::memory_order_acq_rel)) {
+						WARN_PRINT(msg);
+					} else {
+						print_verbose(msg);
+					}
+				}
+				published = true;
+				return;
+			}
 			if (error != nullptr) {
 				String msg = String("Metal compute binary archive serialize skipped: ") + error->localizedDescription()->utf8String() + " (resetting in-memory compute archive)";
 				if (!compute_archive_serialize_failure_warned.exchange(true, std::memory_order_acq_rel)) {
@@ -4860,7 +4916,6 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 					print_verbose(msg);
 				}
 			}
-			DirAccess::remove_absolute(tmp_path);
 			_reset_poisoned_compute_archive(p_archive);
 			published = true;
 		}
@@ -5733,6 +5788,11 @@ Vector<uint8_t> RenderingDeviceDriverMetal::pipeline_cache_serialize() {
 		archive_pending_flushes.fetch_sub(1u, std::memory_order_release);
 	}
 	return Vector<uint8_t>();
+}
+
+void RenderingDeviceDriverMetal::pipeline_cache_wait_pending_tasks() {
+	_wait_archive_release_task();
+	_wait_compute_archive_flush_task();
 }
 
 #pragma mark - Rendering

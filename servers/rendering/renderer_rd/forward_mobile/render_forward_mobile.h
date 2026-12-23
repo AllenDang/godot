@@ -945,6 +945,8 @@ public:
 	};
 	static bool _is_half_res_alpha_surface(const GeometryInstanceSurfaceDataCache *p_el);
 	static void plan_order_preserving_alpha_runs(const uint8_t *p_half_flags, uint32_t p_count, uint32_t p_max_half_res_passes, LocalVector<AlphaDrawRun> &r_runs);
+	static RD::DataFormat _select_external_warmup_color_format(bool p_use_hdr, bool p_supports_packed_hdr, RD::DataFormat p_preferred_format);
+	static bool _is_auxiliary_warmup_viewport_size(const Size2i &p_internal_size);
 
 	RenderForwardMobile();
 	~RenderForwardMobile();

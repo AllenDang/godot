@@ -42,6 +42,7 @@
 #include "servers/display/native_menu.h"
 
 #if defined(RD_ENABLED)
+#include "servers/rendering/renderer_rd/deferred_shader_warmup.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/rendering_device.h"
 
@@ -834,8 +835,20 @@ void DisplayServerAndroid::notify_surface_changed(int p_width, int p_height) {
 
 void DisplayServerAndroid::notify_application_paused() {
 #if defined(RD_ENABLED)
+	if (std::shared_ptr<RendererRD::DeferredShaderWarmup> warmup = RendererRD::DeferredShaderWarmup::acquire_singleton()) {
+		warmup->set_paused(true);
+		warmup->wait_idle_bounded(300);
+	}
 	if (rendering_device && rendering_device->is_pipeline_cache_enabled()) {
 		rendering_device->update_pipeline_cache(false, true);
+	}
+#endif // defined(RD_ENABLED)
+}
+
+void DisplayServerAndroid::notify_application_resumed() {
+#if defined(RD_ENABLED)
+	if (std::shared_ptr<RendererRD::DeferredShaderWarmup> warmup = RendererRD::DeferredShaderWarmup::acquire_singleton()) {
+		warmup->set_paused(false);
 	}
 #endif // defined(RD_ENABLED)
 }

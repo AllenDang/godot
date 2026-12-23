@@ -31,6 +31,7 @@
 #include "particles_storage.h"
 
 #include "core/extension/gdextension_library_exit_guard.h"
+#include "servers/rendering/renderer_rd/deferred_shader_warmup.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard_indexed144.h"
 #include "servers/rendering/renderer_rd/effects/sort_effects.h"
@@ -68,10 +69,97 @@ ParticlesStorage::ParticlesStorage() {
 	/* Effects */
 
 	sort_effects = memnew(SortEffects);
-	// Defer external guard shader/pipeline preparation until first external particle use
-	// so cold boot on non-particle scenes pays zero compute-shader compilation cost.
 	external_guard = memnew(ParticlesExternalGuard);
+	external_guard_preparation_error = ERR_UNCONFIGURED;
 	external_guard_indexed144 = memnew(ParticlesExternalGuardIndexed144);
+	external_guard_indexed144_preparation_error = ERR_UNCONFIGURED;
+	if (std::shared_ptr<DeferredShaderWarmup> warmup = DeferredShaderWarmup::ensure_singleton()) {
+		DeferredShaderWarmup::TaskCallbacks guard_cb;
+		guard_cb.name = "ParticlesExternalGuard";
+		guard_cb.userdata = this;
+		guard_cb.step_fn = [](void *p_userdata, bool p_paused) -> DeferredShaderWarmup::StepResult {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			if (!self || !self->external_guard) {
+				return DeferredShaderWarmup::StepResult::DONE;
+			}
+			const ParticlesExternalGuard::AsyncStepStatus st = self->external_guard->step_async_prepare(p_paused);
+			if (st == ParticlesExternalGuard::AsyncStepStatus::COMPLETED) {
+				self->external_guard_preparation_error = OK;
+				return DeferredShaderWarmup::StepResult::DONE;
+			}
+			if (st == ParticlesExternalGuard::AsyncStepStatus::FAILED) {
+				self->external_guard_preparation_error = self->external_guard->get_terminal_error();
+				return DeferredShaderWarmup::StepResult::DONE;
+			}
+			return st == ParticlesExternalGuard::AsyncStepStatus::IN_PROGRESS
+					? DeferredShaderWarmup::StepResult::IN_PROGRESS
+					: DeferredShaderWarmup::StepResult::IDLE;
+		};
+		guard_cb.progress_fn = [](void *p_userdata) -> DeferredShaderWarmup::Progress {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			DeferredShaderWarmup::Progress p;
+			if (self && self->external_guard) {
+				self->external_guard->get_async_progress(p.completed_groups, p.total_groups, p.done);
+			} else {
+				p.done = true;
+			}
+			return p;
+		};
+		guard_cb.is_bg_idle_fn = [](void *p_userdata) -> bool {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			return !self || !self->external_guard || self->external_guard->is_bg_idle();
+		};
+		guard_cb.cancel_and_wait_fn = [](void *p_userdata) {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			if (self && self->external_guard) {
+				self->external_guard->request_cancel_and_wait_async();
+			}
+		};
+		external_guard_warmup_task_id = warmup->register_task(guard_cb);
+
+		DeferredShaderWarmup::TaskCallbacks guard144_cb;
+		guard144_cb.name = "ParticlesExternalGuardIndexed144";
+		guard144_cb.userdata = this;
+		guard144_cb.step_fn = [](void *p_userdata, bool p_paused) -> DeferredShaderWarmup::StepResult {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			if (!self || !self->external_guard_indexed144) {
+				return DeferredShaderWarmup::StepResult::DONE;
+			}
+			const ParticlesExternalGuardIndexed144::AsyncStepStatus st = self->external_guard_indexed144->step_async_prepare(p_paused);
+			if (st == ParticlesExternalGuardIndexed144::AsyncStepStatus::COMPLETED) {
+				self->external_guard_indexed144_preparation_error = OK;
+				return DeferredShaderWarmup::StepResult::DONE;
+			}
+			if (st == ParticlesExternalGuardIndexed144::AsyncStepStatus::FAILED) {
+				self->external_guard_indexed144_preparation_error = self->external_guard_indexed144->get_terminal_error();
+				return DeferredShaderWarmup::StepResult::DONE;
+			}
+			return st == ParticlesExternalGuardIndexed144::AsyncStepStatus::IN_PROGRESS
+					? DeferredShaderWarmup::StepResult::IN_PROGRESS
+					: DeferredShaderWarmup::StepResult::IDLE;
+		};
+		guard144_cb.progress_fn = [](void *p_userdata) -> DeferredShaderWarmup::Progress {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			DeferredShaderWarmup::Progress p;
+			if (self && self->external_guard_indexed144) {
+				self->external_guard_indexed144->get_async_progress(p.completed_groups, p.total_groups, p.done);
+			} else {
+				p.done = true;
+			}
+			return p;
+		};
+		guard144_cb.is_bg_idle_fn = [](void *p_userdata) -> bool {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			return !self || !self->external_guard_indexed144 || self->external_guard_indexed144->is_bg_idle();
+		};
+		guard144_cb.cancel_and_wait_fn = [](void *p_userdata) {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			if (self && self->external_guard_indexed144) {
+				self->external_guard_indexed144->request_cancel_and_wait_async();
+			}
+		};
+		external_guard_indexed144_warmup_task_id = warmup->register_task(guard144_cb);
+	}
 	mesh_light_sort_rd = memnew(ParticlesMeshLightSortRD);
 	collision_scene_rd = memnew(ParticlesCollisionSceneRD);
 	if (RenderingDevice *rd = RD::get_singleton()) {
@@ -270,7 +358,19 @@ ParticlesStorage::~ParticlesStorage() {
 		mesh_light_sort_rd = nullptr;
 	}
 
+	if (std::shared_ptr<DeferredShaderWarmup> warmup = DeferredShaderWarmup::acquire_singleton()) {
+		if (external_guard_indexed144_warmup_task_id != 0) {
+			warmup->unregister_task(external_guard_indexed144_warmup_task_id, true);
+			external_guard_indexed144_warmup_task_id = 0;
+		}
+		if (external_guard_warmup_task_id != 0) {
+			warmup->unregister_task(external_guard_warmup_task_id, true);
+			external_guard_warmup_task_id = 0;
+		}
+	}
+
 	if (external_guard_indexed144) {
+		external_guard_indexed144->request_cancel_and_wait_async();
 		const Error released = external_guard_indexed144->release_pipelines();
 		CRASH_COND_MSG(released != OK, "Engine external indexed144 guard must be released by its main-RD render-thread owner.");
 		memdelete(external_guard_indexed144);
@@ -280,6 +380,7 @@ ParticlesStorage::~ParticlesStorage() {
 	if (external_guard) {
 		// RenderingServer's service-stop gate has already required every
 		// original production attachment to return before storage teardown.
+		external_guard->request_cancel_and_wait_async();
 		const Error released = external_guard->release_pipelines();
 		CRASH_COND_MSG(released != OK, "Engine external guard must be released by its main-RD render-thread owner.");
 		memdelete(external_guard);

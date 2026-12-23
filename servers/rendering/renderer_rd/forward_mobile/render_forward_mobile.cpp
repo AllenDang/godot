@@ -2220,7 +2220,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						mobile_fog.finish(rb);
 					}
 					fb_format = RD::get_singleton()->framebuffer_get_format(framebuffer);
-					if (!is_reflection_probe && p_render_data->scene_data->view_count == 1) {
+					if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
 						last_external_transparent_fb_format = fb_format;
 						last_external_transparent_subpass = 0;
 					}
@@ -2320,7 +2320,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					if (defer_fog) {
 						mobile_fog.finish(rb);
 					}
-					if (!is_reflection_probe && p_render_data->scene_data->view_count == 1) {
+					if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
 						last_external_transparent_fb_format = fb_format;
 						last_external_transparent_subpass = 0;
 					}
@@ -2409,7 +2409,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			}
 			NativePassSelection opaque_pass;
 			ERR_FAIL_COND_MSG(!_select_native_pass(PASS_MODE_COLOR, p_render_data->scene_data->view_count, defer_fog, fb_format, 0, opaque_pass), "Invalid native pass selection");
-			if (!is_reflection_probe && p_render_data->scene_data->view_count == 1) {
+			if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
 				last_external_opaque_fb_format = fb_format;
 				last_external_opaque_defer_fog = defer_fog;
 				if (merge_transparent_pass) {
@@ -2512,7 +2512,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					mobile_fog.finish(rb);
 				}
 				fb_format = RD::get_singleton()->framebuffer_get_format(framebuffer);
-				if (!is_reflection_probe && p_render_data->scene_data->view_count == 1) {
+				if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
 					last_external_transparent_fb_format = fb_format;
 					last_external_transparent_subpass = 0;
 				}
@@ -2984,8 +2984,9 @@ void RenderForwardMobile::_render_shadow_end(const RenderDataRD *p_scene_render_
 			? p_scene_render_data
 			: nullptr;
 
+	const bool is_aux_warmup_viewport = rb.is_valid() && _is_auxiliary_warmup_viewport_size(rb->get_internal_size());
 	for (SceneState::ShadowPass &shadow_pass : scene_state.shadow_passes) {
-		if (shadow_pass.pass_mode == PASS_MODE_SHADOW && shadow_pass.framebuffer.is_valid()) {
+		if (!is_aux_warmup_viewport && shadow_pass.pass_mode == PASS_MODE_SHADOW && shadow_pass.framebuffer.is_valid()) {
 			last_external_shadow_fb_format = RD::get_singleton()->framebuffer_get_format(shadow_pass.framebuffer);
 		}
 		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, shadow_pass.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
@@ -6690,7 +6691,10 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 			const bool use_vrs = global_pipeline_data_required.use_vrs;
 			const bool use_post_pass = !global_pipeline_data_required.use_separate_post_pass;
 			const bool use_hdr = global_pipeline_data_required.use_hdr_render_target;
-			const RD::DataFormat buffers_color_format = use_hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : _render_buffers_get_preferred_color_format();
+			const bool supports_packed_hdr = RD::get_singleton()->texture_is_format_supported_for_usage(
+					RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32,
+					RenderSceneBuffersRD::get_color_usage_bits(false, false, buffers_can_be_storage));
+			const RD::DataFormat buffers_color_format = _select_external_warmup_color_format(use_hdr, supports_packed_hdr, _render_buffers_get_preferred_color_format());
 			color_fb_format = _get_color_framebuffer_format_for_pipeline(
 					buffers_color_format,
 					buffers_can_be_storage,
@@ -6714,7 +6718,10 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 			const bool buffers_can_be_storage = _render_buffers_can_be_storage();
 			const bool use_vrs = global_pipeline_data_required.use_vrs;
 			const bool use_hdr = global_pipeline_data_required.use_hdr_render_target;
-			const RD::DataFormat buffers_color_format = use_hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : _render_buffers_get_preferred_color_format();
+			const bool supports_packed_hdr = RD::get_singleton()->texture_is_format_supported_for_usage(
+					RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32,
+					RenderSceneBuffersRD::get_color_usage_bits(false, false, buffers_can_be_storage));
+			const RD::DataFormat buffers_color_format = _select_external_warmup_color_format(use_hdr, supports_packed_hdr, _render_buffers_get_preferred_color_format());
 			const RD::FramebufferFormatID unmerged_fb_format = _get_color_framebuffer_format_for_pipeline(
 					buffers_color_format,
 					buffers_can_be_storage,
@@ -6987,4 +6994,12 @@ void RenderForwardMobile::plan_order_preserving_alpha_runs(const uint8_t *p_half
 		}
 		r_runs.resize(write);
 	}
+}
+
+RD::DataFormat RenderForwardMobile::_select_external_warmup_color_format(bool p_use_hdr, bool p_supports_packed_hdr, RD::DataFormat p_preferred_format) {
+	return p_use_hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : (p_supports_packed_hdr ? RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 : p_preferred_format);
+}
+
+bool RenderForwardMobile::_is_auxiliary_warmup_viewport_size(const Size2i &p_internal_size) {
+	return p_internal_size.x <= 64 && p_internal_size.y <= 64;
 }

@@ -31,14 +31,25 @@
 #include "shader_rd.h"
 
 #include "core/config/engine.h"
+#include "core/config/project_settings.h"
 #include "core/io/compression.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
+#include "core/os/thread.h"
 #include "core/string/string_builder.h"
 #include "core/version.h"
 #include "servers/rendering/shader_include_db.h"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <atomic>
+
+#if defined(UNIX_ENABLED) || defined(__APPLE__) || defined(ANDROID_ENABLED)
+#include <sys/time.h>
+#endif
 
 #if defined(MACOS_ENABLED)
 #include <malloc/malloc.h>
@@ -92,17 +103,12 @@ struct MobileShaderCompileGate {
 
 struct MobileShaderCompileGuard {
 	MobileShaderCompileGate &gate;
-	bool acquired = false;
-	explicit MobileShaderCompileGuard(MobileShaderCompileGate &p_gate, bool p_acquire = true) :
-			gate(p_gate), acquired(p_acquire) {
-		if (acquired) {
-			gate.acquire();
-		}
+	explicit MobileShaderCompileGuard(MobileShaderCompileGate &p_gate) :
+			gate(p_gate) {
+		gate.acquire();
 	}
 	~MobileShaderCompileGuard() {
-		if (acquired) {
-			gate.release();
-		}
+		gate.release();
 	}
 	MobileShaderCompileGuard(const MobileShaderCompileGuard &) = delete;
 	MobileShaderCompileGuard &operator=(const MobileShaderCompileGuard &) = delete;
@@ -538,41 +544,31 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 	}
 
 	{
-		Vector<uint8_t> shader_data;
-		{
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
-			// Release MobileShaderCompileGate before calling shader_create_from_bytecode_with_samplers()
-			// so the gate is never held while acquiring RenderingDevice's mutex (avoids AB-BA deadlock
-			// with synchronous RenderThread compilation), and bypass the gate for synchronous compiles.
-			MobileShaderCompileGuard mobile_compile_guard(get_mobile_shader_compile_gate(), !synchronous_compilation);
+		MobileShaderCompileGuard mobile_compile_guard(get_mobile_shader_compile_gate());
 #endif
-			Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
-			const Vector<uint64_t> variant_dynamic_buffers = variant_defines[variant].use_dynamic_buffers ? dynamic_buffers : Vector<uint64_t>();
-			Vector<RD::ShaderStageSPIRVData> variant_stages = compile_stages(variant_stage_sources, variant_dynamic_buffers);
-			ERR_FAIL_COND(variant_stages.is_empty());
 
-			shader_data = RD::get_singleton()->shader_compile_binary_from_spirv(variant_stages, name + ":" + itos(variant));
-			ERR_FAIL_COND(shader_data.is_empty());
-		}
+		Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
+		const Vector<uint64_t> variant_dynamic_buffers = variant_defines[variant].use_dynamic_buffers ? dynamic_buffers : Vector<uint64_t>();
+		Vector<RD::ShaderStageSPIRVData> variant_stages = compile_stages(variant_stage_sources, variant_dynamic_buffers);
+		ERR_FAIL_COND(variant_stages.is_empty());
+
+		Vector<uint8_t> shader_data = RD::get_singleton()->shader_compile_binary_from_spirv(variant_stages, name + ":" + itos(variant));
+		ERR_FAIL_COND(shader_data.is_empty());
 
 		{
-			const RID placeholder = p_data.version->variants[variant];
-			RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, placeholder, immutable_samplers);
-			if (shader.is_valid()) {
-				p_data.version->variants.write[variant] = shader;
-				p_data.version->variant_compiled.write[variant] = 1;
+			RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, p_data.version->variants[variant], immutable_samplers);
+			p_data.version->variants.write[variant] = shader;
+			p_data.version->variant_compiled.write[variant] = shader.is_valid() ? 1 : 0;
 #if ENABLE_SHADER_CACHE
-				if (shader_cache_user_dir_valid) {
-					p_data.version->variant_data.write[variant] = shader_data;
-				}
-#endif
-			} else {
-				// Leave placeholder intact in variants[] so _finish_version_group() frees it
-				// on the render thread (free_rid() is render-thread-guarded).
-				p_data.version->variant_compiled.write[variant] = 0;
+			if (shader_cache_user_dir_valid && shader.is_valid()) {
+				p_data.version->variant_data.write[variant] = shader_data;
 			}
+#endif
 		}
 #if defined(MACOS_ENABLED) || defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
+		variant_stages.clear();
+		variant_stage_sources.clear();
 		shader_data.clear();
 #endif
 	}
@@ -757,7 +753,321 @@ String ShaderRD::_version_get_sha1(Version *p_version) const {
 }
 
 static const char *shader_file_header = "GDSC";
-static const uint32_t cache_file_version = 5;
+static constexpr uint32_t cache_file_version = 6;
+static constexpr uint32_t cache_file_version_v5 = 5;
+static constexpr uint32_t SHADER_CACHE_MAX_VARIANT_BYTES = 64u * 1024u * 1024u;
+static constexpr uint64_t SHADER_CACHE_MAX_FILE_BYTES = 128ull * 1024ull * 1024ull;
+static constexpr uint64_t SHADER_CACHE_SOFT_CAP_BYTES = 128ull * 1024ull * 1024ull;
+static constexpr uint64_t SHADER_CACHE_PRUNE_INTERVAL_BYTES = 8ull * 1024ull * 1024ull;
+static constexpr uint32_t SHADER_CACHE_PATH_LOCK_STRIPES = 64u;
+
+namespace {
+
+Mutex &get_shader_cache_path_mutex(const String &p_global_path) {
+	static Mutex stripes[SHADER_CACHE_PATH_LOCK_STRIPES];
+	return stripes[p_global_path.hash() % SHADER_CACHE_PATH_LOCK_STRIPES];
+}
+
+String globalize_shader_cache_path(const String &p_path) {
+	if (p_path.is_empty()) {
+		return p_path;
+	}
+	if (ProjectSettings::get_singleton() != nullptr) {
+		return ProjectSettings::get_singleton()->globalize_path(p_path);
+	}
+	return p_path;
+}
+
+void touch_shader_cache_mtime_throttled(const String &p_global_path) {
+#if defined(UNIX_ENABLED) || defined(__APPLE__) || defined(ANDROID_ENABLED)
+	if (p_global_path.is_empty() || OS::get_singleton() == nullptr) {
+		return;
+	}
+	const uint64_t mtime = FileAccess::get_modified_time(p_global_path);
+	const uint64_t now = static_cast<uint64_t>(OS::get_singleton()->get_unix_time());
+	if (mtime == 0 || (now > mtime && (now - mtime) >= 60u)) {
+		CharString utf8 = p_global_path.utf8();
+		(void)::utimes(utf8.get_data(), nullptr);
+	}
+#else
+	(void)p_global_path;
+#endif
+}
+
+void remove_dir_recursive_absolute(const String &p_dir_path) {
+	Ref<DirAccess> da = DirAccess::open(p_dir_path);
+	if (da.is_null()) {
+		return;
+	}
+	da->list_dir_begin();
+	String entry = da->get_next();
+	while (!entry.is_empty()) {
+		if (entry != "." && entry != "..") {
+			const String full = p_dir_path.path_join(entry);
+			if (da->current_is_dir()) {
+				remove_dir_recursive_absolute(full);
+			} else {
+				DirAccess::remove_absolute(full);
+			}
+		}
+		entry = da->get_next();
+	}
+	da->list_dir_end();
+	DirAccess::remove_absolute(p_dir_path);
+}
+
+struct ShaderCacheFileEntry {
+	String path;
+	uint64_t size = 0;
+	uint64_t mtime = 0;
+};
+
+void scan_shader_cache_dir_recursive(const String &p_dir_path, bool p_is_root, bool p_startup_cleanup, uint64_t p_now_unix, LocalVector<ShaderCacheFileEntry> &r_entries, uint64_t &r_total_bytes) {
+	Ref<DirAccess> da = DirAccess::open(p_dir_path);
+	if (da.is_null()) {
+		return;
+	}
+	uint32_t remaining_entries = 0;
+	da->list_dir_begin();
+	String entry = da->get_next();
+	while (!entry.is_empty()) {
+		if (entry != "." && entry != "..") {
+			const String full = p_dir_path.path_join(entry);
+			if (da->current_is_dir()) {
+				scan_shader_cache_dir_recursive(full, false, p_startup_cleanup, p_now_unix, r_entries, r_total_bytes);
+				if (DirAccess::dir_exists_absolute(full)) {
+					++remaining_entries;
+				}
+			} else if (entry.contains(".tmp.") || entry.ends_with(".tmp")) {
+				bool remove_tmp = p_startup_cleanup;
+				if (!remove_tmp) {
+					const uint64_t mtime = FileAccess::get_modified_time(full);
+					if (mtime > 0 && p_now_unix > mtime && (p_now_unix - mtime) >= 60u) {
+						remove_tmp = true;
+					}
+				}
+				if (remove_tmp) {
+					DirAccess::remove_absolute(full);
+				} else {
+					++remaining_entries;
+				}
+			} else {
+				const int64_t fsize = FileAccess::get_size(full);
+				const uint64_t size_u64 = fsize > 0 ? static_cast<uint64_t>(fsize) : 0u;
+				const uint64_t mtime = FileAccess::get_modified_time(full);
+				r_entries.push_back(ShaderCacheFileEntry{ full, size_u64, mtime });
+				r_total_bytes += size_u64;
+				++remaining_entries;
+			}
+		}
+		entry = da->get_next();
+	}
+	da->list_dir_end();
+	if (p_startup_cleanup && !p_is_root && remaining_entries == 0) {
+		DirAccess::remove_absolute(p_dir_path);
+	}
+}
+
+std::atomic<uint64_t> s_shader_cache_bytes_written_since_prune{ 0 };
+std::atomic<bool> s_shader_cache_pruning{ false };
+
+struct ScopedAtomicBoolReset {
+	std::atomic<bool> &flag;
+	explicit ScopedAtomicBoolReset(std::atomic<bool> &p_flag) :
+			flag(p_flag) {}
+	~ScopedAtomicBoolReset() {
+		flag.store(false, std::memory_order_release);
+	}
+};
+
+struct OptionalMutexLock {
+	Mutex *mutex = nullptr;
+	explicit OptionalMutexLock(Mutex *p_mutex) :
+			mutex(p_mutex) {
+		if (mutex != nullptr) {
+			mutex->lock();
+		}
+	}
+	~OptionalMutexLock() {
+		if (mutex != nullptr) {
+			mutex->unlock();
+		}
+	}
+};
+
+} // namespace
+
+bool ShaderRD::load_shader_cache_bytes(const PackedByteArray &p_bytes, const LocalVector<int> &p_group_variants, const Vector<bool> &p_variants_enabled, bool p_allow_v5, Vector<Vector<uint8_t>> &r_variant_data, bool &r_corrupt) {
+	r_corrupt = false;
+	const size_t total_len = static_cast<size_t>(p_bytes.size());
+	if (total_len < 12u || total_len > SHADER_CACHE_MAX_FILE_BYTES) {
+		r_corrupt = true;
+		return false;
+	}
+	const uint8_t *ptr = p_bytes.ptr();
+	if (memcmp(ptr, shader_file_header, 4) != 0) {
+		r_corrupt = true;
+		return false;
+	}
+
+	uint32_t file_version = 0;
+	memcpy(&file_version, ptr + 4, sizeof(uint32_t));
+
+	size_t payload_end = 0;
+	if (file_version == cache_file_version) {
+		if (total_len < 16u) {
+			r_corrupt = true;
+			return false;
+		}
+		payload_end = total_len - sizeof(uint32_t);
+		uint32_t stored_crc = 0;
+		memcpy(&stored_crc, ptr + payload_end, sizeof(uint32_t));
+		const uint32_t computed_crc = static_cast<uint32_t>(crc32(0, ptr, static_cast<uInt>(payload_end)));
+		if (computed_crc != stored_crc) {
+			r_corrupt = true;
+			return false;
+		}
+	} else if (p_allow_v5 && file_version == cache_file_version_v5) {
+		payload_end = total_len;
+	} else {
+		r_corrupt = true;
+		return false;
+	}
+
+	uint32_t variant_count = 0;
+	memcpy(&variant_count, ptr + 8, sizeof(uint32_t));
+	if (variant_count != static_cast<uint32_t>(p_group_variants.size())) {
+		r_corrupt = true;
+		return false;
+	}
+
+	Vector<Vector<uint8_t>> parsed_variants;
+	parsed_variants.resize(variant_count);
+
+	size_t pos = 12u;
+	for (uint32_t i = 0; i < variant_count; ++i) {
+		const int variant_id = p_group_variants[i];
+		if (variant_id < 0 || variant_id >= p_variants_enabled.size() || variant_id >= r_variant_data.size()) {
+			r_corrupt = true;
+			return false;
+		}
+		if (payload_end - pos < sizeof(uint32_t)) {
+			r_corrupt = true;
+			return false;
+		}
+		uint32_t variant_size = 0;
+		memcpy(&variant_size, ptr + pos, sizeof(uint32_t));
+		pos += sizeof(uint32_t);
+
+		const size_t remaining_bytes = payload_end - pos;
+		if (variant_size > remaining_bytes || variant_size > SHADER_CACHE_MAX_VARIANT_BYTES) {
+			r_corrupt = true;
+			return false;
+		}
+
+		if (!p_variants_enabled[variant_id]) {
+			pos += variant_size;
+			continue;
+		}
+		if (variant_size == 0) {
+			return false;
+		}
+
+		Vector<uint8_t> variant_bytes;
+		variant_bytes.resize(variant_size);
+		memcpy(variant_bytes.ptrw(), ptr + pos, variant_size);
+		pos += variant_size;
+		parsed_variants.write[i] = std::move(variant_bytes);
+	}
+
+	if (pos != payload_end) {
+		r_corrupt = true;
+		return false;
+	}
+
+	for (uint32_t i = 0; i < variant_count; ++i) {
+		const int variant_id = p_group_variants[i];
+		if (p_variants_enabled[variant_id]) {
+			r_variant_data.write[variant_id] = std::move(parsed_variants.write[i]);
+		}
+	}
+	return true;
+}
+
+bool ShaderRD::save_shader_cache_file_atomic(const String &p_path, const PackedByteArray &p_bytes) {
+	if (p_path.is_empty() || p_bytes.is_empty()) {
+		return false;
+	}
+	const String global_path = globalize_shader_cache_path(p_path);
+	MutexLock path_lock(get_shader_cache_path_mutex(global_path));
+
+	const String parent_dir = global_path.get_base_dir();
+	if (!parent_dir.is_empty()) {
+		DirAccess::make_dir_recursive_absolute(parent_dir);
+	}
+
+	const int64_t pid = OS::get_singleton() != nullptr ? int64_t(OS::get_singleton()->get_process_id()) : 0;
+	const String tmp_path = vformat("%s.tmp.%d.%x", global_path, pid, int64_t(Thread::get_caller_id()));
+
+	bool write_ok = false;
+	{
+		Ref<FileAccess> f = FileAccess::open(tmp_path, FileAccess::WRITE);
+		if (f.is_valid()) {
+			f->store_buffer(p_bytes);
+			f->flush();
+			write_ok = (f->get_error() == OK);
+		}
+	}
+
+	if (!write_ok) {
+		DirAccess::remove_absolute(tmp_path);
+		return false;
+	}
+
+	if (DirAccess::rename_absolute(tmp_path, global_path) != OK) {
+		DirAccess::remove_absolute(tmp_path);
+		return false;
+	}
+	return true;
+}
+
+void ShaderRD::prune_shader_cache_dir(const String &p_dir, uint64_t p_max_bytes, bool p_startup_cleanup) {
+	if (p_dir.is_empty()) {
+		return;
+	}
+	if (s_shader_cache_pruning.exchange(true, std::memory_order_acq_rel)) {
+		return;
+	}
+	ScopedAtomicBoolReset prune_guard(s_shader_cache_pruning);
+
+	const String global_dir = globalize_shader_cache_path(p_dir);
+	if (!DirAccess::dir_exists_absolute(global_dir)) {
+		return;
+	}
+
+	const uint64_t now_unix = OS::get_singleton() != nullptr ? static_cast<uint64_t>(OS::get_singleton()->get_unix_time()) : 0u;
+	LocalVector<ShaderCacheFileEntry> entries;
+	uint64_t total_bytes = 0;
+	scan_shader_cache_dir_recursive(global_dir, true, p_startup_cleanup, now_unix, entries, total_bytes);
+
+	if (p_max_bytes == 0 || total_bytes <= p_max_bytes || entries.is_empty()) {
+		return;
+	}
+
+	std::sort(entries.ptr(), entries.ptr() + entries.size(), [](const ShaderCacheFileEntry &a, const ShaderCacheFileEntry &b) {
+		if (a.mtime != b.mtime) {
+			return a.mtime < b.mtime;
+		}
+		return a.path < b.path;
+	});
+
+	for (uint32_t i = 0; i < entries.size() && total_bytes > p_max_bytes; ++i) {
+		MutexLock path_lock(get_shader_cache_path_mutex(entries[i].path));
+		if (DirAccess::remove_absolute(entries[i].path) == OK) {
+			total_bytes = (total_bytes >= entries[i].size) ? (total_bytes - entries[i].size) : 0u;
+		}
+	}
+}
 
 String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name) {
 	String sha1 = _version_get_sha1(p_version);
@@ -804,70 +1114,73 @@ void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) 
 
 bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 	String api_safe_name = String(RD::get_singleton()->get_device_api_name()).validate_filename().to_lower();
-	Ref<FileAccess> f;
+
+	auto try_load_from_dir = [&](bool p_user_dir) -> bool {
+		const String raw_path = _get_cache_file_path(p_version, p_group, api_safe_name, p_user_dir);
+		const String path = p_user_dir ? globalize_shader_cache_path(raw_path) : raw_path;
+
+		OptionalMutexLock path_lock(p_user_dir ? &get_shader_cache_path_mutex(path) : nullptr);
+
+		Ref<FileAccess> f = FileAccess::open(path, FileAccess::READ);
+		if (f.is_null()) {
+			return false;
+		}
+
+		const uint64_t file_len = f->get_length();
+		bool corrupt = false;
+		PackedByteArray file_bytes;
+		if (file_len < 12u || file_len > SHADER_CACHE_MAX_FILE_BYTES) {
+			corrupt = true;
+		} else {
+			file_bytes.resize(static_cast<int64_t>(file_len));
+			const uint64_t br = f->get_buffer(file_bytes.ptrw(), file_len);
+			const Error read_err = f->get_error();
+			if (br != file_len || (read_err != OK && read_err != ERR_FILE_EOF)) {
+				corrupt = true;
+			}
+		}
+		f.unref();
+
+		bool loaded = false;
+		if (!corrupt) {
+			loaded = load_shader_cache_bytes(
+					file_bytes,
+					group_to_variant_map[p_group],
+					variants_enabled,
+					!p_user_dir,
+					p_version->variant_data,
+					corrupt);
+		}
+
+		if (corrupt && p_user_dir) {
+			WARN_PRINT(vformat("Removing corrupt ShaderRD cache file: %s", path));
+			DirAccess::remove_absolute(path);
+		} else if (loaded && p_user_dir) {
+			touch_shader_cache_mtime_throttled(path);
+		}
+		return loaded;
+	};
+
+	bool loaded = false;
 	if (shader_cache_user_dir_valid) {
-		f = FileAccess::open(_get_cache_file_path(p_version, p_group, api_safe_name, true), FileAccess::READ);
+		loaded = try_load_from_dir(true);
 	}
-
-	if (f.is_null() && shader_cache_res_dir_valid) {
-		f = FileAccess::open(_get_cache_file_path(p_version, p_group, api_safe_name, false), FileAccess::READ);
+	if (!loaded && shader_cache_res_dir_valid) {
+		loaded = try_load_from_dir(false);
 	}
-
-	if (f.is_null()) {
+	if (!loaded) {
 		const String &sha1 = _version_get_sha1(p_version);
 		print_verbose(vformat("Shader cache miss for %s", name.path_join(group_sha256[p_group]).path_join(sha1)));
 		return false;
 	}
 
-	char header[5] = { 0, 0, 0, 0, 0 };
-	f->get_buffer((uint8_t *)header, 4);
-	ERR_FAIL_COND_V(header != String(shader_file_header), false);
-
-	uint32_t file_version = f->get_32();
-	if (file_version != cache_file_version) {
-		return false; // wrong version
-	}
-
-	uint32_t variant_count = f->get_32();
-
-	ERR_FAIL_COND_V(variant_count != (uint32_t)group_to_variant_map[p_group].size(), false); //should not happen but check
-
-	for (uint32_t i = 0; i < variant_count; i++) {
-		int variant_id = group_to_variant_map[p_group][i];
-		uint32_t variant_size = f->get_32();
-		if (!variants_enabled[variant_id]) {
-			f->seek(f->get_position() + variant_size);
-			continue;
-		}
-		if (variant_size == 0) {
-			// A new variant has been requested, failing the entire load will generate it
-			print_verbose(vformat("Shader cache miss for %s due to missing variant %d", name.path_join(group_sha256[p_group]).path_join(_version_get_sha1(p_version)), variant_id));
-			return false;
-		}
-		Vector<uint8_t> variant_bytes;
-		variant_bytes.resize(variant_size);
-
-		uint32_t br = f->get_buffer(variant_bytes.ptrw(), variant_size);
-
-		ERR_FAIL_COND_V(br != variant_size, false);
-
-		p_version->variant_data.write[variant_id] = variant_bytes;
-	}
-
+	const uint32_t variant_count = group_to_variant_map[p_group].size();
 	CompileData compile_data;
 	compile_data.version = p_version;
 	compile_data.group = p_group;
 
 	// Set before spawning the group task. If a cached shader fails to load, this will be set to `false`, allowing the recompiled shader to be resaved to the cache.
 	p_version->group_loaded_from_cache.write[p_group] = true;
-
-	if (synchronous_compilation) {
-		for (uint32_t i = 0; i < variant_count; i++) {
-			_load_variant_from_cache(i, compile_data);
-		}
-		_finish_version_group(p_version, p_group);
-		return true;
-	}
 
 	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &ShaderRD::_load_variant_from_cache, compile_data, variant_count, -1, true, "LoadVariantFromCache");
 	p_version->group_compilation_tasks.write[p_group] = group_task;
@@ -879,11 +1192,14 @@ void ShaderRD::_save_to_cache(Version *p_version, int p_group) {
 	ERR_FAIL_COND(!shader_cache_user_dir_valid);
 	String api_safe_name = String(RD::get_singleton()->get_device_api_name()).validate_filename().to_lower();
 	const String &path = _get_cache_file_path(p_version, p_group, api_safe_name, true);
-	Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
-	ERR_FAIL_COND(f.is_null());
-
 	PackedByteArray shader_cache_bytes = ShaderRD::save_shader_cache_bytes(group_to_variant_map[p_group], p_version->variant_data);
-	f->store_buffer(shader_cache_bytes);
+	if (save_shader_cache_file_atomic(path, shader_cache_bytes)) {
+		const uint64_t written = s_shader_cache_bytes_written_since_prune.fetch_add(static_cast<uint64_t>(shader_cache_bytes.size()), std::memory_order_relaxed) + static_cast<uint64_t>(shader_cache_bytes.size());
+		if (written >= SHADER_CACHE_PRUNE_INTERVAL_BYTES) {
+			s_shader_cache_bytes_written_since_prune.store(0u, std::memory_order_relaxed);
+			prune_shader_cache_dir(shader_cache_user_dir, SHADER_CACHE_SOFT_CAP_BYTES, false);
+		}
+	}
 }
 
 void ShaderRD::_allocate_placeholders(Version *p_version, int p_group) {
@@ -904,9 +1220,6 @@ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 	if (!_version_group_enabled(p_version, p_group)) {
 		return;
 	}
-	if (p_version->variants.is_empty()) {
-		return;
-	}
 
 	p_version->dirty = false;
 
@@ -923,14 +1236,6 @@ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 	compile_data.group = p_group;
 
 	const int variant_count = group_to_variant_map[p_group].size();
-	if (synchronous_compilation) {
-		p_version->group_loaded_from_cache.write[p_group] = false;
-		for (int i = 0; i < variant_count; i++) {
-			_compile_variant(i, compile_data);
-		}
-		_finish_version_group(p_version, p_group);
-		return;
-	}
 #if defined(MACOS_ENABLED) || defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
 	// BUG-231 / W40-A1: Cap concurrent cold shader-variant compilation tasks on unified-memory
 	// macOS / iOS / Android hosts so glslang + SPIRV-Cross do not fan out across all cores
@@ -952,10 +1257,6 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 	WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
 	p_version->group_compilation_tasks.write[p_group] = 0;
 
-	_finish_version_group(p_version, p_group);
-}
-
-void ShaderRD::_finish_version_group(Version *p_version, int p_group) {
 	bool all_valid = true;
 
 	for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
@@ -963,16 +1264,19 @@ void ShaderRD::_finish_version_group(Version *p_version, int p_group) {
 		if (!variants_enabled[variant_id]) {
 			continue; // Disabled.
 		}
-		if (p_version->variants[variant_id].is_null() || variant_id >= p_version->variant_compiled.size() || p_version->variant_compiled[variant_id] == 0) {
+		if (p_version->variants[variant_id].is_null()) {
 			all_valid = false;
 			break;
 		}
 	}
 
 	if (!all_valid) {
-		// Clear all allocated versions and placeholders if they exist.
-		for (int i = 0; i < p_version->variants.size(); i++) {
-			if (p_version->variants[i].is_valid()) {
+		// Clear versions if they exist.
+		for (int i = 0; i < variant_defines.size(); i++) {
+			if (!variants_enabled[i] || !_version_group_enabled(p_version, variant_defines[i].group)) {
+				continue; // Disabled.
+			}
+			if (!p_version->variants[i].is_null()) {
 				RD::get_singleton()->free_rid(p_version->variants[i]);
 			}
 		}
@@ -1026,9 +1330,6 @@ void ShaderRD::_version_set(Version *p_version, const HashMap<String, String> &p
 				continue;
 			}
 			_compile_version_start(p_version, i);
-			if (p_version->variants.is_empty()) {
-				break;
-			}
 		}
 		p_version->initialize_needed = false;
 	}
@@ -1178,9 +1479,6 @@ bool ShaderRD::version_is_valid(RID p_version) {
 				continue;
 			}
 			_compile_version_start(version, i);
-			if (version->variants.is_empty()) {
-				break;
-			}
 		}
 	}
 
@@ -1279,6 +1577,67 @@ void ShaderRD::version_enable_group(RID p_version, int p_group) {
 	}
 }
 
+void ShaderRD::version_start_group_compile(RID p_version, int p_group) {
+	ERR_FAIL_INDEX(p_group, group_enabled.size());
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL(version);
+
+	MutexLock lock(*version->mutex);
+	if (version->groups_enabled.size() < group_enabled.size()) {
+		version->groups_enabled.resize_initialized(group_enabled.size());
+	}
+	if (version->dirty) {
+		version->groups_enabled.write[p_group] = true;
+		_initialize_version(version);
+		for (int i = 0; i < group_enabled.size(); i++) {
+			if (!_version_group_enabled(version, i)) {
+				_allocate_placeholders(version, i);
+				continue;
+			}
+			_compile_version_start(version, i);
+		}
+		version->initialize_needed = false;
+		return;
+	}
+	if (_version_group_enabled(version, p_group)) {
+		return;
+	}
+	version->groups_enabled.write[p_group] = true;
+	_compile_version_start(version, p_group);
+}
+
+bool ShaderRD::version_is_group_compile_done(RID p_version, int p_group) {
+	ERR_FAIL_INDEX_V(p_group, group_enabled.size(), true);
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL_V(version, true);
+
+	MutexLock lock(*version->mutex);
+	if (version->dirty || !_version_group_enabled(version, p_group)) {
+		return false;
+	}
+	if (p_group >= version->group_compilation_tasks.size()) {
+		return true;
+	}
+	WorkerThreadPool::GroupID group_task = version->group_compilation_tasks[p_group];
+	if (group_task == 0) {
+		return true;
+	}
+	return WorkerThreadPool::get_singleton()->is_group_task_completed(group_task);
+}
+
+bool ShaderRD::version_finish_group_compile(RID p_version, int p_group) {
+	ERR_FAIL_INDEX_V(p_group, group_enabled.size(), false);
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL_V(version, false);
+
+	MutexLock lock(*version->mutex);
+	if (version->dirty || !_version_group_enabled(version, p_group)) {
+		return false;
+	}
+	_compile_version_end(version, p_group);
+	return version->valid;
+}
+
 bool ShaderRD::version_is_group_enabled(RID p_version, int p_group) {
 	ERR_FAIL_INDEX_V(p_group, group_enabled.size(), false);
 	Version *version = version_owner.get_or_null(p_version);
@@ -1353,10 +1712,11 @@ void ShaderRD::initialize(const Vector<String> &p_variant_defines, const String 
 void ShaderRD::_initialize_cache() {
 	shader_cache_user_dir_valid = !shader_cache_user_dir.is_empty();
 	shader_cache_res_dir_valid = !shader_cache_res_dir.is_empty();
-	if (!shader_cache_user_dir_valid) {
+	if (!shader_cache_user_dir_valid && !shader_cache_res_dir_valid) {
 		return;
 	}
 
+	HashSet<String> active_group_hashes;
 	for (const KeyValue<int, LocalVector<int>> &E : group_to_variant_map) {
 		StringBuilder hash_build;
 
@@ -1380,35 +1740,57 @@ void ShaderRD::_initialize_cache() {
 		}
 
 		group_sha256[E.key] = hash_build.as_string().sha256_text();
+		active_group_hashes.insert(group_sha256[E.key]);
 
-		if (!shader_cache_user_dir.is_empty()) {
-			// Validate if it's possible to write to all the directories required by in the user directory.
+		if (shader_cache_user_dir_valid) {
+			// Validate if it's possible to write to all the directories required in the user directory.
 			Ref<DirAccess> d = DirAccess::open(shader_cache_user_dir);
 			if (d.is_null()) {
 				shader_cache_user_dir_valid = false;
-				ERR_FAIL_MSG(vformat("Unable to open shader cache directory at %s.", shader_cache_user_dir));
-			}
-
-			if (d->change_dir(name) != OK) {
-				Error err = d->make_dir(name);
-				if (err != OK) {
-					shader_cache_user_dir_valid = false;
-					ERR_FAIL_MSG(vformat("Unable to create shader cache directory %s at %s.", name, shader_cache_user_dir));
+				ERR_PRINT(vformat("Unable to open shader cache directory at %s.", shader_cache_user_dir));
+			} else {
+				if (d->change_dir(name) != OK) {
+					Error err = d->make_dir(name);
+					if (err != OK) {
+						shader_cache_user_dir_valid = false;
+						ERR_PRINT(vformat("Unable to create shader cache directory %s at %s.", name, shader_cache_user_dir));
+					} else {
+						d->change_dir(name);
+					}
 				}
-
-				d->change_dir(name);
-			}
-
-			if (d->change_dir(group_sha256[E.key]) != OK) {
-				Error err = d->make_dir(group_sha256[E.key]);
-				if (err != OK) {
-					shader_cache_user_dir_valid = false;
-					ERR_FAIL_MSG(vformat("Unable to create shader cache directory %s/%s at %s.", name, group_sha256[E.key], shader_cache_user_dir));
+				if (shader_cache_user_dir_valid && d->change_dir(group_sha256[E.key]) != OK) {
+					Error err = d->make_dir(group_sha256[E.key]);
+					if (err != OK) {
+						shader_cache_user_dir_valid = false;
+						ERR_PRINT(vformat("Unable to create shader cache directory %s/%s at %s.", name, group_sha256[E.key], shader_cache_user_dir));
+					}
 				}
 			}
 		}
 
 		print_verbose("Shader '" + name + "' (group " + itos(E.key) + ") SHA256: " + group_sha256[E.key]);
+	}
+
+	if (shader_cache_user_dir_valid && !name.is_empty()) {
+		// Prune stale group_sha256 orphan directories from previous builds under <user_dir>/<name>/.
+		const String shader_dir = globalize_shader_cache_path(shader_cache_user_dir).path_join(name);
+		Ref<DirAccess> sd = DirAccess::open(shader_dir);
+		if (sd.is_valid()) {
+			sd->list_dir_begin();
+			String entry = sd->get_next();
+			while (!entry.is_empty()) {
+				if (entry != "." && entry != "..") {
+					const String full = shader_dir.path_join(entry);
+					if (sd->current_is_dir() && !active_group_hashes.has(entry)) {
+						remove_dir_recursive_absolute(full);
+					} else if (!sd->current_is_dir() && (entry.contains(".tmp.") || entry.ends_with(".tmp"))) {
+						DirAccess::remove_absolute(full);
+					}
+				}
+				entry = sd->get_next();
+			}
+			sd->list_dir_end();
+		}
 	}
 }
 
@@ -1450,7 +1832,7 @@ void ShaderRD::initialize(const Vector<VariantDefine> &p_variant_defines, const 
 		}
 	}
 
-	if (!shader_cache_user_dir.is_empty()) {
+	if (!shader_cache_user_dir.is_empty() || !shader_cache_res_dir.is_empty()) {
 		group_sha256.resize(max_group_id + 1);
 		_initialize_cache();
 	}
@@ -1536,11 +1918,12 @@ Vector<RD::ShaderStageSPIRVData> ShaderRD::compile_stages(const Vector<String> &
 PackedByteArray ShaderRD::save_shader_cache_bytes(const LocalVector<int> &p_variants, const Vector<Vector<uint8_t>> &p_variant_data) {
 	uint32_t variant_count = p_variants.size();
 	PackedByteArray bytes;
-	int64_t total_size = 0;
-	total_size += 4 + sizeof(uint32_t) * 2;
+	int64_t total_size = 4 + sizeof(uint32_t) * 2;
 	for (uint32_t i = 0; i < variant_count; i++) {
 		total_size += sizeof(uint32_t) + p_variant_data[p_variants[i]].size();
 	}
+	// Trailing CRC32 checksum (v6).
+	total_size += sizeof(uint32_t);
 
 	bytes.resize(total_size);
 
@@ -1548,20 +1931,29 @@ PackedByteArray ShaderRD::save_shader_cache_bytes(const LocalVector<int> &p_vari
 	memcpy(bytes_ptr, shader_file_header, 4);
 	bytes_ptr += 4;
 
-	*(uint32_t *)(bytes_ptr) = cache_file_version;
+	const uint32_t version = cache_file_version;
+	memcpy(bytes_ptr, &version, sizeof(uint32_t));
 	bytes_ptr += sizeof(uint32_t);
 
-	*(uint32_t *)(bytes_ptr) = variant_count;
+	memcpy(bytes_ptr, &variant_count, sizeof(uint32_t));
 	bytes_ptr += sizeof(uint32_t);
 
 	for (uint32_t i = 0; i < variant_count; i++) {
 		int variant_id = p_variants[i];
-		*(uint32_t *)(bytes_ptr) = uint32_t(p_variant_data[variant_id].size());
+		const uint32_t vsize = static_cast<uint32_t>(p_variant_data[variant_id].size());
+		memcpy(bytes_ptr, &vsize, sizeof(uint32_t));
 		bytes_ptr += sizeof(uint32_t);
 
-		memcpy(bytes_ptr, p_variant_data[variant_id].ptr(), p_variant_data[variant_id].size());
-		bytes_ptr += p_variant_data[variant_id].size();
+		if (vsize > 0) {
+			memcpy(bytes_ptr, p_variant_data[variant_id].ptr(), vsize);
+			bytes_ptr += vsize;
+		}
 	}
+
+	const size_t payload_bytes = static_cast<size_t>(bytes_ptr - bytes.ptrw());
+	const uint32_t checksum = static_cast<uint32_t>(crc32(0, bytes.ptr(), static_cast<uInt>(payload_bytes)));
+	memcpy(bytes_ptr, &checksum, sizeof(uint32_t));
+	bytes_ptr += sizeof(uint32_t);
 
 	DEV_ASSERT((bytes.ptrw() + bytes.size()) == bytes_ptr);
 	return bytes;

@@ -853,7 +853,7 @@ private:
 	String _pipeline_cache_fingerprint() const;
 	String _pipeline_get_cache_path() const;
 	bool _is_archive_cap_enforced() const {
-		return !archive_fail_on_miss && pipeline_cache_mode != PipelineCacheMode::PERSIST;
+		return !archive_fail_on_miss;
 	}
 	String _pipeline_get_compute_cache_path() const;
 #if TARGET_OS_OSX
@@ -910,10 +910,12 @@ private:
 #endif
 
 public:
+	static String compute_pipeline_cache_fingerprint(const String &p_device_name, uint32_t p_api_major, uint32_t p_api_minor);
 	virtual bool pipeline_cache_create(const Vector<uint8_t> &p_data) override final;
 	virtual void pipeline_cache_free() override final;
 	virtual size_t pipeline_cache_query_size() override final;
 	virtual Vector<uint8_t> pipeline_cache_serialize() override final;
+	virtual void pipeline_cache_wait_pending_tasks() override final;
 
 #pragma mark Rendering
 

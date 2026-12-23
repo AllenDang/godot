@@ -2393,6 +2393,8 @@ public:
 	bool raytracing_pipeline_is_valid(RID p_pipeline);
 
 	void update_pipeline_cache(bool p_closing = false, bool p_force_sync_flush = false);
+	void flush_and_stall_for_background();
+	void wait_pipeline_cache_pending_tasks();
 
 	_FORCE_INLINE_ bool is_pipeline_cache_enabled() const { return pipeline_cache_enabled; }
 

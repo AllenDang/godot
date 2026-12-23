@@ -30,8 +30,11 @@
 
 #pragma once
 
+#include "core/object/worker_thread_pool.h"
+#include "core/os/mutex.h"
 #include "servers/rendering/renderer_rd/shaders/particles_external_guard.glsl.gen.h"
 
+#include <atomic>
 #include <cstddef>
 
 namespace RendererRD {
@@ -89,6 +92,14 @@ public:
 	};
 	static constexpr uint32_t MAX_STAGE_STORAGE_BUFFERS = 8u;
 	static constexpr uint32_t FUSED_STAGE_STORAGE_BUFFERS = 10u;
+	static constexpr uint32_t GROUP_COUNT = 3u;
+	static constexpr uint32_t FUSED_GROUP_INDEX = 2u;
+	enum class AsyncStepStatus {
+		IDLE,
+		IN_PROGRESS,
+		COMPLETED,
+		FAILED,
+	};
 	static constexpr bool is_fused_mode(Mode p_mode) {
 		return p_mode >= INIT_FINALIZE && p_mode < MODE_COUNT;
 	}
@@ -171,18 +182,49 @@ public:
 	};
 
 private:
+	enum class GroupPhase {
+		NONE = 0,
+		SHADER_COMPILING = 1,
+		SHADER_DONE_AWAITING_PIPELINE = 2,
+		PIPELINE_CREATING = 3,
+	};
+	struct AsyncPipelineJob {
+		RD *rd = nullptr;
+		std::atomic<bool> *cancel_flag = nullptr;
+		LocalVector<Pair<int, RID>> shader_variants;
+		LocalVector<Pair<int, RID>> created_pipelines;
+		Error error = OK;
+		std::atomic<bool> finished{ false };
+	};
+
 	ParticlesExternalGuardShaderRD *shader = nullptr;
 	RID shader_version;
 	RID pipelines[MODE_COUNT];
-	bool mode_failed[MODE_COUNT] = {};
 	bool initialized = false;
 	bool supports_fused = false;
 	bool ready = false;
+	uint32_t completed_group_mask = 0;
+	int active_group = -1;
+	GroupPhase active_phase = GroupPhase::NONE;
+	WorkerThreadPool::TaskID active_pipeline_task = WorkerThreadPool::INVALID_TASK_ID;
+	AsyncPipelineJob *active_pipeline_job = nullptr;
+	mutable Mutex async_state_mutex;
+	std::atomic<bool> cancel_requested{ false };
+	std::atomic<uint32_t> completed_groups_atomic{ 0 };
+	std::atomic<bool> terminal_done_atomic{ false };
+	std::atomic<int> terminal_error_atomic{ int(ERR_UNCONFIGURED) };
 #ifdef TESTS_ENABLED
 	bool standalone_rd_test_owner = false;
 #endif
+	static void _pipeline_create_task_func(void *p_userdata);
 	Error _require_main_render_thread() const;
 	Error _clear_pipeline_prefix();
+	Error _initialize_shader_shell_impl();
+	bool _kick_pipeline_create_for_active_group();
+	Error _adopt_or_sync_active_group(bool p_blocking);
+	Error _create_group_pipelines_sync(int p_group);
+	void _update_progress_atomics();
+	void _mark_terminal_error(Error p_err);
 	Error _prepare_pipelines_impl();
 	Error _release_pipelines_impl();
 
@@ -192,22 +234,28 @@ public:
 	ParticlesExternalGuard &operator=(const ParticlesExternalGuard &) = delete;
 	~ParticlesExternalGuard();
 
-	// Validates device limits and initializes lazy per-mode shader groups
-	// without eagerly compiling variants or pipelines.
+	static Vector<ShaderRD::VariantDefine> build_variant_defines();
+
+	// Lightweight RT-only shader shell setup (0 compilation).
+	Error initialize_shader_shell();
+	// Non-blocking grouped async preparation step (<= 1 group in flight).
+	AsyncStepStatus step_async_prepare(bool p_paused);
+	// Cancel and join any in-flight background task before release/destruction.
+	void request_cancel_and_wait_async();
+	// Thread-safe queries for DeferredShaderWarmup and C-ABI status polling.
+	bool is_bg_idle() const;
+	void get_async_progress(uint32_t &r_completed_groups, uint32_t &r_total_groups, bool &r_done) const;
+	Error get_terminal_error() const { return static_cast<Error>(terminal_error_atomic.load(std::memory_order_acquire)); }
+
+	// Creates all actual shaders/pipelines or leaves no ready bundle.
 	// No buffer/uniform-set allocation, dispatch or checked-record claim occurs.
 	Error prepare_pipelines();
-	// Compiles the shader variant and compute pipeline for a single mode on demand.
-	// Must be called on the main render thread outside an active compute list.
-	Error prepare_mode(Mode p_mode);
 #ifdef TESTS_ENABLED
 	Error prepare_pipelines_standalone_rd();
 	Error release_pipelines_standalone_rd();
 #endif
 	bool is_prepared() const { return ready; }
-	bool is_fused_supported() const { return ready && supports_fused; }
-	// Lock-free O(1) lookup of an already-prepared mode pipeline; safe inside compute lists.
 	RID get_pipeline(Mode p_mode) const;
-	// Ensures p_mode's shader and compute pipeline are prepared, then returns the shader RID.
 	RID get_shader(Mode p_mode);
 	// Call on main RT only, once the original owner has retired all native uses.
 	Error release_pipelines();

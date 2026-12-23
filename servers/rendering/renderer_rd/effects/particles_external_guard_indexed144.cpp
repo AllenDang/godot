@@ -48,12 +48,139 @@ Error ParticlesExternalGuardIndexed144::_require_main_render_thread() const {
 	return OK;
 }
 
+Vector<ShaderRD::VariantDefine> ParticlesExternalGuardIndexed144::build_variant_defines() {
+	Vector<ShaderRD::VariantDefine> defines;
+	defines.resize(MODE_COUNT);
+	// Group 0: Non-fused variants (8).
+	// Group 1: Fused MODE_INIT_FINALIZE variants (3).
+	// All groups start disabled (default_enabled = false) so cold startup does zero compilation.
+	defines.write[INIT] = ShaderRD::VariantDefine(0, "\n#define MODE_INIT\n", false);
+	defines.write[VALIDATE] = ShaderRD::VariantDefine(0, "\n#define MODE_VALIDATE\n", false);
+	defines.write[FINALIZE] = ShaderRD::VariantDefine(0, "\n#define MODE_FINALIZE\n", false);
+	defines.write[INIT_EMPTY] = ShaderRD::VariantDefine(0, "\n#define MODE_INIT\n#define MODE_EMPTY\n", false);
+	defines.write[FINALIZE_EMPTY] = ShaderRD::VariantDefine(0, "\n#define MODE_FINALIZE\n#define MODE_EMPTY\n", false);
+	defines.write[INIT_NO_MOTION] = ShaderRD::VariantDefine(0, "\n#define MODE_INIT\n#define MOTION_DISABLED\n", false);
+	defines.write[VALIDATE_NO_MOTION] = ShaderRD::VariantDefine(0, "\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n", false);
+	defines.write[FINALIZE_NO_MOTION] = ShaderRD::VariantDefine(0, "\n#define MODE_FINALIZE\n#define MOTION_DISABLED\n", false);
+	defines.write[INIT_FINALIZE] = ShaderRD::VariantDefine(1, "\n#define MODE_INIT_FINALIZE\n", false);
+	defines.write[INIT_FINALIZE_EMPTY] = ShaderRD::VariantDefine(1, "\n#define MODE_INIT_FINALIZE\n#define MODE_EMPTY\n", false);
+	defines.write[INIT_FINALIZE_NO_MOTION] = ShaderRD::VariantDefine(1, "\n#define MODE_INIT_FINALIZE\n#define MOTION_DISABLED\n", false);
+	return defines;
+}
+
+void ParticlesExternalGuardIndexed144::_pipeline_create_task_func(void *p_userdata) {
+	AsyncPipelineJob *job = static_cast<AsyncPipelineJob *>(p_userdata);
+	for (uint32_t i = 0; i < job->shader_variants.size(); ++i) {
+		if (job->cancel_flag != nullptr && job->cancel_flag->load(std::memory_order_acquire)) {
+			job->error = ERR_BUSY;
+			break;
+		}
+		const int mode_idx = job->shader_variants[i].first;
+		const RID variant = job->shader_variants[i].second;
+		if (variant.is_null()) {
+			job->error = ERR_CANT_CREATE;
+			break;
+		}
+		const RID pipe = job->rd->compute_pipeline_create(variant);
+		if (pipe.is_null()) {
+			job->error = ERR_CANT_CREATE;
+			break;
+		}
+		job->created_pipelines.push_back({ mode_idx, pipe });
+	}
+	job->finished.store(true, std::memory_order_release);
+}
+
+void ParticlesExternalGuardIndexed144::_update_progress_atomics() {
+	uint32_t done_count = 0;
+	for (uint32_t g = 0; g < GROUP_COUNT; ++g) {
+		if ((completed_group_mask & (1u << g)) != 0u) {
+			++done_count;
+		}
+	}
+	completed_groups_atomic.store(done_count, std::memory_order_release);
+	const Error term = static_cast<Error>(terminal_error_atomic.load(std::memory_order_acquire));
+	terminal_done_atomic.store(ready || (term != ERR_UNCONFIGURED && term != OK), std::memory_order_release);
+}
+
+void ParticlesExternalGuardIndexed144::_mark_terminal_error(Error p_err) {
+	terminal_error_atomic.store(int(p_err), std::memory_order_release);
+	terminal_done_atomic.store(true, std::memory_order_release);
+}
+
+void ParticlesExternalGuardIndexed144::request_cancel_and_wait_async() {
+	cancel_requested.store(true, std::memory_order_release);
+
+	WorkerThreadPool::TaskID task_to_wait = WorkerThreadPool::INVALID_TASK_ID;
+	AsyncPipelineJob *job_to_free = nullptr;
+	int compiling_group = -1;
+	ParticlesExternalGuardIndexed144ShaderRD *compiling_shader = nullptr;
+	RID compiling_version;
+
+	{
+		MutexLock lock(async_state_mutex);
+		if (active_phase == GroupPhase::PIPELINE_CREATING) {
+			task_to_wait = active_pipeline_task;
+			active_pipeline_task = WorkerThreadPool::INVALID_TASK_ID;
+			job_to_free = active_pipeline_job;
+			active_pipeline_job = nullptr;
+		} else if (active_phase == GroupPhase::SHADER_COMPILING) {
+			compiling_group = active_group;
+			compiling_shader = shader;
+			compiling_version = shader_version;
+		}
+		active_group = -1;
+		active_phase = GroupPhase::NONE;
+	}
+
+	if (task_to_wait != WorkerThreadPool::INVALID_TASK_ID) {
+		if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
+			wtp->wait_for_task_completion(task_to_wait);
+		}
+	}
+	if (job_to_free != nullptr) {
+		if (RD *rd = RD::get_singleton()) {
+			for (uint32_t i = 0; i < job_to_free->created_pipelines.size(); ++i) {
+				const RID pipe = job_to_free->created_pipelines[i].second;
+				if (pipe.is_valid() && rd->compute_pipeline_is_valid(pipe)) {
+					rd->free_rid(pipe);
+				}
+			}
+		}
+		memdelete(job_to_free);
+	}
+	if (compiling_group >= 0 && compiling_shader != nullptr && compiling_version.is_valid()) {
+		(void)compiling_shader->version_finish_group_compile(compiling_version, compiling_group);
+	}
+}
+
+bool ParticlesExternalGuardIndexed144::is_bg_idle() const {
+	MutexLock lock(async_state_mutex);
+	if (active_phase == GroupPhase::PIPELINE_CREATING) {
+		return active_pipeline_job == nullptr || active_pipeline_job->finished.load(std::memory_order_acquire);
+	}
+	if (active_phase == GroupPhase::SHADER_COMPILING && active_group >= 0 && shader != nullptr && shader_version.is_valid()) {
+		return shader->version_is_group_compile_done(shader_version, active_group);
+	}
+	return true;
+}
+
+void ParticlesExternalGuardIndexed144::get_async_progress(uint32_t &r_completed_groups, uint32_t &r_total_groups, bool &r_done) const {
+	r_completed_groups = completed_groups_atomic.load(std::memory_order_acquire);
+	r_total_groups = GROUP_COUNT;
+	r_done = terminal_done_atomic.load(std::memory_order_acquire);
+}
+
 Error ParticlesExternalGuardIndexed144::_clear_pipeline_prefix() {
 	ready = false;
-	supports_fused = false;
+	completed_group_mask = 0;
+	{
+		MutexLock lock(async_state_mutex);
+		active_group = -1;
+		active_phase = GroupPhase::NONE;
+	}
 	RD *rd = RD::get_singleton();
 	for (int i = MODE_COUNT - 1; i >= 0; i--) {
-		mode_failed[i] = false;
 		if (pipelines[i].is_valid()) {
 			if (rd && rd->compute_pipeline_is_valid(pipelines[i])) {
 				rd->free_rid(pipelines[i]);
@@ -61,29 +188,42 @@ Error ParticlesExternalGuardIndexed144::_clear_pipeline_prefix() {
 			pipelines[i] = RID();
 		}
 	}
-	if (shader_version.is_valid()) {
-		if (!shader->version_free(shader_version)) {
-			return ERR_BUG;
-		}
+	RID version_to_free;
+	{
+		MutexLock lock(async_state_mutex);
+		version_to_free = shader_version;
 		shader_version = RID();
 	}
+	if (version_to_free.is_valid()) {
+		if (!shader->version_free(version_to_free)) {
+			return ERR_BUG;
+		}
+	}
+	_update_progress_atomics();
 	return OK;
 }
 
 ParticlesExternalGuardIndexed144::~ParticlesExternalGuardIndexed144() {
-	if (shader) {
+	if (shader || active_pipeline_task != WorkerThreadPool::INVALID_TASK_ID || active_pipeline_job != nullptr) {
 		ERR_FAIL_COND_MSG(_require_main_render_thread() != OK, "Indexed144 external guard pipelines must be retired and destroyed on the render thread.");
+		request_cancel_and_wait_async();
 		ERR_FAIL_COND_MSG(_clear_pipeline_prefix() != OK, "Indexed144 external guard shader version could not be released.");
-		memdelete(shader);
+		if (shader) {
+			MutexLock lock(async_state_mutex);
+			ParticlesExternalGuardIndexed144ShaderRD *to_delete = shader;
+			shader = nullptr;
+			memdelete(to_delete);
+		}
 	}
 }
 
-Error ParticlesExternalGuardIndexed144::_prepare_pipelines_impl() {
+Error ParticlesExternalGuardIndexed144::_initialize_shader_shell_impl() {
 	if (ready) {
 		return OK;
 	}
-	if (shader_version.is_valid() && _clear_pipeline_prefix() != OK) {
-		return ERR_BUG;
+	const Error term = get_terminal_error();
+	if (term != ERR_UNCONFIGURED && term != OK) {
+		return term;
 	}
 	RD *rd = RD::get_singleton();
 	if (!rd ||
@@ -93,98 +233,343 @@ Error ParticlesExternalGuardIndexed144::_prepare_pipelines_impl() {
 			rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_SIZE_X) < 64 ||
 			rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_INVOCATIONS) < 64 ||
 			rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X) == 0) {
+		_mark_terminal_error(ERR_UNAVAILABLE);
 		return ERR_UNAVAILABLE;
 	}
 	if (!initialized) {
-		Vector<ShaderRD::VariantDefine> modes;
-		modes.push_back(ShaderRD::VariantDefine(INIT, "\n#define MODE_INIT\n", false));
-		modes.push_back(ShaderRD::VariantDefine(VALIDATE, "\n#define MODE_VALIDATE\n", false));
-		modes.push_back(ShaderRD::VariantDefine(FINALIZE, "\n#define MODE_FINALIZE\n", false));
-		modes.push_back(ShaderRD::VariantDefine(INIT_EMPTY, "\n#define MODE_INIT\n#define MODE_EMPTY\n", false));
-		modes.push_back(ShaderRD::VariantDefine(FINALIZE_EMPTY, "\n#define MODE_FINALIZE\n#define MODE_EMPTY\n", false));
-		modes.push_back(ShaderRD::VariantDefine(INIT_NO_MOTION, "\n#define MODE_INIT\n#define MOTION_DISABLED\n", false));
-		modes.push_back(ShaderRD::VariantDefine(VALIDATE_NO_MOTION, "\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n", false));
-		modes.push_back(ShaderRD::VariantDefine(FINALIZE_NO_MOTION, "\n#define MODE_FINALIZE\n#define MOTION_DISABLED\n", false));
-		modes.push_back(ShaderRD::VariantDefine(INIT_FINALIZE, "\n#define MODE_INIT_FINALIZE\n", false));
-		modes.push_back(ShaderRD::VariantDefine(INIT_FINALIZE_EMPTY, "\n#define MODE_INIT_FINALIZE\n#define MODE_EMPTY\n", false));
-		modes.push_back(ShaderRD::VariantDefine(INIT_FINALIZE_NO_MOTION, "\n#define MODE_INIT_FINALIZE\n#define MOTION_DISABLED\n", false));
-		shader = memnew(ParticlesExternalGuardIndexed144ShaderRD);
-		shader->set_synchronous_compilation(true);
-		shader->initialize(modes, "\n#define EXTERNAL_MAX_SURFACES " + uitos(ExternalOutputConfig::MAX_FLATTENED_SURFACES) + "u\n");
+		ParticlesExternalGuardIndexed144ShaderRD *new_shader = memnew(ParticlesExternalGuardIndexed144ShaderRD);
+		new_shader->initialize(build_variant_defines(), "\n#define EXTERNAL_MAX_SURFACES " + uitos(ExternalOutputConfig::MAX_FLATTENED_SURFACES) + "u\n");
+		supports_fused =
+				rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) >= FUSED_STAGE_STORAGE_BUFFERS &&
+				rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= FUSED_STAGE_STORAGE_BUFFERS;
+		for (int i = 0; i < MODE_COUNT; i++) {
+			if (is_fused_mode(Mode(i))) {
+				new_shader->set_variant_enabled(i, supports_fused);
+			}
+		}
+		{
+			MutexLock lock(async_state_mutex);
+			shader = new_shader;
+		}
 		initialized = true;
 	}
-	supports_fused =
-			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) >= FUSED_STAGE_STORAGE_BUFFERS &&
-			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= FUSED_STAGE_STORAGE_BUFFERS;
-	for (int i = 0; i < MODE_COUNT; i++) {
-		mode_failed[i] = false;
-		pipelines[i] = RID();
-		if (is_fused_mode(Mode(i))) {
-			shader->set_variant_enabled(i, supports_fused);
-		}
-	}
-	shader_version = shader->version_create();
 	if (shader_version.is_null()) {
-		supports_fused = false;
-		return ERR_CANT_CREATE;
+		RID new_version = shader->version_create();
+		if (new_version.is_null()) {
+			_mark_terminal_error(ERR_CANT_CREATE);
+			return ERR_CANT_CREATE;
+		}
+		MutexLock lock(async_state_mutex);
+		shader_version = new_version;
 	}
-	ready = true;
 	return OK;
 }
 
-Error ParticlesExternalGuardIndexed144::prepare_mode(Mode p_mode) {
-	if (p_mode < INIT || p_mode >= MODE_COUNT) {
-		return ERR_INVALID_PARAMETER;
-	}
-	if (!ready || _require_main_render_thread() != OK) {
+Error ParticlesExternalGuardIndexed144::initialize_shader_shell() {
+	if (_require_main_render_thread() != OK) {
 		return ERR_UNAVAILABLE;
 	}
-	if (is_fused_mode(p_mode) && !supports_fused) {
-		return ERR_UNAVAILABLE;
+	return _initialize_shader_shell_impl();
+}
+
+bool ParticlesExternalGuardIndexed144::_kick_pipeline_create_for_active_group() {
+	RD *rd = RD::get_singleton();
+	WorkerThreadPool *wtp = WorkerThreadPool::get_singleton();
+	if (!rd || !wtp || !shader || shader_version.is_null() || active_group < 0) {
+		return false;
 	}
-	if (pipelines[p_mode].is_valid()) {
-		return OK;
+	AsyncPipelineJob *job = memnew(AsyncPipelineJob);
+	job->rd = rd;
+	job->cancel_flag = &cancel_requested;
+	const LocalVector<int> &group_variants = shader->get_group_to_variants(active_group);
+	for (uint32_t i = 0; i < group_variants.size(); ++i) {
+		const int mode_idx = group_variants[i];
+		if (!shader->is_variant_enabled(mode_idx)) {
+			continue;
+		}
+		const RID variant = shader->version_get_shader(shader_version, mode_idx);
+		if (variant.is_null()) {
+			memdelete(job);
+			return false;
+		}
+		job->shader_variants.push_back({ mode_idx, variant });
 	}
-	if (mode_failed[p_mode]) {
-		return ERR_CANT_CREATE;
+	{
+		MutexLock lock(async_state_mutex);
+		active_pipeline_job = job;
+		active_phase = GroupPhase::PIPELINE_CREATING;
+		active_pipeline_task = wtp->add_native_task(&_pipeline_create_task_func, job, false, "ExternalGuard144PipelineCreate");
 	}
+	return true;
+}
+
+Error ParticlesExternalGuardIndexed144::_create_group_pipelines_sync(int p_group) {
 	RD *rd = RD::get_singleton();
 	if (!rd || !shader || shader_version.is_null()) {
 		return ERR_UNAVAILABLE;
 	}
-	if (!shader->is_group_enabled(p_mode)) {
-		shader->enable_group(p_mode);
+	const LocalVector<int> &group_variants = shader->get_group_to_variants(p_group);
+	for (uint32_t i = 0; i < group_variants.size(); ++i) {
+		const int mode_idx = group_variants[i];
+		if (!shader->is_variant_enabled(mode_idx)) {
+			pipelines[mode_idx] = RID();
+			continue;
+		}
+		const RID variant = shader->version_get_shader(shader_version, mode_idx);
+		if (variant.is_null() || !shader->version_is_valid(shader_version)) {
+			return ERR_CANT_CREATE;
+		}
+		pipelines[mode_idx] = rd->compute_pipeline_create(variant);
+		if (pipelines[mode_idx].is_null() || !rd->compute_pipeline_is_valid(pipelines[mode_idx])) {
+			return ERR_CANT_CREATE;
+		}
 	}
-	const RID variant = shader->version_get_shader(shader_version, p_mode);
-	if (variant.is_null() || !shader->version_is_valid(shader_version)) {
-		if (!shader->version_is_valid(shader_version)) {
-			// ShaderRD invalidated and freed all variants on this version (cascade-freeing
-			// dependent compute pipelines); tear down the guard prefix to avoid dangling RIDs.
+	completed_group_mask |= (1u << p_group);
+	_update_progress_atomics();
+	return OK;
+}
+
+Error ParticlesExternalGuardIndexed144::_adopt_or_sync_active_group(bool p_blocking) {
+	if (active_phase == GroupPhase::PIPELINE_CREATING) {
+		if (!p_blocking && (active_pipeline_job == nullptr || !active_pipeline_job->finished.load(std::memory_order_acquire))) {
+			return ERR_BUSY;
+		}
+		WorkerThreadPool::TaskID task_id = WorkerThreadPool::INVALID_TASK_ID;
+		AsyncPipelineJob *job = nullptr;
+		const int finished_group = active_group;
+		{
+			MutexLock lock(async_state_mutex);
+			task_id = active_pipeline_task;
+			active_pipeline_task = WorkerThreadPool::INVALID_TASK_ID;
+			job = active_pipeline_job;
+			active_pipeline_job = nullptr;
+			active_group = -1;
+			active_phase = GroupPhase::NONE;
+		}
+		if (task_id != WorkerThreadPool::INVALID_TASK_ID) {
+			if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
+				wtp->wait_for_task_completion(task_id);
+			}
+		}
+		if (job == nullptr) {
+			return ERR_BUG;
+		}
+		RD *rd = RD::get_singleton();
+		Error job_err = job->error;
+		if (job_err == OK) {
+			for (uint32_t i = 0; i < job->created_pipelines.size(); ++i) {
+				const RID pipe = job->created_pipelines[i].second;
+				if (pipe.is_null() || !rd || !rd->compute_pipeline_is_valid(pipe)) {
+					job_err = ERR_CANT_CREATE;
+					break;
+				}
+			}
+		}
+		if (job_err != OK) {
+			if (rd) {
+				for (uint32_t i = 0; i < job->created_pipelines.size(); ++i) {
+					const RID pipe = job->created_pipelines[i].second;
+					if (pipe.is_valid() && rd->compute_pipeline_is_valid(pipe)) {
+						rd->free_rid(pipe);
+					}
+				}
+			}
+			memdelete(job);
+			return job_err;
+		}
+		for (uint32_t i = 0; i < job->created_pipelines.size(); ++i) {
+			pipelines[job->created_pipelines[i].first] = job->created_pipelines[i].second;
+		}
+		memdelete(job);
+		completed_group_mask |= (1u << finished_group);
+		_update_progress_atomics();
+		return OK;
+	}
+	if (active_phase == GroupPhase::SHADER_COMPILING) {
+		if (!p_blocking && !shader->version_is_group_compile_done(shader_version, active_group)) {
+			return ERR_BUSY;
+		}
+		const int grp = active_group;
+		if (!shader->version_finish_group_compile(shader_version, grp)) {
+			MutexLock lock(async_state_mutex);
+			active_group = -1;
+			active_phase = GroupPhase::NONE;
+			return ERR_CANT_CREATE;
+		}
+		if (p_blocking) {
+			{
+				MutexLock lock(async_state_mutex);
+				active_group = -1;
+				active_phase = GroupPhase::NONE;
+			}
+			return _create_group_pipelines_sync(grp);
+		}
+		{
+			MutexLock lock(async_state_mutex);
+			active_phase = GroupPhase::SHADER_DONE_AWAITING_PIPELINE;
+		}
+		return OK;
+	}
+	if (active_phase == GroupPhase::SHADER_DONE_AWAITING_PIPELINE && p_blocking) {
+		const int grp = active_group;
+		{
+			MutexLock lock(async_state_mutex);
+			active_group = -1;
+			active_phase = GroupPhase::NONE;
+		}
+		return _create_group_pipelines_sync(grp);
+	}
+	return OK;
+}
+
+ParticlesExternalGuardIndexed144::AsyncStepStatus ParticlesExternalGuardIndexed144::step_async_prepare(bool p_paused) {
+	if (ready) {
+		return AsyncStepStatus::COMPLETED;
+	}
+	const Error term = get_terminal_error();
+	if (term != ERR_UNCONFIGURED && term != OK) {
+		return AsyncStepStatus::FAILED;
+	}
+	if (cancel_requested.load(std::memory_order_acquire) || _require_main_render_thread() != OK) {
+		return AsyncStepStatus::IDLE;
+	}
+
+	if (active_phase == GroupPhase::PIPELINE_CREATING || active_phase == GroupPhase::SHADER_COMPILING) {
+		const Error err = _adopt_or_sync_active_group(false);
+		if (err == ERR_BUSY) {
+			return AsyncStepStatus::IN_PROGRESS;
+		}
+		if (err != OK) {
+			if (cancel_requested.load(std::memory_order_acquire)) {
+				return AsyncStepStatus::IDLE;
+			}
 			(void)_clear_pipeline_prefix();
-		} else {
-			mode_failed[p_mode] = true;
+			_mark_terminal_error(err);
+			return AsyncStepStatus::FAILED;
 		}
-		return ERR_CANT_CREATE;
 	}
-	const RID pipe = rd->compute_pipeline_create(variant);
-	if (pipe.is_null() || !rd->compute_pipeline_is_valid(pipe)) {
-		if (pipe.is_valid()) {
-			rd->free_rid(pipe);
+
+	if (active_phase == GroupPhase::SHADER_DONE_AWAITING_PIPELINE) {
+		if (p_paused || cancel_requested.load(std::memory_order_acquire)) {
+			return AsyncStepStatus::IDLE;
 		}
-		mode_failed[p_mode] = true;
-		return ERR_CANT_CREATE;
+		if (!_kick_pipeline_create_for_active_group()) {
+			(void)_clear_pipeline_prefix();
+			_mark_terminal_error(ERR_CANT_CREATE);
+			return AsyncStepStatus::FAILED;
+		}
+		return AsyncStepStatus::IN_PROGRESS;
 	}
-	pipelines[p_mode] = pipe;
+
+	const uint32_t all_groups_mask = (1u << GROUP_COUNT) - 1u;
+	if ((completed_group_mask & all_groups_mask) == all_groups_mask) {
+		ready = true;
+		terminal_error_atomic.store(int(OK), std::memory_order_release);
+		_update_progress_atomics();
+		return AsyncStepStatus::COMPLETED;
+	}
+
+	if (p_paused || cancel_requested.load(std::memory_order_acquire)) {
+		return AsyncStepStatus::IDLE;
+	}
+
+	const Error shell_err = _initialize_shader_shell_impl();
+	if (shell_err != OK) {
+		return AsyncStepStatus::FAILED;
+	}
+
+	for (uint32_t g = 0; g < GROUP_COUNT; ++g) {
+		if ((completed_group_mask & (1u << g)) != 0u) {
+			continue;
+		}
+		if (g == FUSED_GROUP_INDEX && !supports_fused) {
+			completed_group_mask |= (1u << g);
+			_update_progress_atomics();
+			continue;
+		}
+		{
+			MutexLock lock(async_state_mutex);
+			active_group = int(g);
+			active_phase = GroupPhase::SHADER_COMPILING;
+		}
+		shader->version_start_group_compile(shader_version, int(g));
+		return AsyncStepStatus::IN_PROGRESS;
+	}
+
+	ready = true;
+	terminal_error_atomic.store(int(OK), std::memory_order_release);
+	_update_progress_atomics();
+	return AsyncStepStatus::COMPLETED;
+}
+
+Error ParticlesExternalGuardIndexed144::_prepare_pipelines_impl() {
+	if (ready) {
+		return OK;
+	}
+	const Error term = get_terminal_error();
+	if (term != ERR_UNCONFIGURED && term != OK) {
+		return term;
+	}
+	cancel_requested.store(false, std::memory_order_release);
+
+	if (active_phase != GroupPhase::NONE) {
+		const Error active_err = _adopt_or_sync_active_group(true);
+		if (active_err != OK) {
+			const Error cleanup = _clear_pipeline_prefix();
+			const Error final_err = cleanup == OK ? active_err : cleanup;
+			_mark_terminal_error(final_err);
+			return final_err;
+		}
+	}
+
+	const Error shell_err = _initialize_shader_shell_impl();
+	if (shell_err != OK) {
+		return shell_err;
+	}
+
+	for (uint32_t g = 0; g < GROUP_COUNT; ++g) {
+		if ((completed_group_mask & (1u << g)) != 0u) {
+			continue;
+		}
+		if (g == FUSED_GROUP_INDEX && !supports_fused) {
+			completed_group_mask |= (1u << g);
+			_update_progress_atomics();
+			continue;
+		}
+		shader->version_start_group_compile(shader_version, int(g));
+		if (!shader->version_finish_group_compile(shader_version, int(g))) {
+			const Error cleanup = _clear_pipeline_prefix();
+			const Error final_err = cleanup == OK ? ERR_CANT_CREATE : cleanup;
+			_mark_terminal_error(final_err);
+			return final_err;
+		}
+		const Error pipe_err = _create_group_pipelines_sync(int(g));
+		if (pipe_err != OK) {
+			const Error cleanup = _clear_pipeline_prefix();
+			const Error final_err = cleanup == OK ? pipe_err : cleanup;
+			_mark_terminal_error(final_err);
+			return final_err;
+		}
+	}
+	ready = true;
+	terminal_error_atomic.store(int(OK), std::memory_order_release);
+	_update_progress_atomics();
 	return OK;
 }
 
 Error ParticlesExternalGuardIndexed144::_release_pipelines_impl() {
+	request_cancel_and_wait_async();
 	const Error cleanup = _clear_pipeline_prefix();
 	if (cleanup == OK && shader) {
-		memdelete(shader);
+		MutexLock lock(async_state_mutex);
+		ParticlesExternalGuardIndexed144ShaderRD *to_delete = shader;
 		shader = nullptr;
+		memdelete(to_delete);
 		initialized = false;
 	}
+	terminal_error_atomic.store(int(ERR_UNCONFIGURED), std::memory_order_release);
+	terminal_done_atomic.store(false, std::memory_order_release);
+	completed_groups_atomic.store(0u, std::memory_order_release);
 	return cleanup;
 }
 
@@ -226,7 +611,10 @@ RID ParticlesExternalGuardIndexed144::get_pipeline(Mode p_mode) const {
 }
 
 RID ParticlesExternalGuardIndexed144::get_shader(Mode p_mode) {
-	if (prepare_mode(p_mode) != OK) {
+	if (!ready || p_mode < INIT || p_mode >= MODE_COUNT || _require_main_render_thread() != OK) {
+		return RID();
+	}
+	if (is_fused_mode(p_mode) && pipelines[p_mode].is_null()) {
 		return RID();
 	}
 	return shader->version_get_shader(shader_version, p_mode);
