@@ -34,7 +34,6 @@
 #include "core/extension/gdextension.h"
 #include "core/io/image.h"
 
-#include <climits>
 #include <cstring>
 
 namespace {
