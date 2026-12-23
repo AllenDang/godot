@@ -76,6 +76,7 @@ class OS_LinuxBSD : public OS_Unix {
 	CrashHandler crash_handler;
 
 	MainLoop *main_loop = nullptr;
+	bool main_loop_started = false;
 
 	String get_systemd_os_release_info_value(const String &key) const;
 

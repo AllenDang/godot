@@ -345,6 +345,10 @@ void OS_Windows::initialize() {
 
 void OS_Windows::delete_main_loop() {
 	if (main_loop) {
+		if (main_loop_started) {
+			main_loop_started = false;
+			main_loop->finalize();
+		}
 		memdelete(main_loop);
 	}
 	main_loop = nullptr;
@@ -352,6 +356,7 @@ void OS_Windows::delete_main_loop() {
 
 void OS_Windows::set_main_loop(MainLoop *p_main_loop) {
 	main_loop = p_main_loop;
+	main_loop_started = false;
 }
 
 void OS_Windows::finalize() {
@@ -375,11 +380,7 @@ void OS_Windows::finalize() {
 	driver_midi.close();
 #endif
 
-	if (main_loop) {
-		memdelete(main_loop);
-	}
-
-	main_loop = nullptr;
+	delete_main_loop();
 }
 
 void OS_Windows::finalize_core() {
@@ -2345,6 +2346,7 @@ void OS_Windows::run() {
 	}
 
 	main_loop->initialize();
+	main_loop_started = true;
 
 	while (true) {
 		GodotProfileFrameMark;
@@ -2354,8 +2356,6 @@ void OS_Windows::run() {
 			break;
 		}
 	}
-
-	main_loop->finalize();
 }
 
 MainLoop *OS_Windows::get_main_loop() const {
