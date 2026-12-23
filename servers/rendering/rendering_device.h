@@ -575,10 +575,13 @@ private:
 #endif
 		uint32_t size = 0;
 		BitField<RDD::BufferUsageBits> usage = {};
+		RDD::MemoryAllocationType alloc_type = {};
 		RDG::ResourceTracker *draw_tracker = nullptr;
 		int32_t transfer_worker_index = -1;
 		uint64_t transfer_worker_operation = 0;
 	};
+
+	RDD::MemoryAllocationType _get_buffer_alloc_type(bool p_has_initial_data, Thread::ID p_thread_id) const;
 
 	Buffer *_get_buffer_from_owner(RID p_buffer);
 	Buffer *_production_output_storage_buffer(RID p_buffer);
@@ -758,6 +761,8 @@ private:
 	DrawAppendResult _draw_list_draw_indirect_recorded(DrawListID p_list, bool p_use_indices, RID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride, bool p_capture = true);
 
 public:
+	Error buffer_copy_to_texture(RID p_buffer, RID p_texture, uint32_t p_row_pitch);
+
 	// Core physical retention only: no source, packet, window or Runtime grant.
 	class NativeImmutableHold {
 		friend class RenderingDevice;
@@ -1014,6 +1019,7 @@ public:
 		bool is_discardable = false;
 		bool is_subsampled = false;
 		bool has_initial_data = false;
+		bool native_handle_exposed = false;
 		bool pending_clear = false;
 
 		BitField<RDD::TextureAspectBits> read_aspect_flags = {};
@@ -1127,6 +1133,10 @@ private:
 
 public:
 	RID texture_create(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data = Vector<Vector<uint8_t>>());
+	bool texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits);
+	RID aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits);
+	RID texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, RID p_pool, uint64_t p_offset);
+	void texture_discard_aliased(Span<RID> p_textures);
 	RID texture_create_shared(const TextureView &p_view, RID p_with_texture);
 	RID texture_create_from_extension(TextureType p_type, DataFormat p_format, TextureSamples p_samples, BitField<RenderingDevice::TextureUsageBits> p_usage, uint64_t p_image, uint64_t p_width, uint64_t p_height, uint64_t p_depth, uint64_t p_layers, uint64_t p_mipmaps = 1);
 	RID texture_create_shared_from_slice(const TextureView &p_view, RID p_with_texture, uint32_t p_layer, uint32_t p_mipmap, uint32_t p_mipmaps = 1, TextureSliceType p_slice_type = TEXTURE_SLICE_2D, uint32_t p_layers = 0);
@@ -1136,8 +1146,10 @@ public:
 
 	bool texture_is_format_supported_for_usage(DataFormat p_format, BitField<TextureUsageBits> p_usage) const;
 	bool texture_is_shared(RID p_texture);
+	bool texture_is_immutable(RID p_texture);
 	bool texture_is_valid(RID p_texture);
 	TextureFormat texture_get_format(RID p_texture);
+	TextureSamples texture_get_nearest_supported_samples(const TextureFormat &p_format);
 	Size2i texture_size(RID p_texture);
 #ifndef DISABLE_DEPRECATED
 	uint64_t texture_get_native_handle(RID p_texture);
@@ -1149,6 +1161,7 @@ public:
 
 	void texture_set_discardable(RID p_texture, bool p_discardable);
 	bool texture_is_discardable(RID p_texture);
+	void texture_preserve_depth(RID p_texture);
 
 public:
 	/*************/
@@ -2381,6 +2394,8 @@ public:
 
 	void update_pipeline_cache(bool p_closing = false, bool p_force_sync_flush = false);
 
+	_FORCE_INLINE_ bool is_pipeline_cache_enabled() const { return pipeline_cache_enabled; }
+
 private:
 	/****************/
 	/**** SCREEN ****/
@@ -2397,6 +2412,17 @@ public:
 	int screen_get_height(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	int screen_get_pre_rotation_degrees(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	FramebufferFormatID screen_get_framebuffer_format(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+	struct ScreenOutput {
+		DataFormat format = DATA_FORMAT_MAX;
+		ColorSpace color_space = COLOR_SPACE_REC709_NONLINEAR_SRGB;
+		float paper_white = 100.f;
+		float peak = 100.f;
+		float headroom = 1.f;
+		float linear_unit_nits = 100.f;
+		bool extended() const { return color_space == COLOR_SPACE_DISPLAY_P3_LINEAR || color_space == COLOR_SPACE_REC709_LINEAR || color_space == COLOR_SPACE_REC2020_PQ; }
+	};
+	Error screen_update_output(DisplayServerEnums::WindowID p_screen);
+	ScreenOutput screen_get_output(DisplayServerEnums::WindowID p_screen) const;
 	ColorSpace screen_get_color_space(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	bool screen_get_hdr_output_supported(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	Error screen_free(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
@@ -2456,6 +2482,8 @@ public:
 	};
 
 	RID blas_create(Span<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags);
+	bool blas_format_supported(DataFormat p_format) const { return driver->blas_format_supported(p_format); }
+	bool acceleration_structure_is_valid(RID p_id) const { return acceleration_structure_owner.owns(p_id); }
 	RID tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags);
 
 	typedef int64_t HitShaderBindingTableRange;
@@ -2743,6 +2771,7 @@ private:
 			RID pipeline_shader;
 			RDD::ShaderID pipeline_shader_driver_id;
 			uint32_t pipeline_shader_layout_hash = 0;
+			uint32_t pipeline_push_constant_size = 0;
 			uint32_t local_group_size[3] = { 0, 0, 0 };
 			uint8_t push_constant_data[MAX_PUSH_CONSTANT_SIZE] = {};
 			uint32_t push_constant_size = 0;
@@ -2772,6 +2801,8 @@ private:
 	void _compute_list_flush_barrier_restore(ComputeListID p_list, bool p_flush_pc);
 
 public:
+	bool is_recording_list() const { return draw_list.active || compute_list.active || raytracing_list.active; }
+
 	ComputeListID compute_list_begin();
 	void compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline);
 	void compute_list_bind_uniform_set(ComputeListID p_list, RID p_uniform_set, uint32_t p_index);
@@ -2928,6 +2959,12 @@ private:
 	// nature of the GPU. They will get deleted
 	// when the frame is cycled.
 
+	struct AliasingPool {
+		RDD::AliasingPoolID driver_id;
+		uint64_t size = 0;
+	};
+	RID_Owner<AliasingPool> aliasing_pool_owner;
+
 	struct Frame {
 		uint64_t qualification_epoch = 0;
 		LocalVector<Ref<NativeHeightRange>> native_height_ranges;
@@ -2957,6 +2994,7 @@ private:
 		// List in usage order, from last to free to first to free.
 		List<Buffer> buffers_to_dispose_of;
 		List<Texture> textures_to_dispose_of;
+		List<AliasingPool> aliasing_pools_to_dispose_of;
 		List<Framebuffer> framebuffers_to_dispose_of;
 		List<Sampler> samplers_to_dispose_of;
 		List<Shader> shaders_to_dispose_of;
@@ -3053,6 +3091,7 @@ private:
 
 	void _insert_recorded_timestamp(const String &p_name);
 	uint32_t max_timestamp_query_elements = 0;
+	void _capture_timestamp(const String &p_name, bool p_draw_boundary);
 #ifdef ANDROID_ENABLED
 	std::atomic<uint64_t> last_frame_gpu_duration_ns{ 0 };
 #endif
@@ -3166,6 +3205,8 @@ public:
 	/****************/
 
 	void capture_timestamp(const String &p_name);
+	// Renderer-only single-view sample. Does not interrupt the active render pass.
+	void capture_draw_timestamp(const String &p_name);
 	uint32_t get_captured_timestamps_count() const;
 	uint64_t get_captured_timestamps_frame() const;
 	uint64_t get_captured_timestamp_gpu_time(uint32_t p_index) const;
@@ -3212,6 +3253,7 @@ public:
 	void _draw_command_begin_label(String p_label_name, const Color &p_color = Color(1, 1, 1, 1));
 	void draw_command_begin_label(const Span<char> p_label_name, const Color &p_color = Color(1, 1, 1, 1));
 	void draw_command_end_label();
+	void preserve_attachment_depth(RID p_texture);
 
 	String get_device_vendor_name() const;
 	String get_device_name() const;
@@ -3259,6 +3301,7 @@ private:
 	RID _texture_create_shared(const Ref<RDTextureView> &p_view, RID p_with_texture);
 	RID _texture_create_shared_from_slice(const Ref<RDTextureView> &p_view, RID p_with_texture, uint32_t p_layer, uint32_t p_mipmap, uint32_t p_mipmaps = 1, TextureSliceType p_slice_type = TEXTURE_SLICE_2D);
 	Ref<RDTextureFormat> _texture_get_format(RID p_rd_texture);
+	TextureSamples _texture_get_nearest_supported_samples(const Ref<RDTextureFormat> &p_format);
 
 	FramebufferFormatID _framebuffer_format_create(const TypedArray<RDAttachmentFormat> &p_attachments, uint32_t p_view_count);
 	FramebufferFormatID _framebuffer_format_create_multipass(const TypedArray<RDAttachmentFormat> &p_attachments, const TypedArray<RDFramebufferPass> &p_passes, uint32_t p_view_count);

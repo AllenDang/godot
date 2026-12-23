@@ -49,15 +49,27 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 	singleton = this;
 	raster_effects = p_raster_effects;
 
+	// On Adreno 730 (0615.95) a compute dispatch can see stale push constants
+	// during sky recapture. The wrong border and size produce NaNs in the
+	// filtered radiance used by both ambient lighting and fog.
+	RD *rd = RD::get_singleton();
+	use_octmap_ubo = rd->get_device_api_name() == "Vulkan" && rd->get_device_vendor_name() == "Qualcomm" &&
+			rd->get_device_name() == "Adreno (TM) 730";
+	const String octmap_defines = use_octmap_ubo ? "\n#define OCTMAP_PARAMS_UBO\n" : "";
+
 	if (raster_effects.has_flag(RASTER_EFFECT_GAUSSIAN_BLUR)) {
 		// init blur shader (on compute use copy shader)
 
+		const String fp16_def = RD::get_singleton()->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "\n#define EXPLICIT_FP16\n" : "";
 		Vector<String> blur_modes;
 		blur_modes.push_back("\n#define MODE_MIPMAP\n"); // BLUR_MIPMAP
 		blur_modes.push_back("\n#define MODE_GAUSSIAN_BLUR\n"); // BLUR_MODE_GAUSSIAN_BLUR
-		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n"); // BLUR_MODE_GAUSSIAN_GLOW_GATHER
-		blur_modes.push_back("\n#define MODE_GLOW_DOWNSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE
-		blur_modes.push_back("\n#define MODE_GLOW_UPSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_UPSAMPLE
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_GATHER\n"); // BLUR_MODE_GAUSSIAN_GLOW_GATHER
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_GATHER\n#define METER_MRT\n");
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_GATHER\n#define METER_ONLY\n");
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_GATHER\n#define METER_MRT\n#define PHYSICAL\n");
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_DOWNSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_UPSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_UPSAMPLE
 		blur_modes.push_back("\n#define MODE_COPY\n"); // BLUR_MODE_COPY
 		blur_modes.push_back("\n#define MODE_SET_COLOR\n"); // BLUR_MODE_SET_COLOR
 
@@ -66,15 +78,16 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		blur_raster.shader_version = blur_raster.shader.version_create();
 
 		for (int i = 0; i < BLUR_MODE_MAX; i++) {
-			blur_raster.pipelines[i].setup(blur_raster.shader.version_get_shader(blur_raster.shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(), 0);
+			blur_raster.pipelines[i].setup(blur_raster.shader.version_get_shader(blur_raster.shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(i == BLUR_MODE_PHYSICAL_GATHER ? 3 : i == BLUR_MODE_GLOW_AND_METER ? 2
+																																																																																									: 1),
+					0);
 		}
 
 		RD::SamplerState sampler_state;
 		sampler_state.mag_filter = RD::SAMPLER_FILTER_LINEAR;
 		sampler_state.min_filter = RD::SAMPLER_FILTER_LINEAR;
-		sampler_state.repeat_u = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_BORDER;
-		sampler_state.repeat_v = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_BORDER;
-		sampler_state.border_color = RD::SAMPLER_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+		sampler_state.repeat_u = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+		sampler_state.repeat_v = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
 
 		blur_raster.glow_sampler = RD::get_singleton()->sampler_create(sampler_state);
 
@@ -119,6 +132,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		copy_modes.push_back("\n#define MODE_PANORAMA_TO_DP\n"); // COPY_TO_FB_COPY_PANORAMA_TO_DP
 		copy_modes.push_back("\n#define MODE_TWO_SOURCES\n"); // COPY_TO_FB_COPY2
 		copy_modes.push_back("\n#define MODE_SET_COLOR\n"); // COPY_TO_FB_SET_COLOR
+		copy_modes.push_back("\n#define MODE_DEPTH_PAIR\n"); // COPY_TO_FB_DEPTH_PAIR
 		copy_modes.push_back("\n#define MODE_COPY_DEPTH\n"); // COPY_TO_FB_COPY_DEPTH
 		copy_modes.push_back("\n#define MODE_BILATERAL_UPSAMPLE\n"); // COPY_TO_FB_BILATERAL_UPSAMPLE
 		copy_modes.push_back("\n#define USE_MULTIVIEW\n"); // COPY_TO_FB_MULTIVIEW
@@ -142,7 +156,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 					dss.enable_depth_write = true;
 					copy_to_fb.pipelines[i].setup(copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), dss, RD::PipelineColorBlendState(), 0);
 				} else {
-					copy_to_fb.pipelines[i].setup(copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(), 0);
+					copy_to_fb.pipelines[i].setup(copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(i == COPY_TO_FB_DEPTH_PAIR ? 2 : 1), 0);
 				}
 			} else {
 				copy_to_fb.pipelines[i].clear();
@@ -168,6 +182,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		// Initialize copier
 		Vector<String> copy_modes;
 		copy_modes.push_back("\n");
+		copy_modes.push_back("\n#define MERGE_DEPTH\n");
 
 		cube_to_dp.shader.initialize(copy_modes);
 
@@ -178,6 +193,13 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		dss.depth_compare_operator = RD::COMPARE_OP_ALWAYS;
 		dss.enable_depth_write = true;
 		cube_to_dp.pipeline.setup(shader, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), dss, RD::PipelineColorBlendState(), 0);
+
+		RID shader_merge = cube_to_dp.shader.version_get_shader(cube_to_dp.shader_version, 1);
+		RD::PipelineDepthStencilState dss_merge;
+		dss_merge.enable_depth_test = true;
+		dss_merge.depth_compare_operator = RD::COMPARE_OP_ALWAYS;
+		dss_merge.enable_depth_write = true;
+		cube_to_dp.pipeline_merge.setup(shader_merge, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), dss_merge, RD::PipelineColorBlendState(), 0);
 	}
 
 	{
@@ -207,7 +229,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 				downsampler_modes.push_back(mode);
 			}
 
-			octmap_downsampler.compute_shader.initialize(downsampler_modes);
+			octmap_downsampler.compute_shader.initialize(downsampler_modes, octmap_defines);
 			octmap_downsampler.shader_version = octmap_downsampler.compute_shader.version_create();
 			for (int i = 0; i < DOWNSAMPLER_MODE_COMPUTE_MAX; i++) {
 				octmap_downsampler.compute_pipelines[i].create_compute_pipeline(octmap_downsampler.compute_shader.version_get_shader(octmap_downsampler.shader_version, i));
@@ -309,7 +331,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 			cubemap_roughness_modes.push_back("\n#define OCTMAP_FORMAT rgba16f\n");
 			cubemap_roughness_modes.push_back("\n#define OCTMAP_FORMAT rgb10_a2\n");
 
-			roughness.compute_shader.initialize(cubemap_roughness_modes);
+			roughness.compute_shader.initialize(cubemap_roughness_modes, octmap_defines);
 
 			roughness.shader_version = roughness.compute_shader.version_create();
 
@@ -407,10 +429,6 @@ CopyEffects::~CopyEffects() {
 	specular_merge.shader.version_free(specular_merge.shader_version);
 
 	RD::get_singleton()->free_rid(filter.coefficient_buffer);
-
-	if (RD::get_singleton()->uniform_set_is_valid(filter.image_uniform_set)) {
-		RD::get_singleton()->free_rid(filter.image_uniform_set);
-	}
 
 	if (RD::get_singleton()->uniform_set_is_valid(filter.uniform_set)) {
 		RD::get_singleton()->free_rid(filter.uniform_set);
@@ -629,6 +647,28 @@ void CopyEffects::copy_to_atlas_fb(RID p_source_rd_texture, RID p_dest_framebuff
 	RD::get_singleton()->draw_list_draw(draw_list, true);
 }
 
+// Preserve the linear back-buffer sample and nearest opaque snapshot in one raster pass.
+void CopyEffects::copy_depth_pair(RID p_depth_layer, RID p_depth, RID p_framebuffer) {
+	auto *rd = RD::get_singleton();
+	auto *materials = MaterialStorage::get_singleton();
+	auto *sets = UniformSetCacheRD::get_singleton();
+	const RID shader = copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, COPY_TO_FB_DEPTH_PAIR);
+	const RID linear = materials->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	const RID nearest = materials->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	const RID set = sets->get_cache(shader, 0,
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { linear, p_depth_layer }),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { nearest, p_depth }));
+	const RID pipeline = copy_to_fb.pipelines[COPY_TO_FB_DEPTH_PAIR].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(p_framebuffer));
+	CopyToFbPushConstant push = {};
+	const auto list = rd->draw_list_begin(p_framebuffer, RD::DRAW_IGNORE_COLOR_ALL);
+	rd->draw_list_bind_render_pipeline(list, pipeline);
+	rd->draw_list_bind_uniform_set(list, set, 0);
+	rd->draw_list_bind_index_array(list, materials->get_quad_index_array());
+	rd->draw_list_set_push_constant(list, &push, sizeof(push));
+	rd->draw_list_draw(list, true);
+	rd->draw_list_end();
+}
+
 void CopyEffects::copy_depth_to_fb(RID p_source_depth_texture, RID p_dest_depth_framebuffer) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
@@ -781,7 +821,7 @@ void CopyEffects::warm_half_res_alpha_pipelines(RD::FramebufferFormatID p_color_
 	}
 }
 
-void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y, bool p_force_luminance, bool p_alpha_to_zero, bool p_srgb, RID p_secondary, bool p_multiview, bool p_alpha_to_one, bool p_linear, bool p_normal, const Rect2 &p_src_rect, float p_linear_luminance_multiplier, bool p_bilinear_filtering) {
+void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y, bool p_force_luminance, bool p_alpha_to_zero, bool p_srgb, RID p_secondary, bool p_multiview, bool p_alpha_to_one, bool p_linear, bool p_normal, const Rect2 &p_src_rect, float p_linear_luminance_multiplier, bool p_bilinear_filtering, uint32_t p_dither_levels) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -789,6 +829,10 @@ void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffe
 
 	memset(&copy_to_fb.push_constant, 0, sizeof(CopyToFbPushConstant));
 	copy_to_fb.push_constant.luminance_multiplier = 1.0;
+	if (p_dither_levels) {
+		copy_to_fb.push_constant.dither_levels = p_dither_levels;
+		copy_to_fb.push_constant.frame_index = uint32_t(RendererCompositorRD::get_singleton()->get_frame_number());
+	}
 
 	if (p_flip_y) {
 		copy_to_fb.push_constant.flags |= COPY_TO_FB_FLAG_FLIP_Y;
@@ -844,7 +888,7 @@ void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffe
 	const bool full_fb = (p_rect == Rect2i()) || (p_rect.position == Point2i() && p_rect.size == fb_size);
 	BitField<RD::DrawFlags> draw_flags = full_fb ? RD::DRAW_IGNORE_COLOR_ALL : RD::DRAW_DEFAULT_ALL;
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_framebuffer, draw_flags, Vector<Color>(), 1.0f, 0, p_rect);
-	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, copy_to_fb.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer)));
+	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, copy_to_fb.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer), false, 0, p_dither_levels ? 1 : 0));
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
 	if (p_secondary.is_valid()) {
 		// TODO may need to do this differently when reading from depth buffer for multiview
@@ -1042,7 +1086,22 @@ void CopyEffects::gaussian_glow(RID p_source_rd_texture, RID p_back_texture, con
 	RD::get_singleton()->compute_list_end();
 }
 
-void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p_dest_texture, float p_luminance_multiplier, const Size2i &p_size, float p_strength, bool p_first_pass, float p_luminance_cap, float p_exposure, float p_bloom, float p_hdr_bleed_threshold, float p_hdr_bleed_scale) {
+void CopyEffects::composite_flora_tiles(RID source, RID dst) {
+	RD *rd = RD::get_singleton();
+	RID shader = blur_raster.shader.version_get_shader(blur_raster.shader_version, BLUR_MODE_COPY);
+	RD::Uniform tiles(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { blur_raster.glow_sampler, source });
+	RID fb = FramebufferCacheRD::get_singleton()->get_cache(dst);
+	auto list = rd->draw_list_begin(fb);
+	rd->draw_list_bind_render_pipeline(list, blur_raster.pipelines[BLUR_MODE_COPY].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
+	rd->draw_list_bind_uniform_set(list, UniformSetCacheRD::get_singleton()->get_cache(shader, 0, tiles), 0);
+	BlurRasterPushConstant push{};
+	push.flags = 1;
+	rd->draw_list_set_push_constant(list, &push, sizeof(push));
+	rd->draw_list_draw(list, false, 1, 3);
+	rd->draw_list_end();
+}
+
+void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p_dest_texture, float p_luminance_multiplier, const Size2i &p_size, float p_strength, bool p_first_pass, float p_luminance_cap, float p_exposure, float p_bloom, float p_hdr_bleed_threshold, float p_hdr_bleed_scale, RID p_analysis, RID p_pre_exposure, RID p_mean, bool p_working_acescg) {
 	ERR_FAIL_COND_MSG(!raster_effects.has_flag(RASTER_EFFECT_GAUSSIAN_BLUR), "Can't use the raster version of the gaussian glow.");
 
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
@@ -1050,11 +1109,18 @@ void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
 
-	RID dest_framebuffer = FramebufferCacheRD::get_singleton()->get_cache(p_dest_texture);
+	RID dest_framebuffer = p_mean.is_valid() ? FramebufferCacheRD::get_singleton()->get_cache(p_dest_texture, p_analysis, p_mean) : p_analysis.is_valid() ? (p_dest_texture.is_valid() ? FramebufferCacheRD::get_singleton()->get_cache(p_dest_texture, p_analysis) : FramebufferCacheRD::get_singleton()->get_cache(p_analysis))
+																																						  : FramebufferCacheRD::get_singleton()->get_cache(p_dest_texture);
 
 	memset(&blur_raster.push_constant, 0, sizeof(BlurRasterPushConstant));
 
 	BlurRasterMode blur_mode = p_first_pass ? BLUR_MODE_GAUSSIAN_GLOW_GATHER : BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE;
+
+	if (p_mean.is_valid()) {
+		blur_mode = BLUR_MODE_PHYSICAL_GATHER;
+	} else if (p_analysis.is_valid()) {
+		blur_mode = p_dest_texture.is_valid() ? BLUR_MODE_GLOW_AND_METER : BLUR_MODE_METER_ONLY;
+	}
 
 	blur_raster.push_constant.source_pixel_size[0] = 1.0 / float(p_size.x);
 	blur_raster.push_constant.source_pixel_size[1] = 1.0 / float(p_size.y);
@@ -1068,6 +1134,7 @@ void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p
 	blur_raster.push_constant.glow_luminance_cap = p_luminance_cap;
 
 	blur_raster.push_constant.luminance_multiplier = p_luminance_multiplier;
+	blur_raster.push_constant.flags = p_working_acescg ? uint32_t(BLUR_FLAG_WORKING_ACESCG) : 0u;
 
 	// setup our uniforms
 	RD::Uniform u_source_rd_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ blur_raster.glow_sampler, p_source_rd_texture }));
@@ -1075,9 +1142,27 @@ void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p
 	RID shader = blur_raster.shader.version_get_shader(blur_raster.shader_version, blur_mode);
 	ERR_FAIL_COND(shader.is_null());
 
-	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(dest_framebuffer, RD::DRAW_IGNORE_ALL);
-	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blur_raster.pipelines[blur_mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(dest_framebuffer)));
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
+	// MODE_GLOW_GATHER integrates an arbitrary source extent into ceil(size / 4)
+	// cells. When both axes are multiples of 4 every cell is an exact 4x4 block;
+	// when only Y is a multiple of 4 (e.g. 3111x1944) every cell spans 4 exact rows.
+	uint32_t spec_constant = 0;
+	if (blur_mode != BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE) {
+		if ((p_size.x & 3) == 0 && (p_size.y & 3) == 0) {
+			spec_constant = 1; // constant_id 0: aligned_4x4.
+		} else if ((p_size.y & 3) == 0 && p_size.x >= 16) {
+			spec_constant = 2; // constant_id 1: aligned_y_4.
+		}
+	}
+
+	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(dest_framebuffer, RD::DRAW_IGNORE_COLOR_ALL);
+	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blur_raster.pipelines[blur_mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(dest_framebuffer), false, 0, spec_constant));
+	if (p_analysis.is_valid()) {
+		RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+		RD::Uniform pre(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { nearest, p_pre_exposure });
+		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture, pre), 0);
+	} else {
+		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
+	}
 
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &blur_raster.push_constant, sizeof(BlurRasterPushConstant));
 
@@ -1085,7 +1170,7 @@ void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p
 	RD::get_singleton()->draw_list_end();
 }
 
-void CopyEffects::gaussian_glow_upsample_raster(RID p_source_rd_texture, RID p_dest_texture, RID p_blend_texture, float p_luminance_multiplier, const Size2i &p_source_size, const Size2i &p_dest_size, float p_level, float p_base_strength, bool p_use_debanding) {
+void CopyEffects::gaussian_glow_upsample_raster(RID p_source_rd_texture, RID p_dest_texture, RID p_blend_texture, float p_luminance_multiplier, const Size2i &p_source_size, const Size2i &p_dest_size, float p_level, float p_base_strength, bool p_physical) {
 	ERR_FAIL_COND_MSG(!raster_effects.has_flag(RASTER_EFFECT_GAUSSIAN_BLUR), "Can't use the raster version of the gaussian glow.");
 
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
@@ -1104,14 +1189,15 @@ void CopyEffects::gaussian_glow_upsample_raster(RID p_source_rd_texture, RID p_d
 	blur_raster.push_constant.dest_pixel_size[0] = 1.0 / float(p_dest_size.x);
 	blur_raster.push_constant.dest_pixel_size[1] = 1.0 / float(p_dest_size.y);
 	blur_raster.push_constant.luminance_multiplier = p_luminance_multiplier;
-	blur_raster.push_constant.level = p_level * 0.5;
+	blur_raster.push_constant.level = p_level;
 	blur_raster.push_constant.glow_strength = p_base_strength;
 
-	uint32_t spec_constant = p_use_debanding ? 1 : 0;
-	spec_constant |= p_level > 0.01 ? 2 : 0;
+	uint32_t spec_constant = p_level > 0.0 ? 1 : 0;
 
 	// setup our uniforms
-	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	// Reflect the physical tent at the image boundary to conserve edge impulse energy.
+	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR,
+			p_physical ? RSE::CANVAS_ITEM_TEXTURE_REPEAT_MIRROR : RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RD::Uniform u_source_rd_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_source_rd_texture }));
 	RD::Uniform u_blend_rd_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_blend_texture }));
 
@@ -1275,12 +1361,13 @@ void CopyEffects::copy_cubemap_to_dp(RID p_source_rd_texture, RID p_dst_framebuf
 	screen_rect.size.width = (int32_t)(Math::round(p_dst_size.width));
 	screen_rect.size.height = (int32_t)(Math::round(p_dst_size.height));
 
-	CopyToDPPushConstant push_constant;
+	CopyToDPPushConstant push_constant{};
 	push_constant.z_far = p_z_far;
 	push_constant.z_near = p_z_near;
 	push_constant.texel_size[0] = 1.0f / p_dst_size.width;
 	push_constant.texel_size[1] = 1.0f / p_dst_size.height;
 	push_constant.texel_size[0] *= p_dp_flip ? -1.0f : 1.0f; // Encode dp flip as x size sign
+	push_constant.face_mask = 0x3Fu;
 
 	// setup our uniforms
 	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -1298,6 +1385,93 @@ void CopyEffects::copy_cubemap_to_dp(RID p_source_rd_texture, RID p_dst_framebuf
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, sizeof(CopyToDPPushConstant));
 	RD::get_singleton()->draw_list_draw(draw_list, true);
 	RD::get_singleton()->draw_list_end();
+}
+
+void CopyEffects::copy_cubemap_to_dp_pair(RID p_source_rd_texture, RID p_dst_framebuffer, const Rect2i &p_rect0, const Rect2i &p_rect1, float p_z_near, float p_z_far, bool p_merge_depth, uint32_t p_face_mask, RID p_static_depth_texture) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+
+	const bool use_merge = p_merge_depth && p_static_depth_texture.is_valid();
+	const int variant = use_merge ? 1 : 0;
+	RID shader = cube_to_dp.shader.version_get_shader(cube_to_dp.shader_version, variant);
+	ERR_FAIL_COND(shader.is_null());
+
+	// Merge overlay samples NEAREST so empty dynamic cubemap background (0.0) never bleeds into silhouettes.
+	RID sampler = material_storage->sampler_rd_get_default(
+			use_merge ? RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST : RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR,
+			RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RD::Uniform u_source_rd_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ sampler, p_source_rd_texture }));
+	RID uset;
+	if (use_merge) {
+		RD::Uniform u_static_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ sampler, p_static_depth_texture }));
+		uset = uniform_set_cache->get_cache(shader, 0, u_source_rd_texture, u_static_depth);
+	} else {
+		uset = uniform_set_cache->get_cache(shader, 0, u_source_rd_texture);
+	}
+	RD::FramebufferFormatID fb_fmt = RD::get_singleton()->framebuffer_get_format(p_dst_framebuffer);
+	RID pipe = (use_merge ? cube_to_dp.pipeline_merge : cube_to_dp.pipeline).get_render_pipeline(RD::INVALID_ID, fb_fmt);
+	RID quad_ia = material_storage->get_quad_index_array();
+
+	auto make_pc = [&](const Rect2i &r, bool flip) {
+		CopyToDPPushConstant pc{};
+		pc.z_far = p_z_far;
+		pc.z_near = p_z_near;
+		pc.texel_size[0] = (1.0f / float(MAX(1, r.size.width))) * (flip ? -1.0f : 1.0f);
+		pc.texel_size[1] = 1.0f / float(MAX(1, r.size.height));
+		pc.face_mask = p_face_mask;
+		return pc;
+	};
+
+	// Both variants write every pixel of the target rect unconditionally (COMPARE_OP_ALWAYS, 0 discard).
+	// On Vulkan, VK_ATTACHMENT_LOAD_OP_DONT_CARE is strictly scoped to renderArea, avoiding a wasted DRAM depth load;
+	// on Metal, MTL::LoadActionDontCare applies to the whole attachment so keep DRAW_DEFAULT_ALL.
+	const bool is_vulkan = RD::get_singleton()->get_device_api_name() == "Vulkan";
+	auto pick_draw_flags = [&](const Rect2i &r) -> BitField<RD::DrawFlags> {
+		if (is_vulkan && ((r.position.x | r.position.y | r.size.width | r.size.height) & 63) == 0) {
+			return RD::DRAW_IGNORE_DEPTH;
+		}
+		return RD::DRAW_DEFAULT_ALL;
+	};
+
+	// Fuse both DP halves into a single TBDR RenderPass when they are adjacent (no extra tiles loaded/stored).
+	const Rect2i union_rect = p_rect0.merge(p_rect1);
+	const int64_t area0 = int64_t(p_rect0.size.width) * int64_t(p_rect0.size.height);
+	const int64_t area1 = int64_t(p_rect1.size.width) * int64_t(p_rect1.size.height);
+	const int64_t union_area = int64_t(union_rect.size.width) * int64_t(union_rect.size.height);
+	if (union_area <= area0 + area1) {
+		RD::DrawListID dl = RD::get_singleton()->draw_list_begin(p_dst_framebuffer, pick_draw_flags(union_rect), Vector<Color>(), 1.0f, 0, union_rect);
+		RD::get_singleton()->draw_list_bind_render_pipeline(dl, pipe);
+		RD::get_singleton()->draw_list_bind_uniform_set(dl, uset, 0);
+		RD::get_singleton()->draw_list_bind_index_array(dl, quad_ia);
+
+		CopyToDPPushConstant pc0 = make_pc(p_rect0, false);
+		RD::get_singleton()->draw_list_set_viewport(dl, Rect2(p_rect0));
+		RD::get_singleton()->draw_list_enable_scissor(dl, Rect2(Vector2(), p_rect0.size));
+		RD::get_singleton()->draw_list_set_push_constant(dl, &pc0, sizeof(CopyToDPPushConstant));
+		RD::get_singleton()->draw_list_draw(dl, true);
+
+		CopyToDPPushConstant pc1 = make_pc(p_rect1, true);
+		RD::get_singleton()->draw_list_set_viewport(dl, Rect2(p_rect1));
+		RD::get_singleton()->draw_list_enable_scissor(dl, Rect2(Vector2(), p_rect1.size));
+		RD::get_singleton()->draw_list_set_push_constant(dl, &pc1, sizeof(CopyToDPPushConstant));
+		RD::get_singleton()->draw_list_draw(dl, true);
+
+		RD::get_singleton()->draw_list_end();
+	} else {
+		const Rect2i rects[2] = { p_rect0, p_rect1 };
+		for (int hi = 0; hi < 2; hi++) {
+			CopyToDPPushConstant pc = make_pc(rects[hi], hi == 1);
+			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(p_dst_framebuffer, pick_draw_flags(rects[hi]), Vector<Color>(), 1.0f, 0, rects[hi]);
+			RD::get_singleton()->draw_list_bind_render_pipeline(dl, pipe);
+			RD::get_singleton()->draw_list_bind_uniform_set(dl, uset, 0);
+			RD::get_singleton()->draw_list_bind_index_array(dl, quad_ia);
+			RD::get_singleton()->draw_list_set_push_constant(dl, &pc, sizeof(CopyToDPPushConstant));
+			RD::get_singleton()->draw_list_draw(dl, true);
+			RD::get_singleton()->draw_list_end();
+		}
+	}
 }
 
 void CopyEffects::copy_cubemap_to_octmap(RID p_source_rd_texture, RID p_dst_framebuffer, float p_border_size) {
@@ -1322,11 +1496,39 @@ void CopyEffects::copy_cubemap_to_octmap(RID p_source_rd_texture, RID p_dst_fram
 	RD::get_singleton()->draw_list_end();
 }
 
+template <typename Params>
+static void dispatch_octmap_filter(RID p_shader, RID p_pipeline, const RD::Uniform &p_source, const RD::Uniform &p_dest, const Params &p_params, const Size2i &p_size, bool p_use_ubo) {
+	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(cache);
+
+	RD *rd = RD::get_singleton();
+	RID params_buffer;
+	if (p_use_ubo) {
+		// Each mip dispatch needs its own immutable parameters until the GPU is done.
+		params_buffer = rd->uniform_buffer_create(sizeof(Params), Span<uint8_t>(reinterpret_cast<const uint8_t *>(&p_params), sizeof(Params)));
+		ERR_FAIL_COND(params_buffer.is_null());
+	}
+
+	RD::ComputeListID list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(list, p_pipeline);
+	rd->compute_list_bind_uniform_set(list, cache->get_cache(p_shader, 0, p_source), 0);
+	rd->compute_list_bind_uniform_set(list, cache->get_cache(p_shader, 1, p_dest), 1);
+	if (p_use_ubo) {
+		RD::Uniform params_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, Vector<RID>({ params_buffer }));
+		rd->compute_list_bind_uniform_set(list, cache->get_cache(p_shader, 2, params_uniform), 2);
+	} else {
+		rd->compute_list_set_push_constant(list, &p_params, sizeof(Params));
+	}
+	rd->compute_list_dispatch(list, Math::division_round_up(p_size.x, 8), Math::division_round_up(p_size.y, 8), 1);
+	rd->compute_list_end();
+	if (params_buffer.is_valid()) {
+		rd->free_rid(params_buffer);
+	}
+}
+
 void CopyEffects::octmap_downsample(RID p_source_octmap, RID p_dest_octmap, const Size2i &p_size, float p_border_size) {
 	ERR_FAIL_COND_MSG(raster_effects.has_flag(RASTER_EFFECT_OCTMAP), "Can't use compute based octmap downsample.");
 
-	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
 
@@ -1357,19 +1559,7 @@ void CopyEffects::octmap_downsample(RID p_source_octmap, RID p_dest_octmap, cons
 	RID shader = octmap_downsampler.compute_shader.version_get_shader(octmap_downsampler.shader_version, mode);
 	ERR_FAIL_COND(shader.is_null());
 
-	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, octmap_downsampler.compute_pipelines[mode].get_rid());
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_source_octmap), 0);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 1, u_dest_octmap), 1);
-
-	int x_groups = Math::division_round_up(p_size.x, 8);
-	int y_groups = Math::division_round_up(p_size.y, 8);
-
-	RD::get_singleton()->compute_list_set_push_constant(compute_list, &octmap_downsampler.push_constant, sizeof(OctmapDownsamplerPushConstant));
-
-	RD::get_singleton()->compute_list_dispatch(compute_list, x_groups, y_groups, 1);
-
-	RD::get_singleton()->compute_list_end();
+	dispatch_octmap_filter(shader, octmap_downsampler.compute_pipelines[mode].get_rid(), u_source_octmap, u_dest_octmap, octmap_downsampler.push_constant, p_size, use_octmap_ubo);
 }
 
 void CopyEffects::octmap_downsample_raster(RID p_source_octmap, RID p_dest_framebuffer, const Size2i &p_size, float p_border_size) {
@@ -1432,7 +1622,9 @@ void CopyEffects::octmap_filter(RID p_source_octmap, const Vector<RID> &p_dest_o
 	push_constant.border_size[0] = p_border_size;
 	push_constant.border_size[1] = 1.0f - p_border_size * 2.0f;
 
-	Vector<RD::Uniform> uniforms;
+	thread_local LocalVector<RD::Uniform> uniforms;
+	uniforms.clear();
+
 	for (int i = 0; i < p_dest_octmap.size(); i++) {
 		RD::Uniform u;
 		u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
@@ -1440,10 +1632,6 @@ void CopyEffects::octmap_filter(RID p_source_octmap, const Vector<RID> &p_dest_o
 		u.append_id(p_dest_octmap[i]);
 		uniforms.push_back(u);
 	}
-	if (RD::get_singleton()->uniform_set_is_valid(filter.image_uniform_set)) {
-		RD::get_singleton()->free_rid(filter.image_uniform_set);
-	}
-	filter.image_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, filter.compute_shader.version_get_shader(filter.shader_version, 0), 2);
 
 	// setup our uniforms
 	RID default_mipmap_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -1478,7 +1666,7 @@ void CopyEffects::octmap_filter(RID p_source_octmap, const Vector<RID> &p_dest_o
 	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, filter.compute_pipelines[mode].get_rid());
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_source_octmap), 0);
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, filter.uniform_set, 1);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, filter.image_uniform_set, 2);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache_vec(shader, 2, uniforms), 2);
 
 	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(OctmapFilterPushConstant));
 
@@ -1527,8 +1715,6 @@ void CopyEffects::octmap_filter_raster(RID p_source_octmap, RID p_dest_framebuff
 void CopyEffects::octmap_roughness(RID p_source_rd_texture, RID p_dest_texture, uint32_t p_sample_count, float p_roughness, uint32_t p_source_size, uint32_t p_dest_size, float p_border_size) {
 	ERR_FAIL_COND_MSG(raster_effects.has_flag(RASTER_EFFECT_OCTMAP), "Can't use compute based octmap roughness.");
 
-	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
 
@@ -1566,20 +1752,7 @@ void CopyEffects::octmap_roughness(RID p_source_rd_texture, RID p_dest_texture, 
 	RID shader = roughness.compute_shader.version_get_shader(roughness.shader_version, mode);
 	ERR_FAIL_COND(shader.is_null());
 
-	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, roughness.compute_pipelines[mode].get_rid());
-
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 1, u_dest_texture), 1);
-
-	RD::get_singleton()->compute_list_set_push_constant(compute_list, &roughness.push_constant, sizeof(OctmapRoughnessPushConstant));
-
-	int x_groups = (p_dest_size + 7) / 8;
-	int y_groups = x_groups;
-
-	RD::get_singleton()->compute_list_dispatch(compute_list, x_groups, y_groups, 1);
-
-	RD::get_singleton()->compute_list_end();
+	dispatch_octmap_filter(shader, roughness.compute_pipelines[mode].get_rid(), u_source_rd_texture, u_dest_texture, roughness.push_constant, Size2i(p_dest_size, p_dest_size), use_octmap_ubo);
 }
 
 void CopyEffects::octmap_roughness_raster(RID p_source_rd_texture, RID p_dest_framebuffer, uint32_t p_sample_count, float p_roughness, uint32_t p_source_size, uint32_t p_dest_size, float p_border_size) {

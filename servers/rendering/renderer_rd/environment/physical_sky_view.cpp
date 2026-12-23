@@ -33,8 +33,8 @@
 #include "core/os/os.h"
 #include "core/templates/hash_set.h"
 #include "servers/rendering/renderer_rd/environment/atmosphere_shader_library.h"
+#include "servers/rendering/renderer_rd/environment/sky_artistic_grading.h"
 #include "servers/rendering/renderer_rd/environment/sky_view_shader_library.h"
-#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
 
@@ -59,18 +59,9 @@ PhysicalSkyView::~PhysicalSkyView() {
 	finish();
 	probes.clear();
 	descriptors.clear();
+	PhysicalAtmosphereLut::free_programs();
 	free_compute_resources();
 	singleton = nullptr;
-}
-PhysicalSkyView::Source::~Source() {
-	if (!RD::get_singleton()) {
-		return;
-	}
-	for (RID texture : textures) {
-		if (texture.is_valid()) {
-			RD::get_singleton()->free_rid(texture);
-		}
-	}
 }
 PhysicalSkyView::View::~View() {
 	if (texture.is_valid() && RD::get_singleton()) {
@@ -138,7 +129,7 @@ void PhysicalSkyView::set_source(RID p_sky, const Dictionary &p_source) {
 	if (generation.get_type() == Variant::INT && int64_t(generation) >= 0 && int64_t(generation) < d.generation) {
 		return;
 	}
-	const String allowed[] = { "version", "generation", "source_generation", "enabled", "medium", "transmittance", "multiscatter", "fallback" };
+	const String allowed[] = { "version", "generation", "source_generation", "enabled", "medium", "lut", "fallback", "sky_view", "radiance_scale", "view_altitude" };
 	for (const Variant *key = p_source.next(nullptr); key; key = p_source.next(key)) {
 		bool known = false;
 		if (key->get_type() == Variant::STRING || key->get_type() == Variant::STRING_NAME) {
@@ -200,62 +191,39 @@ void PhysicalSkyView::set_source(RID p_sky, const Dictionary &p_source) {
 		fail(p_sky, d, "invalid_source_generation");
 		return;
 	}
-	RID originals[2];
-	const char *names[] = { "transmittance", "multiscatter" };
-	for (int i = 0; i < 2; i++) {
-		Variant v = p_source.get(names[i], Variant());
-		if (v.get_type() != Variant::RID || !RID(v).is_valid()) {
-			fail(p_sky, d, "invalid_source_texture");
-			return;
-		}
-		originals[i] = v;
+	Ref<PhysicalAtmosphereLut> source = p_source.get("lut", Variant());
+	if (source.is_null() || source->get_multiscatter().is_null()) {
+		fail(p_sky, d, "invalid_source_lut");
+		return;
 	}
-	Ref<Source> source;
-	for (const KeyValue<RID, Descriptor> &entry : descriptors) {
-		const Ref<Source> &candidate = entry.value.source;
-		if (candidate.is_valid() && candidate->generation == int64_t(sg) && candidate->originals[0] == originals[0] && candidate->originals[1] == originals[1]) {
-			source = candidate;
-			break;
-		}
+	d.source_generation = sg;
+	// The main view is borrowed from the publisher. Probe views retain their
+	// own altitude and only depend on the resolution, not the camera RID.
+	d.clouds.view = p_source.get("sky_view", RID());
+	if (d.clouds.view.is_valid() && !RD::get_singleton()->texture_is_valid(d.clouds.view)) {
+		fail(p_sky, d, "invalid_sky_view");
+		return;
 	}
-	if (source.is_null()) {
-		source.instantiate();
-		source->generation = sg;
-		RD *rd = RD::get_singleton();
-		for (int i = 0; i < 2; i++) {
-			RID original = TextureStorage::get_singleton()->texture_get_rd_texture(originals[i]);
-			if (!original.is_valid() || !rd->texture_is_valid(original)) {
-				fail(p_sky, d, "source_texture_not_ready");
-				return;
-			}
-			RD::TextureFormat f = rd->texture_get_format(original);
-			if (f.texture_type != RD::TEXTURE_TYPE_2D || f.array_layers != 1 || f.samples != RD::TEXTURE_SAMPLES_1 || !(f.usage_bits & RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT) || (f.format != RD::DATA_FORMAT_R16G16B16A16_SFLOAT && f.format != RD::DATA_FORMAT_R32G32B32A32_SFLOAT)) {
-				fail(p_sky, d, "source_texture_format_or_copy_usage");
-				return;
-			}
-			f.mipmaps = 1;
-			f.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
-#ifdef TESTS_ENABLED
-			source->textures[i] = physical_sky_test_failure("source") ? RID() : rd->texture_create(f, RD::TextureView());
-#else
-			source->textures[i] = rd->texture_create(f, RD::TextureView());
-#endif
-			if (!source->textures[i].is_valid() || rd->texture_copy(original, source->textures[i], Vector3(), Vector3(), Vector3(f.width, f.height, 1), 0, 0, 0, 0) != OK) {
-				fail(p_sky, d, "source_copy_failed");
-				return;
-			}
-			source->originals[i] = originals[i];
-			source->bytes += uint64_t(f.width) * f.height * (f.format == RD::DATA_FORMAT_R16G16B16A16_SFLOAT ? 8 : 16);
-			++source_copies;
-		}
-	}
-	bool unchanged = d.enabled && d.source == source && memcmp(d.medium, medium.ptr(), sizeof(d.medium)) == 0;
+	d.clouds.gain = p_source.get("radiance_scale", Vector3(1, 1, 1));
+	d.clouds.altitude = p_source.get("view_altitude", 0.0f);
+	d.clouds.atmosphere_height = medium[1];
+	d.clouds.mie_scattering = medium[8] * Math::exp(-d.clouds.altitude / MAX(medium[16], .001f));
+	d.clouds.transmittance = source->get_transmittance();
+	auto body = [&](float pitch, float lux) {
+		float cp = Math::cos(pitch);
+		return Vector4(Math::sin(medium[28]) * cp, Math::sin(pitch), Math::cos(medium[28]) * cp, lux);
+	};
+	d.clouds.sun = body(medium[29], medium[30]);
+	d.clouds.moon = body(medium[29] - medium[2], medium[31]);
+	const bool high = d.clouds.view.is_valid() && RD::get_singleton()->texture_get_format(d.clouds.view).width == 256;
+	bool unchanged = d.high == high && d.enabled && d.source == source && memcmp(d.medium, medium.ptr(), sizeof(d.medium)) == 0;
 	// Drop superseded per-probe views immediately; old native reflection atlas
 	// pixels remain complete until the native scheduler captures again.
 	if (!unchanged) {
 		detach(p_sky);
 		d.revision = ++revision;
 	}
+	d.high = high;
 	d.source = source;
 	memcpy(d.medium, medium.ptr(), sizeof(d.medium));
 	d.enabled = true;
@@ -288,7 +256,7 @@ bool PhysicalSkyView::initialize() {
 	RD *rd = RD::get_singleton();
 	RD::ShaderStageSPIRVData stage;
 	stage.shader_stage = RD::SHADER_STAGE_COMPUTE;
-	stage.spirv = rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, get_shader_source(), RD::SHADER_LANGUAGE_GLSL, &shader_error);
+	stage.spirv = rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, String(SKY_VIEW_SHADER_DECLARATIONS) + "\n#define ART_BINDING 3\n#define NATIVE_PROBE_GRADING\n" + SKY_ARTISTIC_GRADING_GLSL + ATMOSPHERE_SHADER_LIBRARY + SKY_VIEW_SHADER_BODY, RD::SHADER_LANGUAGE_GLSL, &shader_error);
 	if (stage.spirv.is_empty()) {
 		shader_error = "sky_view_shader_compilation_failed: " + shader_error;
 		return false;
@@ -318,6 +286,16 @@ bool PhysicalSkyView::initialize() {
 	}
 	return true;
 }
+void PhysicalSkyView::precompile(RID p_sky) {
+	if (pipeline.is_valid()) {
+		return;
+	}
+	Descriptor *d = descriptors.getptr(p_sky);
+	if (d && d->enabled && d->source.is_valid() && !initialize()) {
+		fail(p_sky, *d, shader_error);
+	}
+}
+
 bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 	finish();
 	const String method = OS::get_singleton()->get_current_rendering_method();
@@ -346,7 +324,7 @@ bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 	Ref<View> view;
 	for (const KeyValue<RID, Probe> &entry : probes) {
 		const Ref<View> &candidate = entry.value.view;
-		if (candidate.is_valid() && candidate->source == d->source && memcmp(candidate->medium, medium, sizeof(medium)) == 0) {
+		if (candidate.is_valid() && candidate->high == d->high && candidate->source == d->source && candidate->grading_revision == d->source->get_grading_revision() && memcmp(candidate->medium, medium, sizeof(medium)) == 0) {
 			view = candidate;
 			break;
 		}
@@ -358,8 +336,9 @@ bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 		RD *rd = RD::get_singleton();
 		RD::TextureFormat f;
 		f.texture_type = RD::TEXTURE_TYPE_2D;
-		f.width = 192;
-		f.height = 104;
+		view->high = d->high;
+		f.width = d->high ? 256 : 192;
+		f.height = d->high ? 144 : 104;
 		f.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 		f.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
 #ifdef TESTS_ENABLED
@@ -371,12 +350,16 @@ bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 			fail(p_sky, *d, "view_allocation_failed");
 			return false;
 		}
-		RD::Uniform u[3];
+		view->grading_revision = d->source->get_grading_revision();
+		RD::Uniform u[4];
+		u[3].binding = 3;
+		u[3].uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
+		u[3].append_id(d->source->get_grading_buffer());
 		for (int i = 0; i < 2; i++) {
 			u[i].binding = i;
 			u[i].uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
 			u[i].append_id(sampler);
-			u[i].append_id(d->source->textures[i]);
+			u[i].append_id(i == 0 ? d->source->get_transmittance() : d->source->get_multiscatter());
 		}
 		u[2].binding = 2;
 		u[2].uniform_type = RD::UNIFORM_TYPE_IMAGE;
@@ -386,7 +369,7 @@ bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 		if (!physical_sky_test_failure("uniform"))
 #endif
 		{
-			set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0, u[0], u[1], u[2]);
+			set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0, u[0], u[1], u[2], u[3]);
 		}
 		if (!set.is_valid()) {
 			fail(p_sky, *d, "view_uniform_set_failed");
@@ -396,7 +379,7 @@ bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 		rd->compute_list_bind_compute_pipeline(list, pipeline);
 		rd->compute_list_bind_uniform_set(list, set, 0);
 		rd->compute_list_set_push_constant(list, medium, sizeof(medium));
-		rd->compute_list_dispatch(list, 24, 13, 1);
+		rd->compute_list_dispatch(list, f.width / 8, f.height / 8, 1);
 		rd->compute_list_end();
 		// Immutable output: RD orders this storage write before the six faces'
 		// sampled reads. No source or output is overwritten while a face uses it.
@@ -430,23 +413,48 @@ Vector4 PhysicalSkyView::get_parameters(RID p_probe) const {
 	}
 	return Vector4();
 }
+PhysicalSkyView::CloudLighting PhysicalSkyView::cloud_lighting(RID p_sky) const {
+	const Descriptor *d = descriptors.getptr(p_sky);
+	return d && d->enabled ? d->clouds : CloudLighting();
+}
+
+Vector3 PhysicalSkyView::cloud_air_extinction(RID p_sky, float p_height_km) const {
+	const Descriptor *d = descriptors.getptr(p_sky);
+	if (!d || !d->enabled) {
+		return Vector3(.0118, .0195, .0391);
+	}
+	const float *m = d->medium;
+	const float ray = m[3] * Math::exp(-p_height_km / MAX(m[7], .001f));
+	const float mie = Math::exp(-p_height_km / MAX(m[16], .001f));
+	Vector3 extinction;
+	for (int channel = 0; channel < 3; ++channel) {
+		extinction[channel] = ray * m[4 + channel] + mie * (m[8] * m[9 + channel] + m[12] * m[13 + channel]);
+	}
+	return extinction;
+}
+
+RID PhysicalSkyView::get_distant_irradiance(RID p_sky) const {
+	const Descriptor *source = descriptors.getptr(p_sky);
+	return source && source->enabled && source->source.is_valid() ? source->source->get_distant_texture() : RID();
+}
+
 Dictionary PhysicalSkyView::get_status(RID p_sky) const {
 	Dictionary result;
 	const Descriptor *d = descriptors.getptr(p_sky);
 	result["state"] = d ? d->state : String("DISABLED");
 	result["reason"] = d ? d->reason : String();
 	result["generation"] = d ? d->generation : 0;
-	result["source_generation"] = d && d->source.is_valid() ? d->source->generation : 0;
-	result["source_copies"] = source_copies;
+	result["source_generation"] = d && d->source.is_valid() ? d->source_generation : 0;
+	result["source_copies"] = 0;
 	result["dispatches"] = dispatches;
-	HashSet<const Source *> sources;
+	HashSet<const PhysicalAtmosphereLut *> sources;
 	HashSet<const View *> views;
 	uint64_t source_bytes = 0;
 	Array records;
 	for (const KeyValue<RID, Descriptor> &entry : descriptors) {
 		if (entry.value.source.is_valid() && !sources.has(entry.value.source.ptr())) {
 			sources.insert(entry.value.source.ptr());
-			source_bytes += entry.value.source->bytes;
+			source_bytes += (256 * 64 * 8 + 32 * 32 * 16);
 		}
 	}
 	for (const KeyValue<RID, Probe> &entry : probes) {
@@ -466,7 +474,11 @@ Dictionary PhysicalSkyView::get_status(RID p_sky) const {
 		records.push_back(r);
 	}
 	result["source_bytes"] = source_bytes;
-	result["view_bytes"] = uint64_t(views.size()) * VIEW_BYTES;
+	uint64_t view_bytes = 0;
+	for (const View *view : views) {
+		view_bytes += view->high ? 256 * 144 * 8 : VIEW_BYTES;
+	}
+	result["view_bytes"] = view_bytes;
 	result["view_count"] = views.size();
 	result["probe_count"] = probes.size();
 	result["probe_views"] = records;

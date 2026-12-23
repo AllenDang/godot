@@ -1,6 +1,10 @@
 #define M_PI 3.14159265359
 
+#ifdef OCTMAP_PARAMS_UBO
+layout(set = 2, binding = 0, std140) uniform Params {
+#else
 layout(push_constant, std430) uniform Params {
+#endif
 	uint sample_count;
 	float roughness;
 	uint source_size;

@@ -113,6 +113,10 @@ LightStorage::~LightStorage() {
 	for (const KeyValue<int, ShadowCubemap> &E : shadow_cubemaps) {
 		RD::get_singleton()->free_rid(E.value.cubemap);
 	}
+	if (directional_shadow.static_depth.is_valid()) {
+		RD::get_singleton()->free_rid(directional_shadow.static_depth);
+		directional_shadow.static_depth = RID();
+	}
 
 	singleton = nullptr;
 }
@@ -238,13 +242,29 @@ void LightStorage::light_free(RID p_rid) {
 	light_owner.free(p_rid);
 }
 
+bool LightStorage::light_has_zero_emission(RID p_light) const {
+	const Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL_V(light, false);
+	if (light->type == RSE::LIGHT_DIRECTIONAL) {
+		return false;
+	}
+	if (light->type == RSE::LIGHT_AREA && light->area_normalize_energy && float(light->area_size.x * light->area_size.y) == 0.0f) {
+		return false;
+	}
+	// Sufficient zeros in update_light_buffers before per-view fade and exposure.
+	// Sign only negates energy. Range and projector textures do not supply RGB.
+	return light->param[RSE::LIGHT_PARAM_ENERGY] == 0.0f ||
+			(RendererSceneRenderRD::get_singleton()->is_using_physical_light_units() && light->param[RSE::LIGHT_PARAM_INTENSITY] == 0.0f) ||
+			(light->color.r == 0.0f && light->color.g == 0.0f && light->color.b == 0.0f);
+}
+
 void LightStorage::light_set_color(RID p_light, const Color &p_color) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
 	if (light->color != p_color) {
 		light->color = p_color;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -256,7 +276,17 @@ void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p
 	if (light->param[p_param] == p_value) {
 		return;
 	}
-	RendererUtilities::bump_gi_scene_mutation_epoch();
+	const bool shadow_param = p_param >= RSE::LIGHT_PARAM_SHADOW_MAX_DISTANCE && p_param <= RSE::LIGHT_PARAM_SHADOW_BLUR;
+	if (!shadow_param && p_param != RSE::LIGHT_PARAM_SPECULAR && p_param != RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY) {
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
+	} else if (shadow_param && light->type == RSE::LIGHT_DIRECTIONAL &&
+			(p_param <= RSE::LIGHT_PARAM_SHADOW_SPLIT_3_OFFSET || p_param == RSE::LIGHT_PARAM_SHADOW_PANCAKE_SIZE)) {
+		// Directional splits determine the caster lists used for RSM capture.
+		RendererUtilities::bump_rsm_mutation_epoch();
+	}
+	if (light->type == RSE::LIGHT_DIRECTIONAL && (p_param == RSE::LIGHT_PARAM_RANGE || p_param == RSE::LIGHT_PARAM_SIZE || shadow_param)) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 
 	switch (p_param) {
 		case RSE::LIGHT_PARAM_RANGE:
@@ -287,8 +317,12 @@ void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p
 void LightStorage::light_set_shadow(RID p_light, bool p_enabled) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
-	if (light->shadow != p_enabled) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+	if (light->shadow == p_enabled) {
+		return;
+	}
+	RendererUtilities::bump_gi_lighting_mutation_epoch();
+	if (light->type == RSE::LIGHT_DIRECTIONAL) {
+		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 	light->shadow = p_enabled;
 
@@ -304,7 +338,7 @@ void LightStorage::light_set_projector(RID p_light, RID p_texture) {
 	if (light->projector == p_texture) {
 		return;
 	}
-	RendererUtilities::bump_gi_scene_mutation_epoch();
+	RendererUtilities::bump_gi_lighting_mutation_epoch();
 
 	ERR_FAIL_COND(p_texture.is_valid() && !texture_storage->owns_texture(p_texture));
 
@@ -328,16 +362,19 @@ void LightStorage::light_set_negative(RID p_light, bool p_enable) {
 
 	if (light->negative != p_enable) {
 		light->negative = p_enable;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
 void LightStorage::light_set_cull_mask(RID p_light, uint32_t p_mask) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
-
-	if (light->cull_mask != p_mask) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+	if (light->cull_mask == p_mask) {
+		return;
+	}
+	RendererUtilities::bump_gi_lighting_mutation_epoch();
+	if (light->type == RSE::LIGHT_DIRECTIONAL) {
+		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 	light->cull_mask = p_mask;
 
@@ -358,7 +395,13 @@ void LightStorage::light_set_distance_fade(RID p_light, bool p_enabled, float p_
 void LightStorage::light_set_reverse_cull_face_mode(RID p_light, bool p_enabled) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->reverse_cull == p_enabled) {
+		return;
+	}
 
+	if (light->type == RSE::LIGHT_DIRECTIONAL && light->reverse_cull != p_enabled) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	light->reverse_cull = p_enabled;
 
 	light->version++;
@@ -368,7 +411,13 @@ void LightStorage::light_set_reverse_cull_face_mode(RID p_light, bool p_enabled)
 void LightStorage::light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->shadow_caster_mask == p_caster_mask) {
+		return;
+	}
 
+	if (light->type == RSE::LIGHT_DIRECTIONAL && light->shadow_caster_mask != p_caster_mask) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	light->shadow_caster_mask = p_caster_mask;
 
 	light->version++;
@@ -385,10 +434,10 @@ uint32_t LightStorage::light_get_shadow_caster_mask(RID p_light) const {
 void LightStorage::light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
-
-	if (light->bake_mode != p_bake_mode) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+	if (light->bake_mode == p_bake_mode) {
+		return;
 	}
+	RendererUtilities::bump_gi_lighting_mutation_epoch();
 	light->bake_mode = p_bake_mode;
 
 	light->version++;
@@ -398,6 +447,9 @@ void LightStorage::light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mo
 void LightStorage::light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->max_sdfgi_cascade == p_cascade) {
+		return;
+	}
 
 	light->max_sdfgi_cascade = p_cascade;
 
@@ -408,6 +460,9 @@ void LightStorage::light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) 
 void LightStorage::light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->omni_shadow_mode == p_mode) {
+		return;
+	}
 
 	light->omni_shadow_mode = p_mode;
 
@@ -431,7 +486,13 @@ RSE::LightOmniShadowMode LightStorage::light_omni_get_shadow_mode(RID p_light) {
 void LightStorage::light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->directional_shadow_mode == p_mode) {
+		return;
+	}
 
+	if (light->type == RSE::LIGHT_DIRECTIONAL && light->directional_shadow_mode != p_mode) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	light->directional_shadow_mode = p_mode;
 	light->version++;
 	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
@@ -440,7 +501,13 @@ void LightStorage::light_directional_set_shadow_mode(RID p_light, RSE::LightDire
 void LightStorage::light_directional_set_blend_splits(RID p_light, bool p_enable) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->directional_blend_splits == p_enable) {
+		return;
+	}
 
+	if (light->type == RSE::LIGHT_DIRECTIONAL && light->directional_blend_splits != p_enable) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	light->directional_blend_splits = p_enable;
 	light->version++;
 	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
@@ -459,7 +526,10 @@ void LightStorage::light_directional_set_sky_mode(RID p_light, RSE::LightDirecti
 
 	if (light->directional_sky_mode != p_mode) {
 		light->directional_sky_mode = p_mode;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
+		if (light->type == RSE::LIGHT_DIRECTIONAL) {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 }
 
@@ -481,7 +551,7 @@ void LightStorage::light_area_set_size(RID p_light, const Vector2 &p_size) {
 	Light *light = light_owner.get_or_null(p_light);
 	const Vector2 new_size = p_size.maxf(0.0f);
 	if (light->area_size != new_size) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 	light->area_size = new_size;
 	// The range in which objects are illuminated change, so the z-range of the shadow map needs to adjust accordingly.
@@ -497,7 +567,7 @@ void LightStorage::light_area_set_normalize_energy(RID p_light, bool p_enabled) 
 	Light *light = light_owner.get_or_null(p_light);
 	if (light->area_normalize_energy != p_enabled) {
 		light->area_normalize_energy = p_enabled;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 bool LightStorage::light_area_get_normalize_energy(RID p_light) const {
@@ -655,7 +725,10 @@ void LightStorage::light_instance_set_transform(RID p_light_instance, const Tran
 
 	if (light_instance->transform != p_transform) {
 		light_instance->transform = p_transform;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		// RendererSceneCull already invalidates GI for visible light transforms.
+		if (light_instance->light_type == RSE::LIGHT_DIRECTIONAL) {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 }
 
@@ -887,7 +960,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 						Projection correction;
 						correction.set_depth_correction(false, true, false);
 						Projection matrix = correction * light_instance->shadow_transform[j].camera;
-						float split = light_instance->shadow_transform[MIN(limit, j)].split;
+						float split = j <= limit ? light_instance->shadow_transform[j].split : 0;
 
 						Projection bias;
 						bias.set_light_bias();
@@ -898,7 +971,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 						Projection shadow_mtx = rectm * bias * matrix * modelview;
 						light_data.shadow_split_offsets[j] = split;
-						float bias_scale = light_instance->shadow_transform[j].bias_scale * light_data.soft_shadow_scale;
+						const float bias_scale = light_instance->shadow_transform[j].bias_scale * MAX(light_data.soft_shadow_scale, 1.0f);
 						light_data.shadow_bias[j] = light->param[RSE::LIGHT_PARAM_SHADOW_BIAS] / 100.0 * bias_scale;
 						light_data.shadow_normal_bias[j] = light->param[RSE::LIGHT_PARAM_SHADOW_NORMAL_BIAS] * light_instance->shadow_transform[j].shadow_texel_size;
 						light_data.shadow_transmittance_bias[j] = light->param[RSE::LIGHT_PARAM_TRANSMITTANCE_BIAS] / 100.0 * bias_scale;
@@ -929,8 +1002,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					}
 
 					float fade_start = light->param[RSE::LIGHT_PARAM_SHADOW_FADE_START];
-					light_data.fade_from = -light_data.shadow_split_offsets[3] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
-					light_data.fade_to = -light_data.shadow_split_offsets[3];
+					light_data.fade_from = -light_data.shadow_split_offsets[limit] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
+					light_data.fade_to = -light_data.shadow_split_offsets[limit];
 				}
 
 				r_directional_light_count++;
@@ -1211,6 +1284,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			light_data.cos_spot_angle = MIN(Math::floor(Math::log2(MAX(MIN(texture_size.x, texture_size.y), 1.0f))), texture_storage->area_light_atlas_get_mipmaps()) - 1.0f; // max mipmaps
 		}
 
+		light_data.shadow_orthonormal = 0;
 		const bool needs_shadow =
 				p_using_shadows && (p_shadow_light_types & (1u << light->type)) &&
 				owns_shadow_atlas(p_shadow_atlas) &&
@@ -1255,6 +1329,15 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				Transform3D proj = (inverse_transform * light_transform).inverse();
 
 				RendererRD::MaterialStorage::store_transform(proj, light_data.shadow_matrix);
+				// Test the actual shadow basis once per omni, before sharing it with
+				// the fog and surface passes. Scaled/sheared lights need the full transform.
+				const Vector3 x = proj.basis.get_column(0);
+				const Vector3 y = proj.basis.get_column(1);
+				const Vector3 z = proj.basis.get_column(2);
+				constexpr float tolerance = 1e-6f;
+				light_data.shadow_orthonormal = Math::abs(x.length_squared() - 1) <= tolerance &&
+						Math::abs(y.length_squared() - 1) <= tolerance && Math::abs(z.length_squared() - 1) <= tolerance &&
+						Math::abs(x.dot(y)) <= tolerance && Math::abs(x.dot(z)) <= tolerance && Math::abs(y.dot(z)) <= tolerance;
 
 				if (size > 0.0 && light_data.soft_shadow_scale > 0.0) {
 					// Only enable PCSS-like soft shadows if blurring is enabled.
@@ -1300,7 +1383,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					light_data.soft_shadow_size = 0.0;
 					light_data.soft_shadow_scale *= RendererSceneRenderRD::get_singleton()->shadows_quality_radius_get(); // Only use quality radius for PCF
 				}
-				light_data.shadow_bias *= light_data.soft_shadow_scale;
+				light_data.shadow_bias *= MAX(light_data.soft_shadow_scale, 1.0f);
 			}
 		} else {
 			light_data.shadow_opacity = 0.0;
@@ -2696,13 +2779,56 @@ void LightStorage::_update_shadow_atlas(ShadowAtlas *shadow_atlas) {
 		tf.format = get_shadow_atlas_depth_format(shadow_atlas->use_16_bits);
 		tf.width = shadow_atlas->size;
 		tf.height = shadow_atlas->size;
-		tf.usage_bits = get_shadow_atlas_depth_usage_bits();
+		tf.usage_bits = get_shadow_atlas_depth_usage_bits() | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 
 		shadow_atlas->depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
 		Vector<RID> fb_tex;
 		fb_tex.push_back(shadow_atlas->depth);
 		shadow_atlas->fb = RD::get_singleton()->framebuffer_create(fb_tex);
 	}
+}
+
+RID LightStorage::shadow_atlas_ensure_static_depth(RID p_atlas) {
+	ShadowAtlas *shadow_atlas = shadow_atlas_owner.get_or_null(p_atlas);
+	ERR_FAIL_NULL_V(shadow_atlas, RID());
+	_update_shadow_atlas(shadow_atlas);
+	if (shadow_atlas->size > 0 && shadow_atlas->static_depth.is_null()) {
+		RD::TextureFormat tf;
+		tf.format = get_shadow_atlas_depth_format(shadow_atlas->use_16_bits);
+		tf.width = shadow_atlas->size;
+		tf.height = shadow_atlas->size;
+		tf.usage_bits = get_shadow_atlas_depth_usage_bits() | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		shadow_atlas->static_depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	}
+	return shadow_atlas->static_depth;
+}
+
+bool LightStorage::shadow_atlas_static_cache_matches(RID p_atlas, RID p_light_instance, uint64_t p_static_version, float p_lod_mult) {
+	if (p_static_version == 0) {
+		return false;
+	}
+	ShadowAtlas *shadow_atlas = shadow_atlas_owner.get_or_null(p_atlas);
+	if (!shadow_atlas || shadow_atlas->static_depth.is_null() || !shadow_atlas->shadow_owners.has(p_light_instance)) {
+		return false;
+	}
+	uint32_t key = shadow_atlas->shadow_owners[p_light_instance];
+	uint32_t quadrant = (key >> QUADRANT_SHIFT) & 0x3;
+	uint32_t shadow = key & SHADOW_INDEX_MASK;
+	const ShadowAtlas::Quadrant::Shadow &sh = shadow_atlas->quadrants[quadrant].shadows[shadow];
+	return sh.static_version == p_static_version && Math::abs(sh.static_lod_mult - p_lod_mult) < 0.05f;
+}
+
+void LightStorage::shadow_atlas_static_cache_store(RID p_atlas, RID p_light_instance, uint64_t p_static_version, float p_lod_mult) {
+	ShadowAtlas *shadow_atlas = shadow_atlas_owner.get_or_null(p_atlas);
+	if (!shadow_atlas || !shadow_atlas->shadow_owners.has(p_light_instance)) {
+		return;
+	}
+	uint32_t key = shadow_atlas->shadow_owners[p_light_instance];
+	uint32_t quadrant = (key >> QUADRANT_SHIFT) & 0x3;
+	uint32_t shadow = key & SHADOW_INDEX_MASK;
+	ShadowAtlas::Quadrant::Shadow &sh = shadow_atlas->quadrants[quadrant].shadows.write[shadow];
+	sh.static_version = p_static_version;
+	sh.static_lod_mult = p_lod_mult;
 }
 
 void LightStorage::shadow_atlas_set_size(RID p_atlas, int p_size, bool p_16_bits) {
@@ -2719,6 +2845,10 @@ void LightStorage::shadow_atlas_set_size(RID p_atlas, int p_size, bool p_16_bits
 	if (shadow_atlas->depth.is_valid()) {
 		RD::get_singleton()->free_rid(shadow_atlas->depth);
 		shadow_atlas->depth = RID();
+	}
+	if (shadow_atlas->static_depth.is_valid()) {
+		RD::get_singleton()->free_rid(shadow_atlas->static_depth);
+		shadow_atlas->static_depth = RID();
 	}
 	for (int i = 0; i < 4; i++) {
 		//clear subdivisions
@@ -3013,10 +3143,12 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 	if (found_shadow) {
 		if (old_quadrant != SHADOW_INVALID) {
 			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].version = 0;
+			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].static_version = 0;
 			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].owner = RID();
 
 			if (old_key & OMNI_LIGHT_FLAG) {
 				shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow + 1].version = 0;
+				shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow + 1].static_version = 0;
 				shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow + 1].owner = RID();
 			}
 		}
@@ -3030,6 +3162,7 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 		sh->owner = p_light_instance;
 		sh->alloc_tick = tick;
 		sh->version = p_light_version;
+		sh->static_version = 0;
 
 		if (is_omni) {
 			new_key |= OMNI_LIGHT_FLAG;
@@ -3041,6 +3174,7 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 			extra_sh->owner = p_light_instance;
 			extra_sh->alloc_tick = tick;
 			extra_sh->version = p_light_version;
+			extra_sh->static_version = 0;
 		}
 
 		li->shadow_atlases.insert(p_atlas);
@@ -3064,11 +3198,13 @@ void LightStorage::_shadow_atlas_invalidate_shadow(ShadowAtlas::Quadrant::Shadow
 			uint32_t omni_shadow_idx = p_shadow_idx + (s == (uint32_t)p_shadow_idx ? 1 : -1);
 			ShadowAtlas::Quadrant::Shadow *omni_shadow = &p_shadow_atlas->quadrants[p_quadrant].shadows.write[omni_shadow_idx];
 			omni_shadow->version = 0;
+			omni_shadow->static_version = 0;
 			omni_shadow->owner = RID();
 		}
 
 		p_shadow_atlas->shadow_owners.erase(p_shadow->owner);
 		p_shadow->version = 0;
+		p_shadow->static_version = 0;
 		p_shadow->owner = RID();
 		sli->shadow_atlases.erase(p_atlas);
 	}
@@ -3095,16 +3231,84 @@ void LightStorage::update_directional_shadow_atlas() {
 	if (directional_shadow.depth.is_null() && directional_shadow.size > 0) {
 		RD::TextureFormat tf;
 		tf.format = get_shadow_atlas_depth_format(directional_shadow.use_16_bits);
+		tf.is_discardable = false; // Directional cascades can survive across frames.
 		tf.width = directional_shadow.size;
 		tf.height = directional_shadow.size;
-		tf.usage_bits = get_shadow_atlas_depth_usage_bits();
+		tf.usage_bits = get_shadow_atlas_depth_usage_bits() | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 
 		directional_shadow.depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		directional_shadow.exposed = false;
 		Vector<RID> fb_tex;
 		fb_tex.push_back(directional_shadow.depth);
 		directional_shadow.fb = RD::get_singleton()->framebuffer_create(fb_tex);
+		directional_shadow_invalidate_static_cache();
 	}
 }
+
+RID LightStorage::directional_shadow_ensure_static_depth() {
+	update_directional_shadow_atlas();
+	if (directional_shadow.static_depth.is_null() && directional_shadow.size > 0) {
+		RD::TextureFormat tf;
+		tf.format = get_shadow_atlas_depth_format(directional_shadow.use_16_bits);
+		tf.width = directional_shadow.size;
+		tf.height = directional_shadow.size;
+		tf.usage_bits = get_shadow_atlas_depth_usage_bits() | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		directional_shadow.static_depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		directional_shadow_invalidate_static_cache();
+	}
+	return directional_shadow.static_depth;
+}
+
+void LightStorage::directional_shadow_invalidate_static_cache(uint32_t p_first_slot) {
+	directional_shadow.atlas_matches_static_mask = 0;
+	for (uint32_t i = p_first_slot; i < DirectionalShadow::MAX_STATIC_CASCADES; i++) {
+		directional_shadow.static_cascades[i].valid = false;
+	}
+}
+
+const LightStorage::DirectionalShadow::StaticCascadeCache *LightStorage::directional_shadow_static_cache_get(int p_slot) const {
+	if (p_slot < 0 || p_slot >= DirectionalShadow::MAX_STATIC_CASCADES || directional_shadow.static_depth.is_null()) {
+		return nullptr;
+	}
+	const DirectionalShadow::StaticCascadeCache &c = directional_shadow.static_cascades[p_slot];
+	return c.valid ? &c : nullptr;
+}
+
+bool LightStorage::directional_shadow_static_cache_matches(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count) const {
+	if (p_slot < 0 || p_slot >= DirectionalShadow::MAX_STATIC_CASCADES || directional_shadow.static_depth.is_null()) {
+		return false;
+	}
+	const DirectionalShadow::StaticCascadeCache &c = directional_shadow.static_cascades[p_slot];
+	if (!c.valid || c.light_instance != p_light_instance || c.cascade_index != p_cascade_index || c.rect != p_rect || c.static_hash != p_static_hash || c.static_count != p_static_count) {
+		return false;
+	}
+	if (c.zfar != p_zfar || Math::abs(c.lod_distance_multiplier - p_lod_distance_multiplier) > 1e-4f || Math::abs(c.screen_mesh_lod_threshold - p_screen_mesh_lod_threshold) > 1e-5f) {
+		return false;
+	}
+	return memcmp(c.projection.columns, p_projection.columns, sizeof(p_projection.columns)) == 0 &&
+			memcmp(&c.transform.basis, &p_transform.basis, sizeof(p_transform.basis)) == 0 &&
+			memcmp(&c.transform.origin, &p_transform.origin, sizeof(p_transform.origin)) == 0;
+}
+
+void LightStorage::directional_shadow_static_cache_store(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count, uint64_t p_shadow_epoch) {
+	if (p_slot < 0 || p_slot >= DirectionalShadow::MAX_STATIC_CASCADES) {
+		return;
+	}
+	DirectionalShadow::StaticCascadeCache &c = directional_shadow.static_cascades[p_slot];
+	c.light_instance = p_light_instance;
+	c.cascade_index = p_cascade_index;
+	c.rect = p_rect;
+	c.projection = p_projection;
+	c.transform = p_transform;
+	c.zfar = p_zfar;
+	c.lod_distance_multiplier = p_lod_distance_multiplier;
+	c.screen_mesh_lod_threshold = p_screen_mesh_lod_threshold;
+	c.static_hash = p_static_hash;
+	c.static_count = p_static_count;
+	c.shadow_epoch = p_shadow_epoch;
+	c.valid = true;
+}
+
 void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits) {
 	if (p_size > 0) {
 		p_size = Math::nearest_power_of_2_templated(p_size);
@@ -3118,6 +3322,7 @@ void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits)
 		return;
 	}
 
+	RendererUtilities::bump_shadow_mutation_epoch();
 	directional_shadow.size = p_size;
 	directional_shadow.use_16_bits = p_16_bits;
 
@@ -3126,6 +3331,11 @@ void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits)
 		directional_shadow.depth = RID();
 		RendererSceneRenderRD::get_singleton()->base_uniforms_changed();
 	}
+	if (directional_shadow.static_depth.is_valid()) {
+		RD::get_singleton()->free_rid(directional_shadow.static_depth);
+		directional_shadow.static_depth = RID();
+	}
+	directional_shadow_invalidate_static_cache();
 }
 
 void LightStorage::set_directional_shadow_count(int p_count) {

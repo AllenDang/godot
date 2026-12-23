@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  atmosphere_shader_library.h                                           */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #pragma once
 
 // Canonical GPU atmosphere math shared by native AP and the SkyView provider.
@@ -26,24 +56,30 @@ float moon_illuminance() { return params.sun.w; }
 // Minus, not plus: the moon TRAILS the sun along the arc by the elongation.
 vec3 moon_direction() { return dir_on_arc(params.sun.y - params.planet.z); }
 
+// Grazing rays subtract planet-sized radii. Refine the hardware root to a
+// rounded FP32 value before the subtraction (a radius ULP is about 0.5 m).
+float atmosphere_sqrt(float x) {
+    float y = sqrt(x);
+    return y > 0.0 ? fma(fma(-y,y,x),0.5/y,y) : y;
+}
 float ray_top(float r, float mu) {
     float top = top_radius();
-    float disc = r * r * (mu * mu - 1.0) + top * top;
-    return max(0.0, -r * mu + sqrt(max(disc, 0.0)));
+    float disc = fma(r*r, fma(mu,mu,-1.0), top*top);
+    return max(0.0, fma(-r,mu,atmosphere_sqrt(max(disc, 0.0))));
 }
 
 float ray_ground(float r, float mu) {
     if (mu > 0.0) return -1.0;
     float bot = planet_radius();
-    float disc = r * r * (mu * mu - 1.0) + bot * bot;
+    float disc = fma(r*r, fma(mu,mu,-1.0), bot*bot);
     if (disc < 0.0) return -1.0;
-    return -r * mu - sqrt(disc);
+    return fma(-r,mu,-atmosphere_sqrt(disc));
 }
 
 bool hits_ground(float r, float mu) {
     if (mu >= 0.0) return false;
     float bot = planet_radius();
-    return r * r * (mu * mu - 1.0) + bot * bot >= 0.0;
+    return fma(r*r, fma(mu,mu,-1.0), bot*bot) >= 0.0;
 }
 
 float ray_length(float r, float mu) {
@@ -51,15 +87,15 @@ float ray_length(float r, float mu) {
 }
 
 float radius_at(float r, float mu, float t) {
-    return sqrt(max(0.0, t * t + 2.0 * r * mu * t + r * r));
+    return atmosphere_sqrt(max(0.0, fma(r,r,fma(t,t,(2.0*r*mu)*t))));
 }
 
 vec2 trans_uv(float r, float mu) {
     float bot = planet_radius();
     float top = top_radius();
     r = clamp(r, bot, top);
-    float H = max(sqrt(max(0.0, top * top - bot * bot)), EPS);
-    float rho = sqrt(max(0.0, r * r - bot * bot));
+    float H = max(sqrt(max(0.0, fma(top,top,-(bot*bot)))), EPS);
+    float rho = sqrt(max(0.0, fma(r,r,-(bot*bot))));
     float d = ray_top(r, mu);
     float d_min = top - r;
     float d_max = rho + H;
@@ -68,11 +104,14 @@ vec2 trans_uv(float r, float mu) {
     return clamp(vec2(u, rho / H), vec2(0.0), vec2(1.0));
 }
 
+#ifndef ATMOSPHERE_MEDIUM_ONLY
 vec3 sky_trans(float r, float mu) {
     if (hits_ground(r, mu)) return vec3(0.0);
     vec3 encoded = texture(transmittance_lut, trans_uv(r, mu)).rgb;
     return encoded * encoded;
 }
+
+#endif
 
 void medium(float altitude, out vec3 scat, out vec3 ext,
             out vec3 ray_s, out vec3 mie_s) {
@@ -111,8 +150,9 @@ float phase_mie(float c, float g) {
 
 // Shared SkyView/AP sample source. Both callers supply the same per-sample
 // radial light cosines and view-dependent Rayleigh/Mie phase terms.
+#ifndef ATMOSPHERE_MEDIUM_ONLY
 vec3 atmosphere_sample_source(float nr, float alt, float sun_mu, float moon_mu,
-        vec2 sun_phase, vec2 moon_phase, out vec3 ext) {
+        vec2 sun_phase, vec2 moon_phase, vec2 visibility, out vec3 ext) {
     vec3 scat, ray_s, mie_s;
     medium(alt, scat, ext, ray_s, mie_s);
     vec3 sun_t = sky_trans(nr, sun_mu);
@@ -120,7 +160,7 @@ vec3 atmosphere_sample_source(float nr, float alt, float sun_mu, float moon_mu,
                      clamp(alt / max(atmosphere_height(), EPS), 0.0, 1.0));
     vec3 ms = texture(multiscatter_lut, ms_uv).rgb;
     float illuminance = sun_illuminance();
-    vec3 single = (ray_s * sun_phase.x + mie_s * sun_phase.y) * sun_t * illuminance;
+    vec3 single = (ray_s * sun_phase.x + mie_s * sun_phase.y) * sun_t * (illuminance * visibility.x);
     vec3 multi = scat * ms * params.art_absorption.y * illuminance;
     if (moon_illuminance() > 0.0) {
         vec3 moon_t = sky_trans(nr, moon_mu);
@@ -128,9 +168,14 @@ vec3 atmosphere_sample_source(float nr, float alt, float sun_mu, float moon_mu,
                            clamp(alt / max(atmosphere_height(), EPS), 0.0, 1.0));
         vec3 ms_m = texture(multiscatter_lut, ms_uv_m).rgb;
         float moon_lux = moon_illuminance();
-        single += (ray_s * moon_phase.x + mie_s * moon_phase.y) * moon_t * moon_lux;
+        single += (ray_s * moon_phase.x + mie_s * moon_phase.y) * moon_t * (moon_lux * visibility.y);
         multi += scat * ms_m * params.art_absorption.y * moon_lux;
     }
     return single + multi;
 }
+vec3 atmosphere_sample_source(float nr, float alt, float sun_mu, float moon_mu,
+        vec2 sun_phase, vec2 moon_phase, out vec3 ext) {
+    return atmosphere_sample_source(nr,alt,sun_mu,moon_mu,sun_phase,moon_phase,vec2(1.0),ext);
+}
+#endif
 )GLSL";

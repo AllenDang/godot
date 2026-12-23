@@ -84,9 +84,12 @@ void Luminance::LuminanceBuffers::set_prefer_raster_effects(bool p_prefer_raster
 }
 
 void Luminance::LuminanceBuffers::configure(RenderSceneBuffersRD *p_render_buffers) {
-	Size2i internal_size = p_render_buffers->get_internal_size();
-	int w = internal_size.x;
-	int h = internal_size.y;
+	// A shuttered temporal view meters the full-resolution post-reconstruction image.
+	const bool resolved = p_render_buffers->get_postfx().motion_blur && !p_render_buffers->get_can_be_storage() &&
+			(p_render_buffers->uses_mobile_temporal_upscaler() || p_render_buffers->get_use_taa());
+	const Size2i source_size = resolved ? p_render_buffers->get_target_size() : p_render_buffers->get_internal_size();
+	int w = source_size.x;
+	int h = source_size.y;
 
 	while (true) {
 		w = MAX(w / 8, 1);

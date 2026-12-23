@@ -111,6 +111,8 @@ private:
 		uint64_t revision = 1;
 		uint32_t selection_holds = 0;
 		struct Surface {
+			// An exported buffer can be modified without a MeshStorage setter.
+			bool buffer_exposed = false;
 			RSE::PrimitiveType primitive = RSE::PRIMITIVE_POINTS;
 			bool external = false;
 			uint32_t immutable_holds = 0;
@@ -124,6 +126,7 @@ private:
 
 			uint32_t vertex_count = 0;
 			RID vertex_buffer;
+			uint64_t position_revision = 0;
 			uint32_t vertex_buffer_size = 0;
 
 			RID attribute_buffer;
@@ -306,6 +309,8 @@ private:
 	struct MultiMesh {
 		RID self;
 		RID mesh;
+		uint64_t data_version = 1;
+		bool external_buffer_exposed = false;
 		int instances = 0;
 		RSE::MultimeshTransformFormat xform_format = RSE::MULTIMESH_TRANSFORM_3D;
 		bool uses_colors = false;
@@ -316,6 +321,7 @@ private:
 		bool aabb_dirty = false;
 		bool buffer_set = false;
 		bool indirect = false;
+		bool buffer_exposed = false;
 		bool motion_vectors_enabled = false;
 		uint32_t motion_vectors_current_offset = 0;
 		uint32_t motion_vectors_previous_offset = 0;
@@ -362,6 +368,7 @@ private:
 	_FORCE_INLINE_ void _multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool p_aabb);
 	_FORCE_INLINE_ void _multimesh_mark_all_dirty(MultiMesh *multimesh, bool p_data, bool p_aabb);
 	_FORCE_INLINE_ void _multimesh_re_create_aabb(MultiMesh *multimesh, const float *p_data, int p_instances);
+	_FORCE_INLINE_ void _multimesh_create_indirect_command_buffer(MultiMesh *multimesh);
 	_FORCE_INLINE_ bool _multimesh_scene_uses_motion_vectors() const;
 	_FORCE_INLINE_ uint32_t _multimesh_current_frame_number() const;
 
@@ -800,6 +807,11 @@ public:
 
 	virtual RenderingServerTypes::SurfaceData mesh_get_surface(RID p_mesh, int p_surface) const override;
 
+	virtual RID mesh_surface_get_vertex_buffer_rd_rid(RID p_mesh, int p_surface) const override;
+	virtual RID mesh_surface_get_attribute_buffer_rd_rid(RID p_mesh, int p_surface) const override;
+	virtual RID mesh_surface_get_skin_buffer_rd_rid(RID p_mesh, int p_surface) const override;
+	virtual RID mesh_surface_get_index_buffer_rd_rid(RID p_mesh, int p_surface) const override;
+
 	virtual int mesh_get_surface_count(RID p_mesh) const override;
 
 	virtual void mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb) override;
@@ -850,9 +862,17 @@ public:
 		return mesh->shadow_mesh;
 	}
 
+	// Positions precede a separate block of normals/tangents in the same buffer.
+	// A surface replacement gets a fresh vertex RID. In-place writes advance its revision.
+	bool mesh_surface_get_blas_input(void *p_surface, RD::AccelerationStructureGeometry &r_geometry, uint64_t &r_revision) const;
+
 	_FORCE_INLINE_ RSE::PrimitiveType mesh_surface_get_primitive(void *p_surface) {
 		Mesh::Surface *surface = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return surface->primitive;
+	}
+
+	_FORCE_INLINE_ RID mesh_surface_get_vertex_buffer(void *p_surface) const {
+		return static_cast<Mesh::Surface *>(p_surface)->vertex_buffer;
 	}
 
 	_FORCE_INLINE_ uint32_t mesh_surface_get_vertex_count(void *p_surface) {
@@ -873,6 +893,11 @@ public:
 	_FORCE_INLINE_ AABB mesh_surface_get_aabb(void *p_surface) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->aabb;
+	}
+
+	_FORCE_INLINE_ bool mesh_surface_is_dynamic(void *p_surface) const {
+		const Mesh::Surface *surface = static_cast<const Mesh::Surface *>(p_surface);
+		return surface->buffer_exposed || (surface->format & RSE::ARRAY_FLAG_USE_DYNAMIC_UPDATE);
 	}
 
 	_FORCE_INLINE_ uint64_t mesh_surface_get_format(void *p_surface) {
@@ -1121,6 +1146,7 @@ public:
 	virtual Color _multimesh_instance_get_custom_data(RID p_multimesh, int p_index) const override;
 
 	virtual void _multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_buffer) override;
+	virtual RID multimesh_get_command_buffer_rd_rid(RID p_multimesh) const override;
 	virtual RID _multimesh_get_command_buffer_rd_rid(RID p_multimesh) const override;
 	virtual RID _multimesh_get_buffer_rd_rid(RID p_multimesh) const override;
 	virtual Vector<float> _multimesh_get_buffer(RID p_multimesh) const override;
@@ -1138,7 +1164,14 @@ public:
 	void _update_dirty_multimeshes();
 	void _multimesh_get_motion_vectors_offsets(RID p_multimesh, uint32_t &r_current_offset, uint32_t &r_prev_offset);
 	bool _multimesh_uses_motion_vectors_offsets(RID p_multimesh);
+	bool multimesh_has_dynamic_shadow_data(RID p_multimesh) const {
+		const MultiMesh *mm = multimesh_owner.get_or_null(p_multimesh);
+		return !mm || mm->indirect || mm->buffer_exposed || mm->motion_vectors_enabled || mm->xform_format != RSE::MULTIMESH_TRANSFORM_3D;
+	}
 	bool _multimesh_uses_motion_vectors(RID p_multimesh);
+
+	uint64_t multimesh_get_data_version(RID p_multimesh) const;
+	bool multimesh_is_shadow_cacheable(RID p_multimesh) const;
 
 	_FORCE_INLINE_ bool multimesh_uses_indirect(RID p_multimesh) const {
 		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);

@@ -45,6 +45,10 @@
 #include "servers/rendering/rendering_method.h"
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/texture_storage.h"
+#include "servers/rendering/storage/water_budget_view.h"
+#ifdef RD_ENABLED
+#include "servers/rendering/renderer_rd/effects/postfx_tier.h"
+#endif
 
 #include "modules/modules_enabled.gen.h" // IWYU pragma: keep
 
@@ -154,12 +158,23 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport, bool p
 			p_viewport->render_buffers.unref();
 		} else {
 			const float EPSILON = 0.0001;
-			float scaling_3d_scale = p_viewport->scaling_3d_scale;
+			float scaling_3d_scale = p_viewport->drs.enabled ? p_viewport->drs.allocated_max_scale : p_viewport->scaling_3d_scale;
 			RSE::ViewportScaling3DMode scaling_3d_mode = p_viewport->scaling_3d_mode;
 			bool upscaler_available = p_viewport->fsr_enabled;
 			RSE::ViewportScaling3DType scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 
-			if ((!upscaler_available || (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_SPATIAL)) && scaling_3d_scale >= (1.0 - EPSILON) && scaling_3d_scale <= (1.0 + EPSILON)) {
+			const String method = OS::get_singleton()->get_current_rendering_method();
+			const bool mobile_post = method == "mobile" || method == "ange_unified";
+
+			if (p_viewport->drs.enabled) {
+				// DRS requires a temporal (or spatial) upscaler to stretch the active sub-rect to target_size.
+				if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_OFF || scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_SPATIAL) {
+					scaling_3d_mode = mobile_post ? RSE::VIEWPORT_SCALING_3D_MODE_TAAU : RSE::VIEWPORT_SCALING_3D_MODE_FSR2;
+					scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
+				}
+			}
+
+			if (!p_viewport->drs.enabled && (!upscaler_available || (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_SPATIAL)) && scaling_3d_scale >= (1.0 - EPSILON) && scaling_3d_scale <= (1.0 + EPSILON)) {
 				// No 3D scaling for spatial modes? Ignore scaling mode, this just introduces overhead.
 				// - Mobile can't perform optimal path
 				// - FSR does an extra pass (or 2 extra passes if 2D-MSAA is enabled)
@@ -174,13 +189,15 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport, bool p
 				WARN_PRINT_ONCE("Temporal and spatial upscaling are not supported in the Compatibility renderer. Falling back to bilinear scaling.");
 			}
 
-			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR && (OS::get_singleton()->get_current_rendering_method() == "mobile" || OS::get_singleton()->get_current_rendering_method() == "ange_unified")) {
+			if (mobile_post && (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2)) {
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_TAAU;
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 			}
 
 			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL && !RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_TEMPORAL)) {
-				if (RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_SPATIAL)) {
+				if (mobile_post) {
+					scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_TAAU;
+				} else if (RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_SPATIAL)) {
 					// Prefer MetalFX spatial if it is supported, which will be much more efficient than FSR2,
 					// as the hardware already will struggle with FSR2.
 					scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_METALFX_SPATIAL;
@@ -200,7 +217,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport, bool p
 			RSE::ViewportMSAA msaa_3d = p_viewport->msaa_3d;
 
 			// If MetalFX Temporal upscaling is supported, verify limits.
-			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) {
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL && !mobile_post) {
 				double min_scale = (double)RD::get_singleton()->limit_get(RD::LIMIT_METALFX_TEMPORAL_SCALER_MIN_SCALE) / 1000'000.0;
 				double max_scale = (double)RD::get_singleton()->limit_get(RD::LIMIT_METALFX_TEMPORAL_SCALER_MAX_SCALE) / 1000'000.0;
 				if ((double)scaling_3d_scale < min_scale || (double)scaling_3d_scale > max_scale) {
@@ -299,6 +316,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport, bool p
 			const float texture_mipmap_bias = std::log2(MIN(scaling_3d_scale, 1.0)) + p_viewport->texture_mipmap_bias;
 
 			RenderSceneBuffersConfiguration rb_config;
+			rb_config.set_postfx(p_viewport->postfx);
 			rb_config.set_render_target(p_viewport->render_target);
 			rb_config.set_internal_size(Size2i(render_width, render_height));
 			rb_config.set_target_size(Size2(target_width, target_height));
@@ -313,6 +331,10 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport, bool p
 			rb_config.set_use_debanding(p_viewport->use_debanding);
 
 			p_viewport->render_buffers->configure(&rb_config);
+			if (p_viewport->drs.enabled) {
+				p_viewport->drs.realloc_count++;
+				p_viewport->drs.active_effective_size = Size2i(render_width, render_height);
+			}
 		}
 	}
 	if (closed_observer != nullptr) {
@@ -346,8 +368,57 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 		}
 	}
 
+	Size2 render_size = p_viewport->internal_size;
+	uint32_t jitter_phases = p_viewport->jitter_phase_count;
+	if (p_viewport->drs.enabled && p_viewport->render_buffers.is_valid() && p_viewport->size.width > 0 && p_viewport->size.height > 0) {
+		auto &drs = p_viewport->drs;
+		if (p_viewport->time_gpu_end > p_viewport->time_gpu_begin) {
+			const float gpu_ms = float(double(p_viewport->time_gpu_end - p_viewport->time_gpu_begin) / 1000000.0);
+			if (gpu_ms > 0.05f && gpu_ms < 200.0f) {
+				drs.ema_gpu_ms = drs.has_ema ? (0.85f * drs.ema_gpu_ms + 0.15f * gpu_ms) : gpu_ms;
+				drs.has_ema = true;
+			}
+		}
+		const float budget_ms = 1000.0f / MAX(drs.target_fps, 15.0f);
+		const float high_ms = budget_ms * 0.87f; // e.g. 60fps -> 14.5ms scale down
+		const float low_ms = budget_ms * 0.69f; // e.g. 60fps -> 11.5ms scale up
+		if (drs.cooldown > 0) {
+			drs.cooldown--;
+		} else if (drs.has_ema && drs.max_scale > drs.min_scale + 1e-4f) {
+			if (drs.ema_gpu_ms > high_ms && drs.current_scale > drs.min_scale) {
+				const float step = (drs.ema_gpu_ms > budget_ms * 1.15f) ? 0.06f : 0.03f;
+				drs.current_scale = MAX(drs.min_scale, drs.current_scale - step);
+				drs.cooldown = (drs.ema_gpu_ms > budget_ms * 1.15f) ? 2 : 4;
+			} else if (drs.ema_gpu_ms < low_ms && drs.current_scale < drs.max_scale) {
+				drs.current_scale = MIN(drs.max_scale, drs.current_scale + 0.025f);
+				drs.cooldown = 6;
+			}
+		}
+		drs.current_scale = CLAMP(drs.current_scale, drs.min_scale, drs.max_scale);
+		const int max_w = MAX(int(p_viewport->internal_size.x), 16);
+		const int max_h = MAX(int(p_viewport->internal_size.y), 16);
+		// Align effective sub-rect to 8px multiples to prevent half-res parity jitter across frames.
+		auto align8 = [](float v, int max_v) {
+			int raw = int(Math::round(v));
+			int aligned = (raw + 4) & ~7;
+			if (aligned >= max_v - 4) {
+				return max_v;
+			}
+			return CLAMP(aligned, 16, max_v);
+		};
+		const Size2i eff(align8(float(p_viewport->size.width) * drs.current_scale, max_w),
+				align8(float(p_viewport->size.height) * drs.current_scale, max_h));
+		drs.active_effective_size = eff;
+		p_viewport->render_buffers->set_effective_internal_size(eff);
+		render_size = Size2(eff);
+		if (jitter_phases > 0) {
+			const float ratio = float(p_viewport->size.width) / float(MAX(eff.x, 1));
+			jitter_phases = CLAMP(uint32_t(8.0f * ratio * ratio), 8u, 32u);
+		}
+	}
+
 	float screen_mesh_lod_threshold = p_viewport->mesh_lod_threshold / float(p_viewport->size.width);
-	RSG::scene->render_camera(p_viewport->render_buffers, p_viewport->camera, p_viewport->scenario, p_viewport->self, p_viewport->internal_size, p_viewport->jitter_phase_count, screen_mesh_lod_threshold, p_viewport->shadow_atlas, xr_interface, p_viewport->window_output_max_value, &p_viewport->render_info);
+	RSG::scene->render_camera(p_viewport->render_buffers, p_viewport->camera, p_viewport->scenario, p_viewport->self, render_size, jitter_phases, screen_mesh_lod_threshold, p_viewport->shadow_atlas, xr_interface, p_viewport->window_output_max_value, &p_viewport->render_info);
 
 	RENDER_TIMESTAMP("< Render 3D Scene");
 #endif // _3D_DISABLED
@@ -363,7 +434,7 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 #if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
 	RenderCaptureTestHooks::ViewportDrawScope skinned_mesh_capture_test_viewport_scope(p_viewport->self.get_id());
 #endif
-	if (p_viewport->measure_render_time) {
+	if (p_viewport->measure_render_time || p_viewport->drs.enabled) {
 		String rt_id = "vp_begin_" + itos(p_viewport->self.get_id());
 		RSG::utilities->capture_timestamp(rt_id);
 		timestamp_vp_map[rt_id] = p_viewport->self;
@@ -387,6 +458,18 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 		}
 	}
 
+	const auto output_window = _resolve_output_window(p_viewport);
+	if (p_viewport->use_parent_output && p_viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
+		RSG::texture_storage->render_target_set_output_window(p_viewport->render_target, output_window, output_window != DisplayServerEnums::INVALID_WINDOW_ID);
+	}
+	const bool ready = RD::get_singleton() && output_window != DisplayServerEnums::INVALID_WINDOW_ID &&
+			RD::get_singleton()->screen_update_output(output_window) == OK;
+	RSG::texture_storage->render_target_update_output(p_viewport->render_target, ready);
+	p_viewport->window_output_max_value = 1.f;
+	if (ready) {
+		const auto display = RD::get_singleton()->screen_get_output(output_window);
+		p_viewport->window_output_max_value = display.peak / MAX(display.paper_white, 1.f);
+	}
 	if (RSG::scene->is_scenario(p_viewport->scenario)) {
 		RID environment = RSG::scene->scenario_get_environment(p_viewport->scenario);
 		if (RSG::scene->is_environment(environment)) {
@@ -398,22 +481,30 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 				force_clear_render_target = true;
 			}
 		}
-
-		p_viewport->window_output_max_value = 1.0;
-		DisplayServerEnums::WindowID parent_window = _get_containing_window(p_viewport);
-		if (RD::get_singleton() && parent_window != DisplayServerEnums::INVALID_WINDOW_ID) {
-			RenderingContextDriver *context_driver = RD::get_singleton()->get_context_driver();
-			if (context_driver->window_get_hdr_output_enabled(parent_window)) {
-				p_viewport->window_output_max_value = context_driver->window_get_output_max_linear_value(parent_window);
-			}
-		}
 	}
+
+	RSG::texture_storage->render_target_set_ui_overlay_allowed(p_viewport->render_target, !scenario_draw_canvas_bg);
+	RSG::texture_storage->render_target_set_ui_overlay_used(p_viewport->render_target, false);
 
 	bool can_draw_3d = RSG::scene->is_camera(p_viewport->camera) && !p_viewport->disable_3d;
 
-	if ((scenario_draw_canvas_bg || can_draw_3d) && !p_viewport->render_buffers.is_valid()) {
-		//wants to draw 3D but there is no render buffer, create
-		p_viewport->render_buffers = RSG::scene->render_buffers_create();
+	// Select scene precision before allocating attachments, including camera overrides.
+	const bool physical = can_draw_3d && !p_viewport->transparent_bg && p_viewport->postfx.profile == ViewportPostFX::MOBILE &&
+			RSG::scene->camera_uses_physical_dof(p_viewport->camera, p_viewport->scenario);
+	const bool blur = can_draw_3d && RendererEnvironmentStorage::get_singleton()->has_motion_blur() &&
+			RSG::scene->camera_uses_motion_blur(p_viewport->camera, p_viewport->scenario);
+	const bool blur_changed = blur != p_viewport->postfx.motion_blur;
+	if (blur_changed) {
+		// Mesh and particle storage need previous transforms even at native resolution.
+		const bool before = _viewport_requires_motion_vectors(p_viewport);
+		p_viewport->postfx.motion_blur = blur;
+		num_viewports_with_motion_vectors += int(_viewport_requires_motion_vectors(p_viewport)) - int(before);
+	}
+	if ((scenario_draw_canvas_bg || can_draw_3d) && (!p_viewport->render_buffers.is_valid() || blur_changed || physical != p_viewport->postfx.physical_dof)) {
+		p_viewport->postfx.physical_dof = physical;
+		if (p_viewport->render_buffers.is_null()) {
+			p_viewport->render_buffers = RSG::scene->render_buffers_create();
+		}
 
 		const RID viewport_rid = p_viewport->self;
 		_configure_3d_render_buffers(p_viewport);
@@ -790,26 +881,11 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 	}
 	viewport_adopt_camera_data(p_viewport->self);
 
-	if (p_viewport->measure_render_time) {
+	if (p_viewport->measure_render_time || p_viewport->drs.enabled) {
 		String rt_id = "vp_end_" + itos(p_viewport->self.get_id());
 		RSG::utilities->capture_timestamp(rt_id);
 		timestamp_vp_map[rt_id] = p_viewport->self;
 	}
-}
-
-DisplayServerEnums::WindowID RendererViewport::_get_containing_window(Viewport *p_viewport) {
-	if (p_viewport->viewport_to_screen != DisplayServerEnums::INVALID_WINDOW_ID) {
-		return p_viewport->viewport_to_screen;
-	}
-
-	if (p_viewport->parent.is_valid()) {
-		Viewport *parent = viewport_owner.get_or_null(p_viewport->parent);
-		if (parent) {
-			return _get_containing_window(parent);
-		}
-	}
-
-	return DisplayServerEnums::INVALID_WINDOW_ID;
 }
 
 void RendererViewport::draw_viewports(bool p_swap_buffers) {
@@ -1073,6 +1149,9 @@ void RendererViewport::viewport_initialize(RID p_rid) {
 	viewport->staged_camera_token = RendererViewport::Viewport::CameraSourceToken();
 	viewport->staged_camera_data_valid = false;
 	viewport->render_target = RSG::texture_storage->render_target_create();
+	if (OS::get_singleton()->get_current_rendering_method() == "ange_unified") {
+		register_water_budget_target(p_rid, viewport->render_target);
+	}
 	viewport->shadow_atlas = RSG::light_storage->shadow_atlas_create();
 	viewport->viewport_render_direct_to_screen = false;
 
@@ -1138,6 +1217,135 @@ void RendererViewport::viewport_set_fsr_sharpness(RID p_viewport, float p_sharpn
 	_configure_3d_render_buffers(viewport);
 }
 
+Dictionary RendererViewport::viewport_get_postfx(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, Dictionary());
+	const ViewportPostFX &fx = viewport->postfx;
+	Dictionary settings;
+	settings["profile"] = int(fx.profile);
+	settings["upscaler"] = int(fx.upscaler);
+	settings["mip_lod_bias_offset"] = fx.mip_lod_bias_offset;
+	settings["sharpness"] = fx.sharpness;
+	return settings;
+}
+
+void RendererViewport::viewport_set_postfx(RID p_viewport, int p_profile, int p_upscaler, float p_mip_lod_bias_offset, float p_sharpness) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	ERR_FAIL_INDEX(p_profile, ViewportPostFX::AAA + 1);
+	ERR_FAIL_INDEX(p_upscaler, ViewportPostFX::ASR + 1);
+	ERR_FAIL_COND(!(p_mip_lod_bias_offset >= -1.0f && p_mip_lod_bias_offset <= 0.5f));
+	ERR_FAIL_COND(!(p_sharpness >= 0.0f && p_sharpness <= 1.0f));
+	ViewportPostFX &fx = viewport->postfx;
+	if (fx.profile == p_profile && fx.upscaler == p_upscaler && fx.mip_lod_bias_offset == p_mip_lod_bias_offset && fx.sharpness == p_sharpness) {
+		return;
+	}
+	fx = { ViewportPostFX::Profile(p_profile), ViewportPostFX::Upscaler(p_upscaler), fx.tier, p_mip_lod_bias_offset, p_sharpness, fx.physical_dof, fx.motion_blur };
+	_configure_3d_render_buffers(viewport);
+}
+
+void RendererViewport::viewport_set_postfx_tier(RID p_viewport, int p_tier) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	ERR_FAIL_INDEX(p_tier, ViewportPostFX::TIER_LOW + 1);
+	if (viewport->postfx.tier == p_tier) {
+		return;
+	}
+	viewport->postfx.tier = ViewportPostFX::Tier(p_tier);
+	_configure_3d_render_buffers(viewport);
+}
+
+Dictionary RendererViewport::viewport_get_postfx_tier(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, Dictionary());
+	Dictionary d;
+	d["requested"] = int(viewport->postfx.tier);
+#ifdef RD_ENABLED
+	const RendererRD::PostFXTierBudget b = RendererRD::PostFXTier::budget_for(viewport->postfx.tier);
+	d["resolved"] = int(b.resolved);
+	d["resolved_name"] = String(RendererRD::PostFXTier::tier_name(b.resolved));
+	d["dof_max_rings"] = int(b.dof_max_rings);
+	d["dof_max_scatter_sprites"] = int(b.dof_max_scatter_sprites);
+	d["mb_half_res_velocity"] = b.mb_half_res_velocity;
+	d["glow_max_octaves"] = int(b.glow_max_octaves);
+	d["auto_upscaler"] = int(b.auto_upscaler);
+	if (RD::get_singleton()) {
+		d["gpu_name"] = RD::get_singleton()->get_device_name();
+		d["vendor_name"] = RD::get_singleton()->get_device_vendor_name();
+	}
+#else
+	d["resolved"] = int(ViewportPostFX::TIER_HIGH);
+	d["resolved_name"] = String("high");
+#endif
+	return d;
+}
+
+void RendererViewport::viewport_set_drs(RID p_viewport, bool p_enabled, float p_target_fps, float p_min_scale, float p_max_scale) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	const float target_fps = CLAMP(p_target_fps, 15.0f, 240.0f);
+	const float min_scale = CLAMP(p_min_scale, 0.35f, 1.0f);
+	const float max_scale = CLAMP(p_max_scale, min_scale, 1.0f);
+	auto &drs = viewport->drs;
+	const bool enabled_changed = (drs.enabled != p_enabled);
+	const bool need_bigger_alloc = p_enabled && (!drs.enabled || max_scale > drs.allocated_max_scale + 1e-4f);
+	if (!enabled_changed && !need_bigger_alloc &&
+			Math::is_equal_approx(drs.target_fps, target_fps) &&
+			Math::is_equal_approx(drs.min_scale, min_scale) &&
+			Math::is_equal_approx(drs.max_scale, max_scale)) {
+		return;
+	}
+	const bool mv_before = _viewport_requires_motion_vectors(viewport);
+	drs.enabled = p_enabled;
+	drs.target_fps = target_fps;
+	drs.min_scale = min_scale;
+	drs.max_scale = max_scale;
+	if (need_bigger_alloc) {
+		drs.allocated_max_scale = MAX(drs.allocated_max_scale, max_scale);
+	}
+	if (enabled_changed) {
+		drs.current_scale = max_scale;
+		drs.has_ema = false;
+		drs.ema_gpu_ms = 0.0f;
+		drs.cooldown = 0;
+		if (p_enabled) {
+			drs.allocated_max_scale = max_scale;
+		}
+	} else {
+		drs.current_scale = CLAMP(drs.current_scale, min_scale, max_scale);
+	}
+	const bool mv_after = _viewport_requires_motion_vectors(viewport);
+	if (mv_before != mv_after) {
+		num_viewports_with_motion_vectors += mv_after ? 1 : -1;
+	}
+	if (enabled_changed || need_bigger_alloc) {
+		_configure_3d_render_buffers(viewport);
+	}
+}
+
+Dictionary RendererViewport::viewport_get_drs_info(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, Dictionary());
+	Dictionary d;
+	d["enabled"] = viewport->drs.enabled;
+	d["target_fps"] = viewport->drs.target_fps;
+	d["min_scale"] = viewport->drs.min_scale;
+	d["max_scale"] = viewport->drs.max_scale;
+	d["current_scale"] = viewport->drs.enabled ? viewport->drs.current_scale : viewport->scaling_3d_scale;
+	d["ema_gpu_ms"] = viewport->drs.ema_gpu_ms;
+	d["realloc_count"] = int64_t(viewport->drs.realloc_count);
+	const Size2i eff = viewport->drs.enabled && viewport->drs.active_effective_size.x > 0
+			? viewport->drs.active_effective_size
+			: Size2i(viewport->internal_size);
+	d["effective_width"] = eff.x;
+	d["effective_height"] = eff.y;
+	d["max_internal_width"] = int(viewport->internal_size.x);
+	d["max_internal_height"] = int(viewport->internal_size.y);
+	d["target_width"] = viewport->size.width;
+	d["target_height"] = viewport->size.height;
+	return d;
+}
+
 void RendererViewport::viewport_set_texture_mipmap_bias(RID p_viewport, float p_mipmap_bias) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
@@ -1197,7 +1405,7 @@ void RendererViewport::_viewport_set_size(Viewport *p_viewport, int p_width, int
 }
 
 bool RendererViewport::_viewport_requires_motion_vectors(Viewport *p_viewport) {
-	return p_viewport->use_taa ||
+	return p_viewport->postfx.motion_blur || p_viewport->use_taa || p_viewport->drs.enabled ||
 			RSE::scaling_3d_mode_type(p_viewport->scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL ||
 			p_viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS || p_viewport->force_motion_vectors;
 }
@@ -1217,11 +1425,31 @@ void RendererViewport::viewport_set_active(RID p_viewport, bool p_active) {
 	sorted_active_viewports_dirty = true;
 }
 
+DisplayServerEnums::WindowID RendererViewport::_resolve_output_window(const Viewport *p_viewport) const {
+	auto output_window = p_viewport->viewport_to_screen;
+	if (!p_viewport->use_parent_output || output_window != DisplayServerEnums::INVALID_WINDOW_ID) {
+		return output_window;
+	}
+	const Viewport *parent = viewport_owner.get_or_null(p_viewport->parent);
+	for (int depth = 0; parent && output_window == DisplayServerEnums::INVALID_WINDOW_ID && depth < 16; ++depth) {
+		output_window = parent->viewport_to_screen;
+		if (output_window != DisplayServerEnums::INVALID_WINDOW_ID || !parent->use_parent_output) {
+			break;
+		}
+		parent = viewport_owner.get_or_null(parent->parent);
+	}
+	return output_window;
+}
+
 void RendererViewport::viewport_set_parent_viewport(RID p_viewport, RID p_parent_viewport) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
 	viewport->parent = p_parent_viewport;
+	if (viewport->use_parent_output && viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
+		const auto output_window = _resolve_output_window(viewport);
+		RSG::texture_storage->render_target_set_output_window(viewport->render_target, output_window, output_window != DisplayServerEnums::INVALID_WINDOW_ID);
+	}
 }
 
 void RendererViewport::viewport_set_clear_mode(RID p_viewport, RSE::ViewportClearMode p_clear_mode) {
@@ -1229,6 +1457,17 @@ void RendererViewport::viewport_set_clear_mode(RID p_viewport, RSE::ViewportClea
 	ERR_FAIL_NULL(viewport);
 
 	viewport->clear_mode = p_clear_mode;
+}
+
+void RendererViewport::viewport_set_use_parent_output(RID p_viewport, bool p_enable) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	const String &method = OS::get_singleton()->get_current_rendering_method();
+	viewport->use_parent_output = p_enable && (method == "mobile" || method == "ange_unified");
+	if (viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
+		const auto output_window = _resolve_output_window(viewport);
+		RSG::texture_storage->render_target_set_output_window(viewport->render_target, output_window, output_window != DisplayServerEnums::INVALID_WINDOW_ID);
+	}
 }
 
 void RendererViewport::viewport_attach_to_screen(RID p_viewport, const Rect2 &p_rect, DisplayServerEnums::WindowID p_screen) {
@@ -1254,6 +1493,10 @@ void RendererViewport::viewport_attach_to_screen(RID p_viewport, const Rect2 &p_
 
 		viewport->viewport_to_screen_rect = Rect2();
 		viewport->viewport_to_screen = DisplayServerEnums::INVALID_WINDOW_ID;
+	}
+	const String method = OS::get_singleton()->get_current_rendering_method();
+	if (method == "mobile" || method == "ange_unified") {
+		RSG::texture_storage->render_target_set_output_window(viewport->render_target, viewport->viewport_to_screen);
 	}
 }
 
@@ -1936,6 +2179,7 @@ void RendererViewport::viewport_attach_camera(RID p_viewport, RID p_camera) {
 	ERR_FAIL_NULL(viewport);
 
 	if (viewport->camera != p_camera) {
+		invalidate_water_budget_camera(viewport->render_target);
 		viewport->camera = p_camera;
 		viewport->frame_start_camera_capture_valid = false;
 		viewport->frame_start_camera_capture_pass = 0;
@@ -2073,7 +2317,28 @@ bool RendererViewport::viewport_is_using_hdr_2d(RID p_viewport) const {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL_V(viewport, false);
 
-	return viewport->use_hdr_2d;
+	return RSG::texture_storage->render_target_is_using_hdr(viewport->render_target);
+}
+
+bool RendererViewport::viewport_is_compositing_linear(RID p_viewport) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, false);
+	if (RSG::texture_storage->render_target_uses_hdr_ui_overlay(viewport->render_target)) {
+		return false;
+	}
+	return RSG::texture_storage->render_target_is_using_hdr(viewport->render_target);
+}
+
+float RendererViewport::viewport_get_display_paper_white(RID p_viewport) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, 200.0f);
+	return RSG::texture_storage->render_target_get_display_paper_white(viewport->render_target);
+}
+
+void RendererViewport::viewport_set_hdr_ui_calibration(RID p_viewport, float p_paper_white_nits, float p_scrim_nits) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	RSG::texture_storage->render_target_set_hdr_ui_calibration(viewport->render_target, p_paper_white_nits, p_scrim_nits);
 }
 
 void RendererViewport::viewport_set_screen_space_aa(RID p_viewport, RSE::ViewportScreenSpaceAA p_mode) {
@@ -2338,6 +2603,9 @@ bool RendererViewport::free(RID p_rid) {
 			num_viewports_with_motion_vectors--;
 		}
 
+		if (OS::get_singleton()->get_current_rendering_method() == "ange_unified") {
+			register_water_budget_target(p_rid, RID());
+		}
 		viewport_owner.free(p_rid);
 		if (closed_observer != nullptr) {
 			_close_camera_source_observers(closed_observer);

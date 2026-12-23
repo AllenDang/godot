@@ -33,8 +33,7 @@
 #include "core/templates/hash_set.h"
 #include "core/templates/paged_allocator.h"
 #include "servers/rendering/multi_uma_buffer.h"
-#include "servers/rendering/renderer_rd/effects/fsr2.h"
-#include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+#include "servers/rendering/renderer_rd/ange_unified/kulla_conty_lut.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
 #include "servers/rendering/renderer_rd/height_capture_checked_sink.h"
@@ -67,11 +66,6 @@ private:
 	const RenderDataRD *active_render_data = nullptr;
 	RendererRD::AerialPerspective aerial_perspective;
 	RendererRD::MobileFog mobile_fog;
-	RendererRD::FSR2Effect *fsr2_effect = nullptr;
-#ifdef METAL_MFXTEMPORAL_ENABLED
-	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
-#endif
-	RendererRD::MotionVectorsStore *motion_vectors_store = nullptr;
 
 	/* Scene Shader */
 
@@ -92,6 +86,7 @@ private:
 		RENDER_LIST_OPAQUE, //used for opaque objects
 		RENDER_LIST_ALPHA, //used for transparent objects
 		RENDER_LIST_SECONDARY, //used for shadows and other objects
+		RENDER_LIST_ALPHA_AFTER_DOF,
 		RENDER_LIST_MAX
 	};
 
@@ -119,19 +114,8 @@ private:
 		RID get_motion_vectors_fb();
 		RID ensure_half_res_alpha_fb(RID &r_color_texture, RID &r_depth_texture, RID &r_depth_fb, Size2i &r_half_size);
 
-		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
-		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
-#ifdef METAL_MFXTEMPORAL_ENABLED
-		bool ensure_mfx_temporal(RendererRD::MFXTemporalEffect *p_effect);
-		RendererRD::MFXTemporalContext *get_mfx_temporal_context() const { return mfx_temporal_context; }
-#endif
-
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;
-		RendererRD::FSR2Context *fsr2_context = nullptr;
-#ifdef METAL_MFXTEMPORAL_ENABLED
-		RendererRD::MFXTemporalContext *mfx_temporal_context = nullptr;
-#endif
 	};
 
 	virtual void setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_render_buffers) override;
@@ -171,7 +155,7 @@ private:
 		}
 	};
 
-	static bool _select_native_pass(PassMode p_pass_mode, uint32_t p_view_count, bool p_defer_opaque_fog, RD::FramebufferFormatID p_framebuffer_format, uint32_t p_subpass, NativePassSelection &r_selection);
+	static bool _select_native_pass(PassMode p_pass_mode, uint32_t p_view_count, bool p_defer_opaque_fog, RD::FramebufferFormatID p_framebuffer_format, uint32_t p_subpass, NativePassSelection &r_selection, bool p_write_reactive = false, bool p_separate_translucency = false);
 
 	struct RenderElementInfo;
 
@@ -193,6 +177,8 @@ private:
 		uint32_t subpass = 0;
 		bool use_material_feedback = false;
 		bool defer_opaque_fog = false;
+		bool write_reactive = false;
+		bool separate_translucency = false;
 		NativePassSelection native_pass;
 		const RenderDataRD *external_prepared_render_data = nullptr;
 		bool dynamic_motion_only = false;
@@ -247,7 +233,7 @@ private:
 
 	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0, float p_screen_mesh_lod_threshold = 0.0, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), const RenderDataRD *p_scene_render_data = nullptr);
 	void _render_shadow_begin();
-	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), bool p_is_directional = false, int32_t p_cascade_index = 0);
+	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), bool p_is_directional = false, int32_t p_cascade_index = 0, float p_split_far = 0.0f);
 	void _render_shadow_process();
 	void _render_shadow_end(const RenderDataRD *p_scene_render_data = nullptr);
 
@@ -269,7 +255,7 @@ private:
 	void _fill_instance_data(RenderListType p_render_list, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true, Error *p_error = nullptr);
 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false, LocalVector<GeometryInstanceSurfaceDataCache *> *p_generated_surfaces = nullptr);
 
-	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false, Error *p_error = nullptr);
+	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false, RID p_radiance = RID(), Error *p_error = nullptr);
 	void _setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform);
 
 	RID render_base_uniform_set;
@@ -380,7 +366,8 @@ private:
 			uint32_t spot_lights[2]; // Packed spot lights.
 			uint32_t area_lights[2]; // Packed area lights.
 			uint32_t decals[2]; // Packed spot lights.
-			uint32_t padding[2];
+			float material_reactive;
+			uint32_t padding;
 #ifdef REAL_T_IS_DOUBLE
 			float model_precision[4];
 			float prev_model_precision[4];
@@ -432,7 +419,7 @@ private:
 		static_assert(std::is_trivially_destructible_v<InstanceData>);
 		static_assert(std::is_trivially_constructible_v<InstanceData>);
 
-		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY") };
+		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA_AFTER_DOF") };
 		InstanceData *curr_gpu_ptr[RENDER_LIST_MAX] = {};
 
 		// !BAS! We need to change lightmaps, we're not going to do this with a buffer but pushing the used lightmap in
@@ -450,6 +437,7 @@ private:
 		bool used_screen_texture = false;
 		bool used_depth_texture = false;
 		bool used_lightmap = false;
+		bool used_stencil = false;
 		bool used_opaque_stencil = false;
 		bool has_dynamic_opaque_motion = false;
 
@@ -471,12 +459,14 @@ private:
 			Projection projection;
 			Transform3D transform;
 			float zfar = 0.0f;
+			float split_far = 0.0f;
 		};
 
 		LocalVector<ShadowPass> shadow_passes;
 
 		void grow_instance_buffer(RenderListType p_render_list, uint32_t p_req_element_count, bool p_append);
 	} scene_state;
+	KullaContyLut kulla_conty_lut;
 
 	/* Render List */
 
@@ -886,6 +876,7 @@ public:
 		};
 	};
 
+	LocalVector<RD::FramebufferFormatID> msaa_color_formats;
 	GlobalPipelineData global_pipeline_data_compiled = {};
 	GlobalPipelineData global_pipeline_data_required = {};
 
@@ -903,7 +894,7 @@ public:
 	void _mesh_compile_pipelines_for_surface(const SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, RSE::PipelineSource p_source, Vector<ShaderPipelinePair> *r_pipeline_pairs = nullptr);
 	void _mesh_generate_all_pipelines_for_surface_cache(GeometryInstanceSurfaceDataCache *p_surface_cache, const GlobalPipelineData &p_global);
 	void _update_dirty_geometry_instances();
-	void _update_dirty_geometry_pipelines();
+	void _update_dirty_geometry_pipelines(bool p_new_color_format = false);
 
 	// Global data about the scene that can be used to pre-allocate resources without relying on culling.
 	struct GlobalSurfaceData {

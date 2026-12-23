@@ -164,6 +164,7 @@ public:
 	/* CAMERA API */
 
 	struct Camera {
+		uint64_t cut_revision = 0;
 		enum Type {
 			PERSPECTIVE,
 			ORTHOGONAL,
@@ -203,11 +204,14 @@ public:
 	virtual void camera_set_orthogonal(RID p_camera, float p_size, float p_z_near, float p_z_far);
 	virtual void camera_set_frustum(RID p_camera, float p_size, Vector2 p_offset, float p_z_near, float p_z_far);
 	virtual void camera_set_transform(RID p_camera, const Transform3D &p_transform);
+	virtual void camera_notify_cut(RID p_camera);
 	virtual void camera_set_cull_mask(RID p_camera, uint32_t p_layers);
 	virtual void camera_set_environment(RID p_camera, RID p_env);
 	virtual void camera_set_camera_attributes(RID p_camera, RID p_attributes);
 	virtual void camera_set_compositor(RID p_camera, RID p_compositor);
 	virtual void camera_set_use_vertical_aspect(RID p_camera, bool p_enable);
+	virtual bool camera_uses_motion_blur(RID p_camera, RID p_scenario);
+	virtual bool camera_uses_physical_dof(RID p_camera, RID p_scenario) const;
 	virtual bool is_camera(RID p_camera) const;
 
 	/* OCCLUDER API */
@@ -464,6 +468,7 @@ public:
 		};
 
 		DynamicBVH indexers[INDEXER_MAX];
+		DynamicBVH local_fog; // Outside the flat geometry/visibility traversal.
 
 		RID self;
 
@@ -559,6 +564,12 @@ public:
 		Vector<RID> materials;
 
 		RSE::ShadowCastingSetting cast_shadows;
+
+		void invalidate_shadow_caster() const {
+			if (cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF && ((1u << base_type) & RSE::INSTANCE_GEOMETRY_MASK)) {
+				RendererUtilities::bump_shadow_mutation_epoch();
+			}
+		}
 
 		uint32_t layer_mask;
 		// Fit in 32 bits.
@@ -895,6 +906,7 @@ public:
 		// so that we can detect lights that are being made dirty
 		// each frame, and switch on tighter caster culling.
 		int32_t shadow_dirty_count;
+		uint64_t static_shadow_version = 1;
 
 		uint32_t light_update_frame_id;
 		bool light_intersects_multiple_cameras;
@@ -902,7 +914,16 @@ public:
 
 	public:
 		bool is_shadow_dirty() const { return shadow_dirty_count != 0; }
-		void make_shadow_dirty() { shadow_dirty_count = light_intersects_multiple_cameras ? 1 : 2; }
+		void make_shadow_dirty() {
+			shadow_dirty_count = light_intersects_multiple_cameras ? 1 : 2;
+			static_shadow_version++;
+			if (static_shadow_version == 0) {
+				static_shadow_version = 1;
+			}
+		}
+		// Force one full-volume update without invalidating unchanged static casters.
+		void request_full_shadow_update() { shadow_dirty_count = 1; }
+		uint64_t get_static_shadow_version() const { return static_shadow_version; }
 		void detect_light_intersects_multiple_cameras(uint32_t p_frame_id) {
 			// We need to detect the case where shadow updates are occurring
 			// more than once per frame. In this case, we need to turn off
@@ -1242,6 +1263,7 @@ public:
 
 	// don't use these in a game!
 	virtual Vector<ObjectID> instances_cull_aabb(const AABB &p_aabb, RID p_scenario = RID()) const;
+	void cull_reflection_meshes(RID p_scenario, const AABB &p_bounds, uint32_t p_layers, LocalVector<RenderGeometryInstance *> &r_instances) const;
 	virtual Vector<ObjectID> instances_cull_ray(const Vector3 &p_from, const Vector3 &p_to, RID p_scenario = RID()) const;
 	virtual Vector<ObjectID> instances_cull_convex(const Vector<Plane> &p_convex, RID p_scenario = RID()) const;
 
@@ -1271,7 +1293,7 @@ public:
 
 	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, bool p_near_first, const Vector2 *p_receiver_depths);
 
-	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF);
+	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF, bool *r_animated_only = nullptr);
 
 	RID _render_get_environment(RID p_camera, RID p_scenario);
 	RID _render_get_compositor(RID p_camera, RID p_scenario);
@@ -1357,7 +1379,7 @@ public:
 	void _render_scene(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, RID p_force_camera_attributes, RID p_compositor, uint32_t p_visible_layers, RID p_scenario, RID p_viewport, RID p_shadow_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, float p_window_output_max_value, bool p_using_shadows = true, RenderingServerTypes::RenderInfo *r_render_info = nullptr);
 	void render_empty_scene(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_scenario, RID p_shadow_atlas, float p_window_output_max_value);
 
-	bool build_viewport_camera_data(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, Size2 p_viewport_size, uint32_t p_jitter_phase_count, RendererSceneRender::CameraData &r_camera_data, uint64_t p_frame_number = UINT64_MAX) const;
+	bool build_viewport_camera_data(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, Size2 p_viewport_size, uint32_t p_jitter_phase_count, RendererSceneRender::CameraData &r_camera_data, uint64_t p_frame_number = UINT64_MAX, RID p_scenario = RID()) const;
 	Error publish_and_invoke_frame_start_camera(RID p_viewport, RID p_camera);
 	void render_camera(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, RID p_scenario, RID p_viewport, Size2 p_viewport_size, uint32_t p_jitter_phase_count, float p_screen_mesh_lod_threshold, RID p_shadow_atlas, Ref<XRInterface> &p_xr_interface, float p_window_output_max_value, RenderingServerTypes::RenderInfo *r_render_info = nullptr);
 	void update_dirty_instances() const;
@@ -1457,6 +1479,10 @@ public:
 	PASS3RC(float, environment_get_white, RID, bool, float)
 
 	// Fog
+	PASS5(environment_set_sky_artistic_grading, RID, Vector3, Vector3, Vector3, float)
+	PASS3(environment_set_weather, RID, Vector4, Vector4)
+	PASS7(environment_set_dynamic_clouds, RID, int, RID, Vector4, Vector4, Vector2, Vector3)
+	PASS5(environment_set_volumetric_light_mode, RID, int, float, float, Vector3)
 	PASS2(environment_set_height_fog_state, RID, const Dictionary &)
 	PASS1RC(Dictionary, environment_get_height_fog_state, RID)
 	PASS1RC(Dictionary, environment_get_height_fog_status, RID)
@@ -1538,6 +1564,10 @@ public:
 
 	// SSAO
 	PASS1RC(Dictionary, environment_get_unified_lighting_state, RID)
+	PASS4(environment_set_motion_blur, RID, bool, float, float)
+	PASS1RC(Dictionary, environment_get_motion_blur, RID)
+	PASS2(environment_set_postfx_state, RID, const Dictionary &)
+	PASS1RC(Dictionary, environment_get_postfx_state, RID)
 	PASS2(environment_set_unified_lighting, RID, const Dictionary &)
 	PASS10(environment_set_ssao, RID, bool, float, float, float, float, float, float, float, float)
 

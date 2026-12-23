@@ -122,6 +122,41 @@ void RenderingContextDriverMetal::driver_free(RenderingDeviceDriver *p_driver) {
 
 /// A framebuffer that defers drawable acquisition from a CAMetalLayer
 /// until the texture is actually needed (via get_texture).
+Error RenderingContextDriverMetal::Surface::configure_layer(CA::MetalLayer *layer, RDD::DataFormat &r_format, RDD::ColorSpace &r_color_space) {
+	const Class layer_class = object_getClass((id)layer);
+	const bool supports_edr = class_respondsToSelector(layer_class, sel_registerName("setWantsExtendedDynamicRangeContent:")) &&
+			class_respondsToSelector(layer_class, sel_registerName("wantsExtendedDynamicRangeContent"));
+	auto configure = [&](CFStringRef name, MTL::PixelFormat format, bool extended) {
+		CGColorSpaceRef space = CGColorSpaceCreateWithName(name);
+		if (!space) {
+			return false;
+		}
+		layer->setPixelFormat(format);
+		if (supports_edr) {
+			layer->setWantsExtendedDynamicRangeContent(extended);
+		}
+		layer->setColorspace(space);
+		pixel_format = layer->pixelFormat();
+		const bool accepted = pixel_format == format && layer->colorspace() &&
+				CFEqual(layer->colorspace(), space) && (!supports_edr || layer->wantsExtendedDynamicRangeContent() == extended);
+		CGColorSpaceRelease(space);
+		return accepted;
+	};
+	if (hdr_output && supports_edr && configure(wide_gamut ? kCGColorSpaceExtendedLinearDisplayP3 : kCGColorSpaceExtendedLinearSRGB, MTL::PixelFormatRGBA16Float, true)) {
+		r_format = RDD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+		r_color_space = wide_gamut ? RDD::COLOR_SPACE_DISPLAY_P3_LINEAR : RDD::COLOR_SPACE_REC709_LINEAR;
+	} else {
+		r_format = RDD::DATA_FORMAT_B8G8R8A8_UNORM;
+		if (!hdr_output && wide_gamut && configure(kCGColorSpaceDisplayP3, MTL::PixelFormatBGRA8Unorm, false)) {
+			r_color_space = RDD::COLOR_SPACE_DISPLAY_P3_SRGB;
+		} else {
+			ERR_FAIL_COND_V(!configure(kCGColorSpaceSRGB, MTL::PixelFormatBGRA8Unorm, false), ERR_UNAVAILABLE);
+			r_color_space = RDD::COLOR_SPACE_REC709_NONLINEAR_SRGB;
+		}
+	}
+	return OK;
+}
+
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) MDFrameBufferLayer final : public MDFrameBuffer {
 	CA::MetalLayer *layer = nullptr;
 	mutable CA::MetalDrawable *drawable = nullptr;
@@ -164,7 +199,7 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) SurfaceLayer final : pub
 
 public:
 	SurfaceLayer(CA::MetalLayer *p_layer, MTL::Device *p_device) :
-			Surface(p_device), layer(p_layer) {
+			Surface(p_device), layer(p_layer->retain()) {
 		layer->setAllowsNextDrawableTimeout(true);
 		layer->setFramebufferOnly(true);
 		layer->setOpaque(!OS::get_singleton()->is_layered_allowed());
@@ -173,6 +208,7 @@ public:
 	}
 
 	~SurfaceLayer() override {
+		layer->release();
 		layer = nullptr;
 	}
 
@@ -210,29 +246,7 @@ public:
 			frame_buffers[i] = MDFrameBufferLayer(layer);
 		}
 
-		if (hdr_output) {
-			layer->setWantsExtendedDynamicRangeContent(true);
-			CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
-			layer->setColorspace(color_space);
-			CGColorSpaceRelease(color_space);
-			layer->setPixelFormat(MTL::PixelFormatRGBA16Float);
-
-			r_color_space = RDD::COLOR_SPACE_REC709_LINEAR;
-			r_format = RDD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-			pixel_format = MTL::PixelFormatRGBA16Float;
-		} else {
-			layer->setWantsExtendedDynamicRangeContent(false);
-			CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-			layer->setColorspace(color_space);
-			CGColorSpaceRelease(color_space);
-			layer->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
-
-			r_color_space = RDD::COLOR_SPACE_REC709_NONLINEAR_SRGB;
-			r_format = RDD::DATA_FORMAT_B8G8R8A8_UNORM;
-			pixel_format = MTL::PixelFormatBGRA8Unorm;
-		}
-
-		return OK;
+		return configure_layer(layer, r_format, r_color_space);
 	}
 
 	RDD::FramebufferID acquire_next_frame_buffer() override {
@@ -359,29 +373,7 @@ public:
 			layer->setDrawableSize(drawableSize);
 		}
 
-		if (hdr_output) {
-			layer->setWantsExtendedDynamicRangeContent(true);
-			CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
-			layer->setColorspace(color_space);
-			CGColorSpaceRelease(color_space);
-			layer->setPixelFormat(MTL::PixelFormatRGBA16Float);
-
-			r_color_space = RDD::COLOR_SPACE_REC709_LINEAR;
-			r_format = RDD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-			pixel_format = MTL::PixelFormatRGBA16Float;
-		} else {
-			layer->setWantsExtendedDynamicRangeContent(false);
-			CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-			layer->setColorspace(color_space);
-			CGColorSpaceRelease(color_space);
-			layer->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
-
-			r_color_space = RDD::COLOR_SPACE_REC709_NONLINEAR_SRGB;
-			r_format = RDD::DATA_FORMAT_B8G8R8A8_UNORM;
-			pixel_format = MTL::PixelFormatBGRA8Unorm;
-		}
-
-		return OK;
+		return configure_layer(layer, r_format, r_color_space);
 	}
 
 	RDD::FramebufferID acquire_next_frame_buffer() override {
@@ -556,7 +548,16 @@ RenderingContextDriver::SurfaceID RenderingContextDriverMetal::surface_create(co
 	}
 #endif
 
+	surface->wide_gamut = wpd->wide_gamut;
 	return SurfaceID(surface);
+}
+
+void RenderingContextDriverMetal::window_set_wide_gamut(DisplayServerEnums::WindowID p_window, bool p_enabled) {
+	Surface *surface = (Surface *)surface_get_from_window(p_window);
+	if (surface && surface->wide_gamut != p_enabled) {
+		surface->wide_gamut = p_enabled;
+		surface->needs_resize = true;
+	}
 }
 
 void RenderingContextDriverMetal::surface_set_size(SurfaceID p_surface, uint32_t p_width, uint32_t p_height) {

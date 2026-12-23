@@ -22,6 +22,17 @@ thirdparty_sources = [thirdparty_dir + file for file in thirdparty_sources]
 env_effects.Prepend(CPPPATH=[thirdparty_dir])
 
 
+def stbn_builder(target, source, env):
+    from runpy import run_path
+
+    atlas = run_path(str(source[0]))["make_atlas"]()
+    with methods.generated_wrapper(str(target[0])) as file:
+        file.write("inline constexpr unsigned char stbn_atlas[] = {\n" + methods.format_buffer(atlas, 1) + "\n};")
+
+
+env.CommandNoCache("stbn.gen.h", "stbn.py", env.Run(stbn_builder))
+
+
 def areatex_builder(target, source, env):
     buffer = methods.get_buffer(str(source[0]))
 

@@ -35,10 +35,17 @@
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_raster.glsl.gen.h"
 
+class RenderSceneBuffersRD;
+class RenderDataRD;
+
 namespace RendererRD {
 
 class BokehDOF {
 private:
+	struct Diaphragm;
+	Diaphragm *diaphragm = nullptr;
+	bool bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal, bool p_defer_composite);
+
 	bool prefer_raster_effects;
 
 	struct BokehPushConstant {
@@ -88,10 +95,22 @@ private:
 		BokehDofRasterShaderRD raster_shader;
 		RID shader_version;
 		PipelineDeferredRD compute_pipelines[BOKEH_MAX];
-		PipelineCacheRD raster_pipelines[BOKEH_MAX];
+		enum RasterPass { PREFILTER,
+			CLASSIFY,
+			DILATE,
+			GATHER,
+			COMPOSITE,
+			RASTER_PASS_COUNT };
+		PipelineCacheRD raster_pipelines[RASTER_PASS_COUNT];
 	} bokeh;
 
 public:
+	struct DeferredComposite {
+		RID background, foreground, coc;
+		Size2i eff_half;
+		Vector2 inv_bg_size;
+	};
+
 	struct BokehBuffers {
 		// bokeh buffers
 
@@ -101,20 +120,14 @@ public:
 		RID depth_texture;
 		RID secondary_texture;
 		RID half_texture[2];
-
-		// raster only
-		RID base_fb;
-		RID secondary_fb; // with weights
-		RID half_fb[2]; // with weights
-		RID base_weight_fb;
-		RID weight_texture[4];
 	};
 
 	BokehDOF(bool p_prefer_raster_effects);
 	~BokehDOF();
 
 	void bokeh_dof_compute(const BokehBuffers &p_buffers, RID p_camera_attributes, float p_cam_znear, float p_cam_zfar, bool p_cam_orthogonal);
-	void bokeh_dof_raster(const BokehBuffers &p_buffers, RID p_camera_attributes, float p_cam_znear, float p_cam_zfar, bool p_cam_orthogonal);
+	bool process_pre_temporal(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal, bool p_defer_composite = false);
+	bool get_deferred_composite(uint32_t p_eye, DeferredComposite &r_out) const;
 };
 
 } // namespace RendererRD

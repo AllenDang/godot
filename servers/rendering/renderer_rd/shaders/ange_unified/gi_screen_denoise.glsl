@@ -1,4 +1,22 @@
-#[compute]
+#[vertex]
+
+#version 450
+
+#VERSION_DEFINES
+
+void main() {
+	vec2 pos;
+	if (gl_VertexIndex == 0) {
+		pos = vec2(-1.0, -1.0);
+	} else if (gl_VertexIndex == 1) {
+		pos = vec2(-1.0, 3.0);
+	} else {
+		pos = vec2(3.0, -1.0);
+	}
+	gl_Position = vec4(pos, 0.0, 1.0);
+}
+
+#[fragment]
 
 #version 450
 
@@ -10,85 +28,130 @@
 #include "gi_screen_common_inc.glsl"
 
 #ifdef AO_ONLY
-layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 0, r32f) uniform writeonly image2D dst_gi;
-#else
-#ifdef USE_DEPTH_GUIDE
-layout(local_size_x = 16, local_size_y = 8) in;
-#else
-layout(local_size_x = 12, local_size_y = 8) in;
-#endif
-layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D dst_gi;
-layout(set = 0, binding = 1, rgba8_snorm) uniform writeonly image2D dst_bent;
-layout(set = 0, binding = 3) uniform sampler2D raw_bent;
-layout(set = 0, binding = 7) uniform sampler2D history_bent;
-#endif
+layout(location = 0) out float out_gi;
 layout(set = 0, binding = 2) uniform sampler2D raw_gi;
+layout(set = 0, binding = 5) uniform sampler2D linear_depth;
+layout(set = 0, binding = 6) uniform sampler2D history_gi;
+layout(set = 0, binding = 8) uniform sampler2D history_depth;
+#elif defined(PASS1)
+layout(location = 0) out vec4 out_gi;
+layout(location = 1) out vec4 out_bent;
+layout(location = 2) out vec3 out_sigma;
+layout(set = 0, binding = 2) uniform sampler2D raw_gi;
+layout(set = 0, binding = 3) uniform sampler2D raw_bent;
 #ifdef USE_DEPTH_GUIDE
-layout(set = 0, binding = 5) uniform sampler2D surface_guide;
+layout(set = 0, binding = 5) uniform usampler2D surface_guide;
+#else
+layout(set = 0, binding = 5) uniform sampler2D linear_depth;
+#endif
+#else // PASS2
+layout(location = 0) out vec4 out_gi;
+layout(location = 1) out vec4 out_bent;
+layout(set = 0, binding = 0) uniform sampler2D sigma_mid;
+layout(set = 0, binding = 2) uniform sampler2D gi_mid;
+layout(set = 0, binding = 3) uniform sampler2D bent_mid;
+#ifdef USE_DEPTH_GUIDE
+layout(set = 0, binding = 5) uniform usampler2D surface_guide;
 #else
 layout(set = 0, binding = 5) uniform sampler2D linear_depth;
 #endif
 layout(set = 0, binding = 6) uniform sampler2D history_gi;
+layout(set = 0, binding = 7) uniform sampler2D history_bent;
 layout(set = 0, binding = 8) uniform sampler2D history_depth;
+#endif
 
-float tap_weight_fast(vec4 center, float neg96_inv_z, vec4 neighbor, float sw) {
-	float dz_term = abs(neighbor.w - center.w) * neg96_inv_z;
-	float cosine = clamp(dot(center.xyz, neighbor.xyz), 0.0, 1.0);
-	float c2 = cosine * cosine;
-	float c4 = c2 * c2;
-	return sw * exp2(dz_term) * (c4 * c4 * c4);
+#ifndef PASS1
+// IDs match denoise_spec. Keep UBO defaults when specialized pipelines are unavailable.
+layout(constant_id = 0) const bool opt_specialized = false;
+layout(constant_id = 1) const bool opt_use_spatial_filter = false;
+layout(constant_id = 2) const bool opt_history_valid = false;
+layout(constant_id = 3) const bool opt_cam_stationary = false;
+layout(constant_id = 4) const bool opt_jitter_only = false;
+
+bool spatial_enabled() {
+	return opt_specialized ? opt_use_spatial_filter : params.use_spatial_filter != 0;
+}
+
+bool history_enabled() {
+	return opt_specialized ? opt_history_valid : params.history_valid != 0;
+}
+
+bool history_coord(ivec2 p, ivec2 size, float cz, out ivec2 q, out float expected) {
+	if (opt_specialized ? opt_cam_stationary : params.camera_stationary != 0) {
+		q = p;
+		expected = cz;
+		return cz > 0.0;
+	}
+	// Below the homogeneous divide floor the simple UV translation is invalid.
+	if (opt_jitter_only && cz >= 1e-6) {
+		vec2 uv = (vec2(p) + 0.5) * params.history_uv.xy + params.history_uv.zw;
+		q = ivec2(uv * vec2(size));
+		expected = cz;
+		return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)));
+	}
+	vec4 pos = vec4(view_position_mip(p, 0, cz), 1.0);
+	vec4 clip = params.view_to_history_clip * pos;
+	vec2 uv = clip.xy / max(clip.w, 1e-6) * 0.5 + 0.5;
+	expected = dot(params.history_depth_row, pos);
+	if (clip.w > 0.0 && expected > 0.0 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
+		q = ivec2(uv * vec2(size));
+		return true;
+	}
+	return false;
+}
+#endif
+
+// FP16 normal lobe (normals are 8/10-bit packed; cosine^12 in [0,1] needs no FP32) + FP32 depth exponent.
+float tap_weight_fast_h(hvec3 cn, float cz, float neg96_inv_z, hvec3 nn, float nz, half sw) {
+	half cosine = clamp(dot(cn, nn), half(0.0), half(1.0));
+	half c2 = cosine * cosine;
+	half c4 = c2 * c2;
+	return float(sw * (c4 * c4 * c4)) * exp2(abs(nz - cz) * neg96_inv_z);
 }
 
 #ifdef AO_ONLY
-// One scalar and one depth/normal guide per texel. The one-texel halo covers all nine bilateral taps.
-shared vec4 ao_guides[100];
-shared float ao_values[100];
+void load_ao_guide(ivec2 q, out hvec3 out_n, out float out_z) {
+	out_z = texelFetch(linear_depth, q, 0).r;
+	out_n = out_z < SKY_DEPTH ? hvec3(depth_normal(linear_depth, q, 0, view_position_mip(q, 0, out_z))) : hvec3(0.0);
+}
+
+float sanitize_ao(float v) {
+	return (isnan(v) || isinf(v)) ? 1.0 : clamp(v, 0.04, 1.0);
+}
 
 void main() {
-	ivec2 size = imageSize(dst_gi);
-	ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8;
-	for (int i = int(gl_LocalInvocationIndex); i < 100; i += 64) {
-		ivec2 q = clamp(origin + ivec2(i % 10, i / 10) - 1, ivec2(0), size - 1);
-		float z = texelFetch(linear_depth, q, 0).r;
-		vec3 pos = view_position_mip(q, 0, z);
-		ao_guides[i] = vec4(z < SKY_DEPTH ? depth_normal(linear_depth, q, 0, pos) : vec3(0.0), z);
-		float raw_ao = texelFetch(raw_gi, q, 0).r;
-		ao_values[i] = (isnan(raw_ao) || isinf(raw_ao)) ? 1.0 : clamp(raw_ao, 0.04, 1.0);
-	}
-	barrier();
-	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(p, size))) {
-		return;
-	}
-	int center = int(gl_LocalInvocationID.y + 1u) * 10 + int(gl_LocalInvocationID.x + 1u);
-	vec4 guide = ao_guides[center];
-	float ao = ao_values[center];
-	if (guide.w < SKY_DEPTH && params.use_spatial_filter != 0) {
-		float neg96_inv_z = -96.0 / max(guide.w, 1e-5);
+	ivec2 size = params.mip_size_hi[0].xy;
+	ivec2 hi = size - 1;
+	ivec2 p = min(ivec2(gl_FragCoord.xy), hi);
+	hvec3 cn;
+	float cz;
+	load_ao_guide(p, cn, cz);
+	float ao = sanitize_ao(texelFetch(raw_gi, p, 0).r);
+	if (cz < SKY_DEPTH && spatial_enabled()) {
+		float neg96_inv_z = -96.0 / max(cz, 1e-5);
 		float sum = ao * 4.0;
 		float total = 4.0;
-		for (int y = -1; y <= 1; y++) {
-			for (int x = -1; x <= 1; x++) {
+		[[unroll]] for (int y = -1; y <= 1; y++) {
+			[[unroll]] for (int x = -1; x <= 1; x++) {
 				if (x == 0 && y == 0) {
 					continue;
 				}
-				int tap = center + y * 10 + x;
-				float sw = float((2 - abs(x)) * (2 - abs(y)));
-				float w = tap_weight_fast(guide, neg96_inv_z, ao_guides[tap], sw);
-				sum += w * ao_values[tap];
+				ivec2 tq = clamp(p + ivec2(x, y), ivec2(0), hi);
+				hvec3 nn;
+				float nz;
+				load_ao_guide(tq, nn, nz);
+				half sw = half((2 - abs(x)) * (2 - abs(y)));
+				float w = tap_weight_fast_h(cn, cz, neg96_inv_z, nn, nz, sw);
+				sum += w * sanitize_ao(texelFetch(raw_gi, tq, 0).r);
 				total += w;
 			}
 		}
 		ao = sum / total;
 	}
-	if (guide.w < SKY_DEPTH && params.history_valid != 0) {
-		vec4 pos = vec4(view_position_mip(p, 0, guide.w), 1.0);
-		vec4 clip = params.view_to_history_clip * pos;
-		vec2 uv = clip.xy / max(clip.w, 1e-6) * 0.5 + 0.5;
-		float expected = dot(params.history_depth_row, pos);
-		if (clip.w > 0.0 && expected > 0.0 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
-			ivec2 q = ivec2(uv * vec2(size));
+	if (cz < SKY_DEPTH && history_enabled()) {
+		ivec2 q;
+		float expected;
+		if (history_coord(p, size, cz, q, expected)) {
 			if (abs(texelFetch(history_depth, q, 0).r - expected) < 0.04 * expected) {
 				float previous = texelFetch(history_gi, q, 0).r;
 				if (!(isnan(previous) || isinf(previous))) {
@@ -98,24 +161,9 @@ void main() {
 			}
 		}
 	}
-	ao = (isnan(ao) || isinf(ao)) ? 1.0 : clamp(ao, 0.04, 1.0);
-	imageStore(dst_gi, p, vec4(ao));
+	out_gi = sanitize_ao(ao);
 }
 #else
-// Both A-Trous iterations share one output tile. Keep GI in float32 to
-// preserve FP16 subnormals from the input textures on mobile GPUs. Store
-// intermediate bent normals in FP16 to halve LDS traffic with exact SNORM8 parity.
-const ivec2 TILE = ivec2(gl_WorkGroupSize.xy);
-const ivec2 INNER = TILE + 4;
-const ivec2 SOURCE = TILE + 6;
-const int LANES = TILE.x * TILE.y;
-#ifndef USE_DEPTH_GUIDE
-shared vec4 guides[SOURCE.x * SOURCE.y];
-shared vec4 gi_tile[SOURCE.x * SOURCE.y];
-shared uint bent_tile[SOURCE.x * SOURCE.y];
-#endif
-shared vec4 gi_first[INNER.x * INNER.y];
-shared hvec4 bent_first[INNER.x * INNER.y];
 
 vec4 sanitize_gi(vec4 v) {
 	if (any(isnan(v)) || any(isinf(v))) {
@@ -124,292 +172,192 @@ vec4 sanitize_gi(vec4 v) {
 	return vec4(clamp(v.rgb, vec3(0.0), vec3(65000.0)), clamp(v.a, 0.04, 1.0));
 }
 
+void load_guide(ivec2 q, out hvec3 out_n, out float out_z) {
 #ifdef USE_DEPTH_GUIDE
-#define DO_TAP_P1(dx, dy, sw_val, do_sm)                                                          \
-	do {                                                                                          \
-		ivec2 tq = clamp(origin + cp + ivec2(dx, dy), ivec2(0), hi);                              \
-		float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
-		vec4 val = sanitize_gi(texelFetch(raw_gi, tq, 0));                                        \
-		gi_sum += w * val;                                                                        \
-		bent_sum += w * texelFetch(raw_bent, tq, 0);                                              \
-		if (do_sm) {                                                                              \
-			second_moment += w * val.rgb * val.rgb;                                               \
-		}                                                                                         \
-		total += w;                                                                               \
-	} while (false)
-
-#define DO_TAP_P2(dx, dy, sw_val)                                                                 \
-	do {                                                                                          \
-		ivec2 tq = clamp(origin + local + 2 * ivec2(dx, dy), ivec2(0), hi);                       \
-		float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
-		int tap = inner + 2 * ((dy) * INNER.x + (dx));                                            \
-		gi_sum += w * gi_first[tap];                                                              \
-		bent_sum += w * vec4(bent_first[tap]);                                                    \
-		total += w;                                                                               \
-	} while (false)
+	uvec2 g = texelFetch(surface_guide, q, 0).rg;
+	out_n = unpack_guide_normal_h(g.x);
+	out_z = uintBitsToFloat(g.y);
 #else
-vec4 load_guide(ivec2 point) {
-	return guides[(point.y + 3) * SOURCE.x + point.x + 3];
+	out_z = texelFetch(linear_depth, q, 0).r;
+	out_n = out_z < SKY_DEPTH ? hvec3(depth_normal(linear_depth, q, 0, view_position_mip(q, 0, out_z))) : hvec3(0.0);
+#endif
 }
-vec4 load_gi(ivec2 point) {
-	return gi_tile[(point.y + 3) * SOURCE.x + point.x + 3];
-}
-vec4 load_bent(ivec2 point) {
-	return unpackSnorm4x8(bent_tile[(point.y + 3) * SOURCE.x + point.x + 3]);
-}
+
+#ifdef PASS1
+#define GI_SOURCE raw_gi
+#define BENT_SOURCE raw_bent
+const int stride_px = 1;
+#else
+#define GI_SOURCE gi_mid
+#define BENT_SOURCE bent_mid
+const int stride_px = 2;
 #endif
 
+// Both GI sources are RGBA16F. Keep the fetched values in their native
+// precision until accumulation. UNORM8 / 255 and the depth weights need FP32.
+struct FilterTap {
+	hvec4 gi;
+	vec4 bent;
+	float w;
+};
+
+void load_four(ivec2 q0, ivec2 q1, ivec2 q2, ivec2 q3, hvec3 cn, float cz, float neg96_inv_z, hvec4 sw,
+		out FilterTap a, out FilterTap b, out FilterTap c, out FilterTap d) {
+#ifdef USE_DEPTH_GUIDE
+	uvec2 g0 = texelFetch(surface_guide, q0, 0).rg;
+	uvec2 g1 = texelFetch(surface_guide, q1, 0).rg;
+	uvec2 g2 = texelFetch(surface_guide, q2, 0).rg;
+	uvec2 g3 = texelFetch(surface_guide, q3, 0).rg;
+#endif
+	a.gi = hvec4(texelFetch(GI_SOURCE, q0, 0));
+	b.gi = hvec4(texelFetch(GI_SOURCE, q1, 0));
+	c.gi = hvec4(texelFetch(GI_SOURCE, q2, 0));
+	d.gi = hvec4(texelFetch(GI_SOURCE, q3, 0));
+	a.bent = texelFetch(BENT_SOURCE, q0, 0);
+	b.bent = texelFetch(BENT_SOURCE, q1, 0);
+	c.bent = texelFetch(BENT_SOURCE, q2, 0);
+	d.bent = texelFetch(BENT_SOURCE, q3, 0);
+#ifdef USE_DEPTH_GUIDE
+	hvec3 n0 = unpack_guide_normal_h(g0.x);
+	hvec3 n1 = unpack_guide_normal_h(g1.x);
+	hvec3 n2 = unpack_guide_normal_h(g2.x);
+	hvec3 n3 = unpack_guide_normal_h(g3.x);
+	float z0 = uintBitsToFloat(g0.y);
+	float z1 = uintBitsToFloat(g1.y);
+	float z2 = uintBitsToFloat(g2.y);
+	float z3 = uintBitsToFloat(g3.y);
+#else
+	hvec3 n0, n1, n2, n3;
+	float z0, z1, z2, z3;
+	load_guide(q0, n0, z0);
+	load_guide(q1, n1, z1);
+	load_guide(q2, n2, z2);
+	load_guide(q3, n3, z3);
+#endif
+	a.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n0, z0, sw.x);
+	b.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n1, z1, sw.y);
+	c.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n2, z2, sw.z);
+	d.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n3, z3, sw.w);
+}
+
+void filter_neighbors(ivec2 p, ivec2 hi, hvec3 cn, float cz, inout vec4 gi, inout vec4 bent, out vec3 sigma) {
+	float neg96_inv_z = -96.0 / max(cz, 1e-5);
+	ivec2 lo_q = max(p - stride_px, ivec2(0));
+	ivec2 hi_q = min(p + stride_px, hi);
+	// Preserve row-major accumulation, especially for E[x^2] - E[x]^2.
+	vec4 gi_sum = gi * 4.0;
+	vec4 bent_sum = bent * 4.0;
+	float total = 4.0;
+#ifdef PASS1
+	vec3 second_moment = gi.rgb * gi.rgb * 4.0;
+#define GI_MOMENT(t) second_moment += t.w * vec3(t.gi.rgb) * vec3(t.gi.rgb);
+#else
+#define GI_MOMENT(t)
+#endif
+#define GI_ADD(t)               \
+	gi_sum += t.w * vec4(t.gi); \
+	bent_sum += t.w * t.bent;   \
+	GI_MOMENT(t)                \
+	total += t.w
+	FilterTap nw, north, ne, west;
+	load_four(lo_q, ivec2(p.x, lo_q.y), ivec2(hi_q.x, lo_q.y), ivec2(lo_q.x, p.y),
+			cn, cz, neg96_inv_z, hvec4(1.0, 2.0, 1.0, 2.0), nw, north, ne, west);
+	GI_ADD(nw);
+	GI_ADD(north);
+	GI_ADD(ne);
+	GI_ADD(west);
+	FilterTap east, sw, south, se;
+	load_four(ivec2(hi_q.x, p.y), ivec2(lo_q.x, hi_q.y), ivec2(p.x, hi_q.y), hi_q,
+			cn, cz, neg96_inv_z, hvec4(2.0, 1.0, 2.0, 1.0), east, sw, south, se);
+	GI_ADD(east);
+	GI_ADD(sw);
+	GI_ADD(south);
+	GI_ADD(se);
+#undef GI_ADD
+#undef GI_MOMENT
+	float inv_total = 1.0 / total;
+	gi = gi_sum * inv_total;
+	bent = bent_sum * inv_total;
+#ifdef PASS1
+	sigma = sqrt(max(second_moment * inv_total - gi.rgb * gi.rgb, vec3(0.0)));
+#else
+	sigma = history_enabled() ? texelFetch(sigma_mid, p, 0).rgb : vec3(0.0);
+#endif
+}
+
+#ifdef PASS1
 void main() {
-	ivec2 size = imageSize(dst_gi);
+	ivec2 size = params.mip_size_hi[0].xy;
 	ivec2 hi = size - 1;
-	ivec2 origin = ivec2(gl_WorkGroupID.xy) * TILE;
-	int lane = int(gl_LocalInvocationIndex);
-	ivec2 local = ivec2(gl_LocalInvocationID.xy);
-
-#ifndef USE_DEPTH_GUIDE
-	for (int i = lane; i < SOURCE.x * SOURCE.y; i += LANES) {
-		ivec2 q = clamp(origin + ivec2(i % SOURCE.x, i / SOURCE.x) - 3, ivec2(0), hi);
-		float z = texelFetch(linear_depth, q, 0).r;
-		vec3 pos = view_position_mip(q, 0, z);
-		guides[i] = vec4(z < SKY_DEPTH ? depth_normal(linear_depth, q, 0, pos) : vec3(0.0), z);
-		gi_tile[i] = sanitize_gi(texelFetch(raw_gi, q, 0));
-		bent_tile[i] = packSnorm4x8(texelFetch(raw_bent, q, 0));
-	}
-	barrier();
-#endif
-
-	vec3 sigma = vec3(0.0);
-#ifdef USE_DEPTH_GUIDE
-	// Split center tile (part 0, computes variance) from halo (part 1, no variance)
-	// so second_moment is dead before halo work and both 8-tap filters stay unrolled.
-	// Save part-0 center guide in register so pass 2 avoids a redundant global fetch.
-	vec4 center_p0;
-	{
-		ivec2 cp = local;
-		int idx = (local.y + 2) * INNER.x + local.x + 2;
-		ivec2 cq = clamp(origin + cp, ivec2(0), hi);
-		vec4 center = texelFetch(surface_guide, cq, 0);
-		center_p0 = center;
-		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
-		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
-		if (center.w < SKY_DEPTH) {
-			gi = sanitize_gi(texelFetch(raw_gi, cq, 0));
-			bent = texelFetch(raw_bent, cq, 0);
-			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
-			vec4 gi_sum = gi * 4.0;
-			vec4 bent_sum = bent * 4.0;
-			vec3 second_moment = gi.rgb * gi.rgb * 4.0;
-			float total = 4.0;
-			DO_TAP_P1(-1, -1, 1.0, true);
-			DO_TAP_P1(0, -1, 2.0, true);
-			DO_TAP_P1(1, -1, 1.0, true);
-			DO_TAP_P1(-1, 0, 2.0, true);
-			DO_TAP_P1(1, 0, 2.0, true);
-			DO_TAP_P1(-1, 1, 1.0, true);
-			DO_TAP_P1(0, 1, 2.0, true);
-			DO_TAP_P1(1, 1, 1.0, true);
-			float inv_total = 1.0 / total;
-			gi = gi_sum * inv_total;
-			bent = bent_sum * inv_total;
-			sigma = sqrt(max(second_moment * inv_total - gi.rgb * gi.rgb, vec3(0.0)));
-		}
-		gi_first[idx] = gi;
-		bent_first[idx] = hvec4(bent);
-	}
-	if (params.use_spatial_filter != 0 && lane < INNER.x * INNER.y - LANES) {
-		ivec2 point;
-		if (lane < 4 * INNER.x) {
-			point = ivec2(lane % INNER.x, lane / INNER.x);
-			if (point.y >= 2) {
-				point.y += TILE.y;
-			}
-		} else {
-			int edge = lane - 4 * INNER.x;
-			point = ivec2(edge % 4, 2 + edge / 4);
-			if (point.x >= 2) {
-				point.x += TILE.x;
-			}
-		}
-		ivec2 cp = point - 2;
-		int idx = point.y * INNER.x + point.x;
-		ivec2 cq = clamp(origin + cp, ivec2(0), hi);
-		vec4 center = texelFetch(surface_guide, cq, 0);
-		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
-		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
-		if (center.w < SKY_DEPTH) {
-			gi = sanitize_gi(texelFetch(raw_gi, cq, 0));
-			bent = texelFetch(raw_bent, cq, 0);
-			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
-			vec4 gi_sum = gi * 4.0;
-			vec4 bent_sum = bent * 4.0;
-			vec3 second_moment = vec3(0.0);
-			float total = 4.0;
-			DO_TAP_P1(-1, -1, 1.0, false);
-			DO_TAP_P1(0, -1, 2.0, false);
-			DO_TAP_P1(1, -1, 1.0, false);
-			DO_TAP_P1(-1, 0, 2.0, false);
-			DO_TAP_P1(1, 0, 2.0, false);
-			DO_TAP_P1(-1, 1, 1.0, false);
-			DO_TAP_P1(0, 1, 2.0, false);
-			DO_TAP_P1(1, 1, 1.0, false);
-			float inv_total = 1.0 / total;
-			gi = gi_sum * inv_total;
-			bent = bent_sum * inv_total;
-		}
-		gi_first[idx] = gi;
-		bent_first[idx] = hvec4(bent);
-	}
-#else
-	for (int part = 0; part < 2; part++) {
-		ivec2 point = local + 2;
-		if (part == 1) {
-			if (lane < 4 * INNER.x) {
-				point = ivec2(lane % INNER.x, lane / INNER.x);
-				if (point.y >= 2) {
-					point.y += TILE.y;
-				}
-			} else {
-				int edge = lane - 4 * INNER.x;
-				point = ivec2(edge % 4, 2 + edge / 4);
-				if (point.x >= 2) {
-					point.x += TILE.x;
-				}
-			}
-		}
-		int i = point.y * INNER.x + point.x;
-		ivec2 center_point = point - 2;
-		vec4 center = load_guide(center_point);
-		vec4 gi = load_gi(center_point), bent = load_bent(center_point);
-		vec3 variance = vec3(0.0);
-		if (center.w < SKY_DEPTH) {
-			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
-			vec4 gi_sum = gi * 4.0, bent_sum = bent * 4.0;
-			vec3 second_moment = part == 0 ? (gi.rgb * gi.rgb * 4.0) : vec3(0.0);
-			float total = 4.0;
-			[[unroll]] for (int y = -1; y <= 1; y++) {
-				[[unroll]] for (int x = -1; x <= 1; x++) {
-					if (x == 0 && y == 0) {
-						continue;
-					}
-					ivec2 tap = center_point + ivec2(x, y);
-					float sw = float((2 - abs(x)) * (2 - abs(y)));
-					float w = tap_weight_fast(center, neg96_inv_z, load_guide(tap), sw);
-					vec4 value = load_gi(tap);
-					gi_sum += w * value;
-					bent_sum += w * load_bent(tap);
-					if (part == 0) {
-						second_moment += w * value.rgb * value.rgb;
-					}
-					total += w;
-				}
-			}
-			float inv_total = 1.0 / total;
-			gi = gi_sum * inv_total;
-			bent = bent_sum * inv_total;
-			variance = max(second_moment * inv_total - gi.rgb * gi.rgb, vec3(0.0));
-		}
-		gi_first[i] = gi;
-		bent_first[i] = hvec4(bent);
-		if (part == 0) {
-			sigma = sqrt(variance);
-		}
-	}
-#endif
-	barrier();
-
-	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(p, size))) {
+	ivec2 p = min(ivec2(gl_FragCoord.xy), hi);
+	hvec3 cn;
+	float cz;
+	load_guide(p, cn, cz);
+	if (cz >= SKY_DEPTH) {
+		out_gi = vec4(0.0, 0.0, 0.0, 1.0);
+		out_bent = vec4(0.5, 1.0, 0.5, 1.0);
+		out_sigma = vec3(0.0);
 		return;
 	}
-	int inner = (local.y + 2) * INNER.x + local.x + 2;
-#ifdef USE_DEPTH_GUIDE
-	vec4 center = center_p0;
-	vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
-	vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
-#else
-	vec4 center = load_guide(local);
-	vec4 gi = gi_first[inner], bent = vec4(bent_first[inner]);
-#endif
-	if (center.w < SKY_DEPTH) {
-		if (params.use_spatial_filter != 0) {
-			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
-			vec4 gi_sum = gi_first[inner] * 4.0;
-			vec4 bent_sum = vec4(bent_first[inner]) * 4.0;
-			float total = 4.0;
-#ifdef USE_DEPTH_GUIDE
-			DO_TAP_P2(-1, -1, 1.0);
-			DO_TAP_P2(0, -1, 2.0);
-			DO_TAP_P2(1, -1, 1.0);
-			DO_TAP_P2(-1, 0, 2.0);
-			DO_TAP_P2(1, 0, 2.0);
-			DO_TAP_P2(-1, 1, 1.0);
-			DO_TAP_P2(0, 1, 2.0);
-			DO_TAP_P2(1, 1, 1.0);
-#else
-			[[unroll]] for (int y = -1; y <= 1; y++) {
-				[[unroll]] for (int x = -1; x <= 1; x++) {
-					if (x == 0 && y == 0) {
-						continue;
-					}
-					float sw = float((2 - abs(x)) * (2 - abs(y)));
-					float w = tap_weight_fast(center, neg96_inv_z, load_guide(local + 2 * ivec2(x, y)), sw);
-					int tap = inner + 2 * (y * INNER.x + x);
-					gi_sum += w * gi_first[tap];
-					bent_sum += w * vec4(bent_first[tap]);
-					total += w;
-				}
-			}
-#endif
-			float inv_total = 1.0 / total;
-			gi = gi_sum * inv_total;
-			bent = bent_sum * inv_total;
-		} else {
-#ifdef USE_DEPTH_GUIDE
-			gi = sanitize_gi(texelFetch(raw_gi, p, 0));
-			bent = texelFetch(raw_bent, p, 0);
-#else
-			gi = load_gi(local);
-			bent = load_bent(local);
-#endif
-		}
-		gi = sanitize_gi(gi);
-		if (any(isnan(sigma)) || any(isinf(sigma))) {
-			sigma = vec3(0.0);
-		}
-		if (params.history_valid != 0) {
-			vec4 pos = vec4(view_position_mip(p, 0, center.w), 1.0);
-			vec4 clip = params.view_to_history_clip * pos;
-			vec2 uv = clip.xy / max(clip.w, 1e-6) * 0.5 + 0.5;
-			float expected = dot(params.history_depth_row, pos);
-			if (clip.w > 0.0 && expected > 0.0 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
-				ivec2 q = ivec2(uv * vec2(size));
-				float z = texelFetch(history_depth, q, 0).r;
-				if (z < SKY_DEPTH && abs(z - expected) < 0.04 * expected) {
-					vec4 hist = texelFetch(history_gi, q, 0);
-					if (!(any(isnan(hist)) || any(isinf(hist)))) {
-						hist = vec4(clamp(hist.rgb, vec3(0.0), vec3(65000.0)), clamp(hist.a, 0.04, 1.0));
-						hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * sigma, gi.rgb + 1.5 * sigma);
-						float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
-						gi = mix(gi, hist, blend);
-						vec4 hbent = texelFetch(history_bent, q, 0);
-						if (!(any(isnan(hbent)) || any(isinf(hbent)))) {
-							bent = mix(bent, hbent, blend);
-						}
-					}
-				}
-			}
-		}
-		float luma = dot(gi.rgb, vec3(0.2126, 0.7152, 0.0722));
-		gi.rgb *= min(1.0, params.feedback_gain * 16.0 * (1.0 - gi.a) / max(luma, 1e-6));
-		float blen2 = dot(bent.xyz, bent.xyz);
-#ifdef USE_DEPTH_GUIDE
-		bent.xyz = blen2 > 1e-8 ? (bent.xyz * inversesqrt(blen2)) : texelFetch(raw_bent, p, 0).xyz;
-#else
-		bent.xyz = blen2 > 1e-8 ? (bent.xyz * inversesqrt(blen2)) : load_bent(local).xyz;
-#endif
+	// Probes sanitize before storing, including the center tap.
+	vec4 gi = texelFetch(raw_gi, p, 0);
+	vec4 bent = texelFetch(raw_bent, p, 0);
+	vec3 sigma;
+	filter_neighbors(p, hi, cn, cz, gi, bent, sigma);
+	out_gi = sanitize_gi(gi);
+	out_bent = bent;
+	out_sigma = clamp(mix(sigma, vec3(0.0), isnan(sigma)), vec3(0.0), vec3(65000.0));
+}
+#else // PASS2
+void main() {
+	ivec2 size = params.mip_size_hi[0].xy;
+	ivec2 hi = size - 1;
+	ivec2 p = min(ivec2(gl_FragCoord.xy), hi);
+	hvec3 cn;
+	float cz;
+	load_guide(p, cn, cz);
+	if (cz >= SKY_DEPTH) {
+		out_gi = vec4(0.0, 0.0, 0.0, 1.0);
+		out_bent = vec4(0.5, 1.0, 0.5, 1.0);
+		return;
+	}
+	vec4 gi = texelFetch(gi_mid, p, 0);
+	vec4 c_bent = texelFetch(bent_mid, p, 0);
+	ivec2 q;
+	float expected;
+	bool reproject = history_enabled() && history_coord(p, size, cz, q, expected);
+	float z = reproject ? texelFetch(history_depth, q, 0).r : SKY_DEPTH;
+	vec4 bent = c_bent;
+	vec3 sigma = history_enabled() ? texelFetch(sigma_mid, p, 0).rgb : vec3(0.0);
+	bool history_stable = reproject && z < SKY_DEPTH && abs(z - expected) < 0.025 * expected;
+	float max_sigma = max(sigma.r, max(sigma.g, sigma.b));
+	// Variance-guided bilateral early-out: skip the 24-fetch wide stride-2 spatial pass on
+	// flat, converged surfaces that already passed PASS1 and match temporal history.
+	if (spatial_enabled() && !(history_stable && max_sigma < 0.018 && gi.a > 0.85)) {
+		filter_neighbors(p, hi, cn, cz, gi, bent, sigma);
 	}
 	gi = sanitize_gi(gi);
-	imageStore(dst_gi, p, gi);
-	imageStore(dst_bent, p, bent);
+	if (reproject && z < SKY_DEPTH && abs(z - expected) < 0.04 * expected) {
+		vec4 hist = texelFetch(history_gi, q, 0);
+		if (!(any(isnan(hist)) || any(isinf(hist)))) {
+			if (any(isnan(sigma)) || any(isinf(sigma))) {
+				sigma = vec3(0.0);
+			}
+			hist = vec4(clamp(hist.rgb, vec3(0.0), vec3(65000.0)), clamp(hist.a, 0.04, 1.0));
+			hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * sigma, gi.rgb + 1.5 * sigma);
+			float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
+			gi = mix(gi, hist, blend);
+			bent = mix(bent, texelFetch(history_bent, q, 0), blend);
+		}
+	}
+	float luma = dot(gi.rgb, vec3(0.2126, 0.7152, 0.0722));
+	gi.rgb *= min(1.0, params.feedback_gain * 16.0 * (1.0 - gi.a) / max(luma, 1e-6));
+	vec3 bdir = bent.xyz * 2.0 - 1.0;
+	float blen2 = dot(bdir, bdir);
+	bdir = blen2 > 1e-8 ? (bdir * inversesqrt(blen2)) : (c_bent.xyz * 2.0 - 1.0);
+	bent.xyz = bdir * 0.5 + 0.5;
+	out_gi = sanitize_gi(gi);
+	out_bent = bent;
 }
+#endif
 #endif

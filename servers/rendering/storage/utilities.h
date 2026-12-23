@@ -32,6 +32,7 @@
 
 #include "core/math/aabb.h"
 #include "core/math/vector2i.h"
+#include "core/math/vector3i.h"
 #include "core/string/ustring.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
@@ -199,12 +200,86 @@ public:
 	virtual uint32_t get_maximum_shader_varyings() const = 0;
 	virtual uint64_t get_maximum_uniform_buffer_size() const = 0;
 
-	/* GI SCENE MUTATION EPOCH */
-	static inline std::atomic<uint64_t> gi_scene_mutation_epoch{ 1u };
-	_FORCE_INLINE_ static uint64_t get_gi_scene_mutation_epoch() {
-		return gi_scene_mutation_epoch.load(std::memory_order_relaxed);
+	// Shadow depth has a different lifetime from GI. In particular, moving
+	// non-casters and changing light radiance do not alter the depth atlas.
+	static inline std::atomic<uint64_t> shadow_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_shadow_mutation_epoch() {
+		return shadow_mutation_epoch.load(std::memory_order_relaxed);
 	}
-	_FORCE_INLINE_ static void bump_gi_scene_mutation_epoch() {
-		gi_scene_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+	_FORCE_INLINE_ static void bump_shadow_mutation_epoch() {
+		shadow_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
+
+	static inline std::atomic<uint64_t> rsm_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_rsm_mutation_epoch() {
+		return rsm_mutation_epoch.load(std::memory_order_relaxed);
+	}
+	_FORCE_INLINE_ static void bump_rsm_mutation_epoch() {
+		rsm_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
+
+	// Only scene instance setters and world-probe capture access these on the
+	// rendering server thread. Asynchronous resource updates use the epochs only.
+	static inline RID voxel_scenario;
+	static inline AABB voxel_bounds;
+
+	static inline std::atomic<bool> voxel_all_dirty{ true };
+	static inline std::atomic<uint32_t> voxel_dirty_bricks[64]{};
+	static inline std::atomic<uint64_t> voxel_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_voxel_mutation_epoch() {
+		return voxel_mutation_epoch.load(std::memory_order_acquire);
+	}
+	_FORCE_INLINE_ static void bump_voxel_mutation_epoch() {
+		voxel_all_dirty.store(true, std::memory_order_release);
+		voxel_mutation_epoch.fetch_add(1u, std::memory_order_release);
+	}
+
+	// Two meters per 4^3 brick, x fastest. Allow one voxel for rasterization
+	// and the solid-side offset applied by MODE_VOXEL_CAPTURE.
+	static constexpr real_t VOXEL_CAPTURE_MARGIN = 0.5;
+	static void bump_voxel_dirty_aabb(const AABB &p_old, const AABB &p_next) {
+		for (const AABB &box : { p_old, p_next }) {
+			const AABB padded = box.grow(VOXEL_CAPTURE_MARGIN);
+			if (!voxel_bounds.intersects_inclusive(padded)) {
+				continue;
+			}
+			const Vector3 limit(15, 7, 15);
+			const Vector3i lo = ((padded.position - voxel_bounds.position) * 0.5).clamp(Vector3(), limit).floor();
+			const Vector3i hi = ((padded.get_end() - voxel_bounds.position) * 0.5).clamp(Vector3(), limit).floor();
+			const uint32_t row = ((1u << (hi.x - lo.x + 1)) - 1u) << lo.x;
+			for (int z = lo.z; z <= hi.z; z++) {
+				for (int y = lo.y; y <= hi.y; y++) {
+					voxel_dirty_bricks[z * 4 + y / 2].fetch_or(row << ((y & 1) * 16), std::memory_order_relaxed);
+				}
+			}
+		}
+		voxel_mutation_epoch.fetch_add(1u, std::memory_order_release);
+	}
+
+	_FORCE_INLINE_ static void bump_gi_scene_mutation_epoch(bool p_affects_rsm = true, bool p_affects_voxel = true) {
+		// Shared mesh, material and texture mutations invalidate both captures.
+		if (p_affects_rsm) {
+			bump_rsm_mutation_epoch();
+		}
+		if (p_affects_voxel) {
+			bump_voxel_mutation_epoch();
+		}
+	}
+	static inline std::atomic<uint64_t> gi_lighting_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_gi_lighting_mutation_epoch() {
+		return gi_lighting_mutation_epoch.load(std::memory_order_relaxed);
+	}
+	_FORCE_INLINE_ static void bump_gi_lighting_mutation_epoch() {
+		gi_lighting_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+		bump_rsm_mutation_epoch();
+	}
+
+	/* MESH GEOMETRY MUTATION EPOCH (bumped only on mesh surface/vertex/buffer mutations) */
+	static inline std::atomic<uint64_t> mesh_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_mesh_mutation_epoch() {
+		return mesh_mutation_epoch.load(std::memory_order_relaxed);
+	}
+	_FORCE_INLINE_ static void bump_mesh_mutation_epoch() {
+		mesh_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
 	}
 };

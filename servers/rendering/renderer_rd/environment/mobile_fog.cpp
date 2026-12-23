@@ -30,6 +30,7 @@
 
 #include "mobile_fog.h"
 
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -84,10 +85,12 @@ bool MobileFog::MobileFogView::composite_mobile_ao(RID p_ao, RID p_guide, int p_
 bool MobileFog::can_defer(const RenderDataRD *p_data) {
 	auto height_fog = p_data->environment.is_valid() ? RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_data->environment) : RendererEnvironmentStorage::HeightFogData();
 	bool native_height = height_fog.options[2] > 0.0f;
-	bool height_enabled = native_height && height_fog.control[3] > 0.0f && height_fog.density[0] > 0.0f && height_fog.control[0] > 0.0f;
+	bool height_enabled = native_height && height_fog.control[3] > 0.0f && height_fog.control[0] > 0.0f;
 	bool ap_enabled = p_data->scene_data->aerial_perspective_parameters.x > 0.0f || p_data->scene_data->aerial_perspective_parameters.y > 0.0f;
 	bool legacy_fog = p_data->environment.is_valid() && RendererEnvironmentStorage::get_singleton()->environment_get_fog_enabled(p_data->environment) && !native_height;
-	return (height_enabled || ap_enabled) && !legacy_fog;
+	// The deferred AO blend has one destination factor for all channels.
+	// Spectral AP is composed in the existing material/lighting subpass.
+	return height_enabled && !ap_enabled && !legacy_fog;
 }
 bool MobileFog::prepare(const RenderDataRD *p_data, bool p_requested, RID p_radiance, RID p_next, RID p_ap0, RID p_ap1, bool p_array, int p_roughness_layers, float p_luminance) {
 	Ref<RenderSceneBuffersRD> rb = p_data->render_buffers;
@@ -245,6 +248,7 @@ bool MobileFog::composite(MobileFogView *view, RID p_ao, RID p_guide, int p_algo
 	uniform(7, RD::UNIFORM_TYPE_TEXTURE, view->next_radiance);
 	uniform(8, RD::UNIFORM_TYPE_TEXTURE, view->ap[0]);
 	uniform(9, RD::UNIFORM_TYPE_TEXTURE, view->ap[1]);
+	uniform(10, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, nearest_sampler, ExposureHistogram::previous_eye(rb, p_eye));
 	RID set = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rid, 0, uniforms);
 	ERR_FAIL_COND_V(set.is_null(), false);
 	struct Push {

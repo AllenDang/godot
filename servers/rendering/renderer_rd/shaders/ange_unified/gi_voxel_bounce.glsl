@@ -9,7 +9,18 @@
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(set = 0, binding = 2) uniform sampler3D first_bounce;
-layout(set = 0, binding = 3, rgba16f) uniform writeonly image3D lit_faces;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image3D bounce_faces;
+layout(set = 0, binding = 4, std430) restrict readonly buffer DirectRadiance {
+	uint packed_rgb[];
+}
+direct_radiance;
+layout(push_constant, std430) uniform Bounce {
+	uint first;
+	uint last;
+	uint pad1;
+	uint pad2;
+}
+pc;
 
 void main() {
 	int my_brick = (int(gl_WorkGroupID.z) * (VOXEL_SIZE.y / 4) + int(gl_WorkGroupID.y)) * (VOXEL_SIZE.x / 4) + int(gl_WorkGroupID.x);
@@ -45,11 +56,22 @@ void main() {
 			irradiance += incident.rgb * (n2.z / max(incident.a, 1.0 / 64.0));
 		}
 		vec3 albedo = vec3(mat.x & 31u, (mat.x >> 5u) & 63u, (mat.x >> 11u) & 31u) * vec3(1.0 / 31.0, 1.0 / 63.0, 1.0 / 31.0);
+		vec3 albedo_lin = albedo * albedo;
 		ivec3 q = voxel_face_texel(cell, face);
-		vec3 delta = albedo * albedo * irradiance;
-		if (voxel_params.counts.z != 0u) {
-			voxels.words[VOXEL_PAYLOAD + slot] = encode_surface_radiance(decode_surface_radiance(voxels.words[VOXEL_PAYLOAD + slot]) + delta);
+		vec3 delta = albedo_lin * irradiance;
+		if (pc.last != 0u) {
+			// Energy-conserving geometric-series infinite-bounce tail (bounces >= 4).
+			// Strictly caps effective reflectance (< 0.85 * 0.62 = 0.527) so deep
+			// corridors recover multi-bounce warmth matching 8-bounce path tracing
+			// without energy explosion or ringing.
+			vec3 rho_eff = min(albedo_lin, vec3(0.85)) * 0.62;
+			delta += delta * (rho_eff / (vec3(1.0) - rho_eff));
 		}
-		imageStore(lit_faces, q, vec4(delta, 1.0));
+		if (voxel_params.counts.z != 0u) {
+			// Seed the first scatter with direct light, never last frame's accumulated payload.
+			uint seed = pc.first != 0u ? direct_radiance.packed_rgb[slot] : voxels.words[VOXEL_PAYLOAD + slot];
+			voxels.words[VOXEL_PAYLOAD + slot] = encode_surface_radiance(decode_surface_radiance(seed) + delta);
+		}
+		imageStore(bounce_faces, q, vec4(delta, 1.0));
 	}
 }

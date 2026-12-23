@@ -36,8 +36,45 @@
 
 class RendererEnvironmentStorage {
 public:
+	struct MotionBlurSettings {
+		bool enabled = false;
+		float shutter_angle = 180.0f;
+		float max_radius_px = 36.0f;
+	};
+
+	bool has_motion_blur() const { return motion_blur_count != 0; }
+	MotionBlurSettings environment_get_motion_blur_settings(RID p_env) const;
+
 	// Canonical linear radiance and per-meter coefficients. Matches HeightFogData
 	// in height_fog_inc.glsl; the author-unit conversion belongs to the caller.
+	struct SkyArt {
+		Vector3 zenith = Vector3(1, 1, 1), horizon = Vector3(1, 1, 1), azimuth = Vector3(1, 1, 1);
+		float horizon_power = 2.0f;
+	};
+	struct VolumetricLight {
+		int mode = 0;
+		float intensity = 1.0f;
+		float temporal_weight = 0.12f;
+		float extinction_scale = 1;
+		float anisotropy = 0.68f;
+		int quality = 0;
+	};
+	VolumetricLight environment_get_volumetric_light(RID p_env) const;
+	struct Weather {
+		Vector4 effects; // storm, manual discharge, precipitation, rainbow
+		Vector4 wind; // velocity XZ in m/s, gust, enabled
+	};
+	Weather environment_get_weather(RID p_env) const;
+	struct CloudPlate {
+		int mode = 0;
+		RID texture;
+		Vector4 shape; // altitude (m), coverage, opacity, shadow strength
+		Vector4 wind; // dynamic: velocity x/z (m/s), planet km, tier
+		Vector2 deck; // thickness m (0 = automatic), cloud type
+		Vector3 ground_albedo;
+	};
+	SkyArt environment_get_sky_art(RID p_env) const;
+	CloudPlate environment_get_cloud_plate(RID p_env) const;
 	struct HeightFogData {
 		float density[4] = {}; // beta0, falloff, reference height, excluded distance
 		float control[4] = {}; // max opacity, directional start, exponent, enabled
@@ -47,8 +84,13 @@ public:
 		float color0[4] = {};
 		float direction1[4] = {};
 		float color1[4] = {};
+		float secondary[4] = {}; // beta0, falloff, height, reserved
 	};
 
+	void environment_set_sky_artistic_grading(RID p_env, Vector3 p_zenith_tint, Vector3 p_horizon_tint, Vector3 p_sun_azimuth_tint, float p_horizon_power);
+	void environment_set_weather(RID p_env, Vector4 p_weather, Vector4 p_wind);
+	void environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_weather_or_plate_tex, Vector4 p_shape_params, Vector4 p_wind_and_shadow_params, Vector2 p_deck, Vector3 p_ground_albedo);
+	void environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight, Vector3 p_extinction_phase_quality);
 	void environment_set_height_fog_state(RID p_env, const Dictionary &p_state);
 	Dictionary environment_get_height_fog_state(RID p_env) const;
 	Dictionary environment_get_height_fog_status(RID p_env) const;
@@ -103,6 +145,17 @@ public:
 		bool capsule_shadows = true;
 		int world_reflections = -1;
 		int screen_quality = 1;
+		int water_tier = -1;
+		bool water_ray_query = true;
+		float water_reflection_scale = 0.5f;
+
+		int resolved_water_tier() const { return water_tier < 0 ? screen_quality : water_tier; }
+
+		static double default_water_budget_target_ms();
+		static double default_water_budget_frame_ms();
+
+		double water_budget_target_ms = default_water_budget_target_ms();
+		double water_budget_frame_ms = default_water_budget_frame_ms();
 		int world_rays = 0;
 		int world_refresh_frames = 8;
 		int cascade_distribution = -1;
@@ -113,6 +166,8 @@ private:
 
 	// Environment
 	struct Environment {
+		MotionBlurSettings motion_blur;
+		Dictionary postfx_state;
 		UnifiedLighting unified_lighting;
 		// Note, we capture and store all environment parameters received from Godot here.
 		// Not all renderers support all effects and should just ignore the bits they don't support.
@@ -143,6 +198,10 @@ private:
 		// Fog
 		Dictionary height_fog_state;
 		Dictionary aerial_perspective_state;
+		SkyArt sky_art;
+		CloudPlate cloud_plate;
+		Weather weather;
+		VolumetricLight volumetric_light;
 		HeightFogData height_fog_data;
 		String height_fog_error;
 		bool height_fog_configured = false;
@@ -237,6 +296,7 @@ private:
 		RID color_correction;
 	};
 
+	uint32_t motion_blur_count = 0;
 	mutable RID_Owner<Environment, true> environment_owner;
 
 public:
@@ -350,6 +410,10 @@ public:
 	// SSAO
 	UnifiedLighting environment_get_unified_lighting(RID p_env) const;
 	Dictionary environment_get_unified_lighting_state(RID p_env) const;
+	void environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px);
+	Dictionary environment_get_motion_blur(RID p_env) const;
+	void environment_set_postfx_state(RID p_env, const Dictionary &p_state);
+	const Dictionary &environment_get_postfx_state(RID p_env) const;
 	void environment_set_unified_lighting(RID p_env, const Dictionary &p_options);
 	void environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect);
 	bool environment_get_ssao_enabled(RID p_env) const;

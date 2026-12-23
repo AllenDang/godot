@@ -337,6 +337,21 @@ MTL::CommandBuffer *MDCommandBuffer::command_buffer() {
 	return commandBuffer.get();
 }
 
+void MDCommandBuffer::build_acceleration_structure(MDAccelerationStructure *p_as, MTL::Buffer *p_scratch) {
+	_end();
+	MTL::AccelerationStructureCommandEncoder *enc = command_buffer()->accelerationStructureCommandEncoder();
+	// Participate in the same graph-level barrier chain as blit and compute,
+	// including when heap resources use untracked hazards.
+	if (MTL::Fence *wait = _fence_to_wait()) {
+		enc->waitForFence(wait);
+	}
+	enc->buildAccelerationStructure(p_as->resource.get(), p_as->descriptor.get(), p_scratch, 0);
+	if (MTL::Fence *signal = _fence_to_update()) {
+		enc->updateFence(signal);
+	}
+	enc->endEncoding();
+}
+
 void MDCommandBuffer::pipeline_barrier(BitField<RDD::PipelineStageBits> p_src_stages,
 		BitField<RDD::PipelineStageBits> p_dst_stages,
 		VectorView<RDD::MemoryAccessBarrier> p_memory_barriers,
@@ -386,34 +401,11 @@ QueryPool *QueryPool::create(MTL::Device *p_device, uint32_t p_count) {
 	QueryPool *pool = memnew(QueryPool);
 	pool->sample_buffer = sample_buffer;
 	pool->dummy_buffer = NS::TransferPtr(p_device->newBuffer(1, MTL::ResourceStorageModePrivate | MTL::ResourceHazardTrackingModeUntracked));
-	pool->device = p_device;
-	p_device->sampleTimestamps(&pool->cpu_base, &pool->gpu_base);
 	pool->count = p_count;
 	return pool;
 }
 
-double QueryPool::_resolve_timestamp_to_nano() {
-	if (timestamp_to_nano != 0.0) {
-		return timestamp_to_nano;
-	}
-
-	MTL::Timestamp cpu_now = 0;
-	MTL::Timestamp gpu_now = 0;
-	device->sampleTimestamps(&cpu_now, &gpu_now);
-	if (gpu_now <= gpu_base || cpu_now <= cpu_base) {
-		return 0.0; // Too soon to correlate; try again on the next readback.
-	}
-	timestamp_to_nano = (double)(cpu_now - cpu_base) / (double)(gpu_now - gpu_base);
-	return timestamp_to_nano;
-}
-
 void QueryPool::get_results(uint32_t p_count, uint64_t *r_results) {
-	double to_nano = _resolve_timestamp_to_nano();
-	if (to_nano == 0.0) {
-		memset(r_results, 0, p_count * sizeof(uint64_t));
-		return;
-	}
-
 	NS::Data *data = sample_buffer->resolveCounterRange(NS::Range::Make(0, p_count));
 	ERR_FAIL_NULL(data);
 	const MTL::CounterResultTimestamp *src = (const MTL::CounterResultTimestamp *)data->bytes();
@@ -421,12 +413,18 @@ void QueryPool::get_results(uint32_t p_count, uint64_t *r_results) {
 	for (uint32_t i = 0; i < p_count; i++) {
 		// A slot the GPU never wrote resolves to the error value; hold the previous
 		// reading so the profiler reports a zero length span rather than garbage.
-		last = src[i].timestamp == COUNTER_ERROR_VALUE ? last : uint64_t((double)src[i].timestamp * to_nano);
+		last = src[i].timestamp == COUNTER_ERROR_VALUE ? last : src[i].timestamp;
 		r_results[i] = last;
 	}
 }
 
-void MDCommandBuffer::timestamp_write(QueryPool *p_pool, uint32_t p_index) {
+void MDCommandBuffer::timestamp_write(QueryPool *p_pool, uint32_t p_index, MTL::Fence *p_fence) {
+	if (type == MDCommandBufferStateType::Render) {
+		if (render.encoder) {
+			render.encoder->sampleCountersInBuffer(p_pool->get_sample_buffer(), p_index, true);
+		}
+		return;
+	}
 	end();
 
 	NS::SharedPtr<MTL::BlitPassDescriptor> desc = NS::TransferPtr(MTL::BlitPassDescriptor::alloc()->init());
@@ -442,9 +440,11 @@ void MDCommandBuffer::timestamp_write(QueryPool *p_pool, uint32_t p_index) {
 	enc->setLabel(NS::String::string(vformat("Timestamp %03d", p_index).utf8().get_data(), NS::UTF8StringEncoding));
 #endif
 	_fence_wait(enc);
+	enc->waitForFence(p_fence);
 	// An encoder with no commands may be elided, which would drop the sample.
 	enc->fillBuffer(p_pool->get_dummy_buffer(), NS::Range::Make(0, 1), 0);
 	_fence_update(enc);
+	enc->updateFence(p_fence);
 	enc->endEncoding();
 }
 
@@ -471,43 +471,54 @@ void MDCommandBuffer::bind_pipeline(RDD::PipelineID p_pipeline) {
 			render.desc->setDefaultRasterSampleCount(static_cast<NS::UInteger>(rp->sample_count));
 
 			render.encoder = NS::RetainPtr(command_buffer()->renderCommandEncoder(render.desc.get()));
+			render.clear_arg_buffer_cache();
+			render.encoder_raster = MDRenderPipeline::RasterState();
 			render.invalidate_encoder_bindings();
 			_encode_residency(render.encoder.get());
 			_fence_wait(render.encoder.get());
 		}
 
 		if (render.pipeline != rp) {
+			if (render.pipeline && render.pipeline->shader != rp->shader) {
+				// Push constants belong to the previous shader; RD requires them to be supplied again.
+				render.dirty.clear_flag(RenderState::DIRTY_PUSH);
+				push_constant_binding = MetalPushConstantBinding();
+				if (render.pipeline->shader->uses_argument_buffers != rp->shader->uses_argument_buffers) {
+					// Baked and runtime-compiled shaders can differ in binding model (direct slot vs argument buffers).
+					// Both write the same encoder buffer slots, but each tracks them in its own cache.
+					binding_cache.buffers.clear();
+					render.clear_arg_buffer_cache();
+				}
+			}
 			render.dirty.set_flag((RenderState::DirtyFlag)(RenderState::DIRTY_PIPELINE | RenderState::DIRTY_RASTER));
 			// Mark all uniforms as dirty, as variants of a shader pipeline may have a different entry point ABI,
 			// due to setting force_active_argument_buffer_resources = true for spirv_cross::CompilerMSL::Options.
-			// As a result, uniform sets with the same layout will generate redundant binding warnings when
-			// capturing a Metal frame in Xcode.
 			//
-			// If we don't mark as dirty, then some bindings will generate a validation error.
-			// binding_cache.clear();
+			// binding_cache is kept, so unchanged bindings are not reissued. Slots written outside the
+			// cache (push constants, view mask) are invalidated at the write site in _render_set_dirty_state.
 			render.mark_uniforms_dirty();
-
-			if (render.pipeline != nullptr && render.pipeline->depth_stencil != rp->depth_stencil) {
-				render.dirty.set_flag(RenderState::DIRTY_DEPTH);
-			}
-			if (rp->raster_state.blend.enabled) {
-				render.dirty.set_flag(RenderState::DIRTY_BLEND);
-			}
 			render.pipeline = rp;
+			render.raster_state = rp->raster_state;
 		}
 	} else if (p->type == MDPipelineType::Compute) {
 		DEV_ASSERT(type == MDCommandBufferStateType::Compute);
 
-		if (compute.pipeline != p) {
+		MDComputePipeline *cp = (MDComputePipeline *)p;
+		if (compute.pipeline != cp) {
 			const bool both_arg_buffers = compute.pipeline != nullptr &&
 					compute.pipeline->shader->uses_argument_buffers &&
-					static_cast<MDComputePipeline *>(p)->shader->uses_argument_buffers;
+					cp->shader->uses_argument_buffers;
+			if (compute.pipeline && compute.pipeline->shader != cp->shader) {
+				// Push constants belong to the previous shader; RD requires them to be supplied again.
+				compute.dirty.clear_flag(ComputeState::DIRTY_PUSH);
+				push_constant_binding = MetalPushConstantBinding();
+			}
 			compute.dirty.set_flag(ComputeState::DIRTY_PIPELINE);
 			if (!both_arg_buffers) {
 				binding_cache.clear();
 			}
 			compute.mark_uniforms_dirty();
-			compute.pipeline = (MDComputePipeline *)p;
+			compute.pipeline = cp;
 			bool writes_tex = false;
 			if (const MDComputeShader *cshader = compute.pipeline->shader; cshader != nullptr) {
 				for (uint32_t s = 0; s < uint32_t(cshader->sets.size()) && !writes_tex; ++s) {
@@ -868,9 +879,14 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 			thread_local LocalVector<WaveRange> tls_waves;
 			thread_local LocalVector<MTL::Buffer *> tls_non_heap_reads;
 			thread_local LocalVector<MTL::Buffer *> tls_non_heap_writes;
-			thread_local WriteTrackEntry tls_write_track[TRACK_TABLE_SIZE];
-			thread_local ReadTrackEntry tls_read_track[TRACK_TABLE_SIZE];
+			thread_local LocalVector<WriteTrackEntry> tls_write_track;
+			thread_local LocalVector<ReadTrackEntry> tls_read_track;
 			thread_local uint32_t tls_track_epoch = 0u;
+
+			if (unlikely(tls_write_track.size() != TRACK_TABLE_SIZE)) {
+				tls_write_track.resize(TRACK_TABLE_SIZE);
+				tls_read_track.resize(TRACK_TABLE_SIZE);
+			}
 
 			tls_descs.clear();
 			tls_waves.clear();
@@ -879,8 +895,8 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 
 			auto bump_epoch = [&]() {
 				if (++tls_track_epoch == 0u) {
-					memset(tls_write_track, 0, sizeof(tls_write_track));
-					memset(tls_read_track, 0, sizeof(tls_read_track));
+					memset(tls_write_track.ptr(), 0, tls_write_track.size() * sizeof(WriteTrackEntry));
+					memset(tls_read_track.ptr(), 0, tls_read_track.size() * sizeof(ReadTrackEntry));
 					tls_track_epoch = 1u;
 				}
 			};
@@ -1556,7 +1572,11 @@ void MDCommandBuffer::_copy_texture_buffer(CopySource p_source,
 			}
 		}
 
-		if (!isArrayTexture(texture->textureType())) {
+		if (region.row_pitch) {
+			bytesPerRow = region.row_pitch;
+			bytesPerImg = pf.getBytesPerLayer(mtlPixFmt, bytesPerRow, buffImgHt);
+		}
+		if (!isArrayTexture(texture->textureType()) && texture->textureType() != MTL::TextureType3D) {
 			bytesPerImg = 0;
 		}
 
@@ -1659,24 +1679,44 @@ void MDCommandBuffer::render_clear_attachments(VectorView<RDD::AttachmentClear> 
 	float depth_value = 0;
 	uint32_t stencil_value = 0;
 
+	// Pre-populate active attachment pixel formats on the encoder so the clear pipeline
+	// matches the MTLRenderPassDescriptor even when clearing a subset of attachments.
+	if (render.pass->is_tile_fused) {
+		for (uint32_t idx = 0; idx < render.pass->attachments.size(); idx++) {
+			const MDAttachment &att = render.pass->attachments[idx];
+			if (att.getFirstUseSubpassIndex() != UINT32_MAX && (att.type & MDAttachmentType::Color) && att.metal_color_slot < ClearAttKey::COLOR_COUNT) {
+				key.set_color_format_readonly(att.metal_color_slot, att.format);
+			}
+		}
+	} else {
+		for (uint32_t i = 0; i < subpass.color_references.size() && i < ClearAttKey::COLOR_COUNT; i++) {
+			uint32_t idx = subpass.color_references[i].attachment;
+			if (idx != RDD::AttachmentReference::UNUSED) {
+				key.set_color_format_readonly(i, render.pass->attachments[idx].format);
+			}
+		}
+	}
+
 	for (uint32_t i = 0; i < p_attachment_clears.size(); i++) {
 		const RDD::AttachmentClear &attClear = p_attachment_clears[i];
 		uint32_t attachment_index;
 		if (attClear.aspect.has_flag(RDD::TEXTURE_ASPECT_COLOR_BIT)) {
 			attachment_index = attClear.color_attachment;
 		} else {
-			attachment_index = subpass.depth_stencil_reference.attachment;
+			attachment_index = render.pass->is_tile_fused ? render.pass->fused_depth_stencil_attachment : subpass.depth_stencil_reference.attachment;
 		}
 
 		const MDAttachment &mda = render.pass->attachments[attachment_index];
 		if (attClear.aspect.has_flag(RDD::TEXTURE_ASPECT_COLOR_BIT)) {
-			key.set_color_format(attachment_index, mda.format);
-
-			clear_colors[attachment_index] = simd_make_float4(
-					attClear.value.color.r,
-					attClear.value.color.g,
-					attClear.value.color.b,
-					attClear.value.color.a);
+			uint32_t slot = render.pass->is_tile_fused ? mda.metal_color_slot : attachment_index;
+			if (slot < ClearAttKey::COLOR_COUNT) {
+				key.set_color_format(slot, mda.format);
+				clear_colors[slot] = simd_make_float4(
+						attClear.value.color.r,
+						attClear.value.color.g,
+						attClear.value.color.b,
+						attClear.value.color.a);
+			}
 		}
 
 		if (attClear.aspect.has_flag(RDD::TEXTURE_ASPECT_DEPTH_BIT)) {
@@ -1697,59 +1737,76 @@ void MDCommandBuffer::render_clear_attachments(VectorView<RDD::AttachmentClear> 
 
 	enc->pushDebugGroup(MTLSTR("ClearAttachments"));
 	enc->setRenderPipelineState(cache.get_clear_render_pipeline_state(key, nullptr));
-	enc->setDepthStencilState(cache.get_depth_stencil_state(
-			key.is_depth_enabled(),
-			key.is_stencil_enabled()));
-	enc->setStencilReferenceValue(stencil_value);
-	enc->setCullMode(MTL::CullModeNone);
-	enc->setTriangleFillMode(MTL::TriangleFillModeFill);
-	enc->setDepthBias(0, 0, 0);
+
+	MDRenderPipeline::RasterState clear_state = render.encoder_raster;
+	clear_state.depth_stencil = cache.get_depth_stencil_state(key.is_depth_enabled(), key.is_stencil_enabled());
+	clear_state.cull_mode = MTL::CullModeNone;
+	clear_state.fill_mode = MTL::TriangleFillModeFill;
+	clear_state.depth_bias = MDRenderPipeline::RasterState::DepthBias();
+	clear_state.stencil.enabled = true;
+	clear_state.stencil.front_reference = stencil_value;
+	clear_state.stencil.back_reference = stencil_value;
+	clear_state.apply(enc, render.encoder_raster);
+
 	enc->setViewport(MTL::Viewport{ 0, 0, (double)size.width, (double)size.height, 0.0, 1.0 });
 	enc->setScissorRect(MTL::ScissorRect{ 0, 0, (NS::UInteger)size.width, (NS::UInteger)size.height });
 
 	enc->setVertexBytes(clear_colors, sizeof(clear_colors), 0);
-	enc->setFragmentBytes(clear_colors, sizeof(clear_colors), 0);
+	if (key.has_color_attachment()) {
+		enc->setFragmentBytes(clear_colors, sizeof(clear_colors), 0);
+	}
 	enc->setVertexBytes(vertices, vertex_count * sizeof(vertices[0]), device_driver->get_metal_buffer_index_for_vertex_attribute_binding(VERT_CONTENT_BUFFER_INDEX));
 
 	enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, vertex_count);
 	enc->popDebugGroup();
 
-	render.dirty.set_flag((RenderState::DirtyFlag)(RenderState::DIRTY_PIPELINE | RenderState::DIRTY_DEPTH | RenderState::DIRTY_RASTER));
+	render.dirty.set_flag((RenderState::DirtyFlag)(RenderState::DIRTY_PIPELINE | RenderState::DIRTY_RASTER));
 	binding_cache.clear();
+	render.clear_arg_buffer_cache();
 	render.bound_arg_buffers[0] = nullptr;
 	if (render.last_push_binding == 0) {
 		render.last_push_binding = UINT32_MAX;
+		render.last_push_stages = 0;
 	}
 	render.invalidate_vertex_range(device_driver->get_metal_buffer_index_for_vertex_attribute_binding(VERT_CONTENT_BUFFER_INDEX), 1u);
 	render.mark_uniforms_dirty({ 0 }); // Mark index 0 dirty, if there is already a binding for index 0.
 	render.mark_viewport_dirty();
 	render.mark_scissors_dirty();
 	render.mark_vertex_dirty();
-	render.mark_blend_dirty();
 }
 
 void MDCommandBuffer::_render_set_dirty_state() {
 	_render_bind_uniform_sets();
 
 	if (render.dirty.has_flag(RenderState::DIRTY_PUSH)) {
-		if (push_constant_binding != UINT32_MAX) {
-			const bool same_push = render.last_push_binding == push_constant_binding &&
+		if (push_constant_binding.is_valid()) {
+			const uint32_t slot = push_constant_binding.get_binding();
+			const bool same_push = render.last_push_binding == slot &&
+					render.last_push_stages == push_constant_binding.value &&
 					render.last_push_len == push_constant_data_len &&
 					(push_constant_data_len == 0 || memcmp(render.last_push_data, push_constant_data, push_constant_data_len) == 0);
 			if (!same_push) {
-				render.encoder->setVertexBytes(push_constant_data, push_constant_data_len, push_constant_binding);
-				render.encoder->setFragmentBytes(push_constant_data, push_constant_data_len, push_constant_binding);
-				render.last_push_binding = push_constant_binding;
+				if (push_constant_binding.has(RDD::SHADER_STAGE_VERTEX)) {
+					render.encoder->setVertexBytes(push_constant_data, push_constant_data_len, slot);
+					render.arg_buffer_cache[RenderState::ARG_BUFFER_STAGE_VERTEX].invalidate_buffer(slot);
+				}
+				if (push_constant_binding.has(RDD::SHADER_STAGE_FRAGMENT)) {
+					render.encoder->setFragmentBytes(push_constant_data, push_constant_data_len, slot);
+					render.arg_buffer_cache[RenderState::ARG_BUFFER_STAGE_FRAGMENT].invalidate_buffer(slot);
+				}
+				render.last_push_binding = slot;
+				render.last_push_stages = push_constant_binding.value;
 				render.last_push_len = push_constant_data_len;
 				if (push_constant_data_len > 0) {
 					memcpy(render.last_push_data, push_constant_data, push_constant_data_len);
 				}
-				if (push_constant_binding < RenderState::MAX_CACHED_ARG_SETS) {
-					render.bound_arg_buffers[push_constant_binding] = nullptr;
+				if (slot < RenderState::MAX_CACHED_ARG_SETS) {
+					render.bound_arg_buffers[slot] = nullptr;
 				}
-				if (push_constant_binding < render.uniform_sets.size()) {
-					render.uniform_sets[push_constant_binding] = nullptr;
+				if (slot < render.uniform_sets.size()) {
+					render.uniform_sets[slot] = nullptr;
 				}
+				binding_cache.invalidate_buffer(slot);
 			}
 		}
 	}
@@ -1759,6 +1816,9 @@ void MDCommandBuffer::_render_set_dirty_state() {
 		uint32_t view_range[2] = { 0, subpass.view_count };
 		render.encoder->setVertexBytes(view_range, sizeof(view_range), VIEW_MASK_BUFFER_INDEX);
 		render.encoder->setFragmentBytes(view_range, sizeof(view_range), VIEW_MASK_BUFFER_INDEX);
+		binding_cache.invalidate_buffer(VIEW_MASK_BUFFER_INDEX);
+		render.arg_buffer_cache[RenderState::ARG_BUFFER_STAGE_VERTEX].invalidate_buffer(VIEW_MASK_BUFFER_INDEX);
+		render.arg_buffer_cache[RenderState::ARG_BUFFER_STAGE_FRAGMENT].invalidate_buffer(VIEW_MASK_BUFFER_INDEX);
 		if (VIEW_MASK_BUFFER_INDEX < RenderState::MAX_CACHED_ARG_SETS) {
 			render.bound_arg_buffers[VIEW_MASK_BUFFER_INDEX] = nullptr;
 		}
@@ -1767,6 +1827,7 @@ void MDCommandBuffer::_render_set_dirty_state() {
 		}
 		if (render.last_push_binding == VIEW_MASK_BUFFER_INDEX) {
 			render.last_push_binding = UINT32_MAX;
+			render.last_push_stages = 0;
 		}
 	}
 
@@ -1778,12 +1839,11 @@ void MDCommandBuffer::_render_set_dirty_state() {
 		render.encoder->setViewports(reinterpret_cast<const MTL::Viewport *>(render.viewports.ptr()), render.viewports.size());
 	}
 
-	if (render.dirty.has_flag(RenderState::DIRTY_DEPTH)) {
-		render.encoder->setDepthStencilState(render.pipeline->depth_stencil.get());
-	}
-
 	if (render.dirty.has_flag(RenderState::DIRTY_RASTER)) {
-		render.pipeline->raster_state.apply(render.encoder.get());
+		if (render.raster_state.blend.enabled && render.blend_constants.has_value()) {
+			render.raster_state.blend.set_color(*render.blend_constants);
+		}
+		render.raster_state.apply(render.encoder.get(), render.encoder_raster);
 	}
 
 	if (render.dirty.has_flag(RenderState::DIRTY_SCISSOR) && !render.scissors.is_empty()) {
@@ -1793,10 +1853,6 @@ void MDCommandBuffer::_render_set_dirty_state() {
 			rects[i] = render.clip_to_render_area(render.scissors[i]);
 		}
 		render.encoder->setScissorRects(rects, len);
-	}
-
-	if (render.dirty.has_flag(RenderState::DIRTY_BLEND) && render.blend_constants.has_value()) {
-		render.encoder->setBlendColor(render.blend_constants->r, render.blend_constants->g, render.blend_constants->b, render.blend_constants->a);
 	}
 
 	if (render.dirty.has_flag(RenderState::DIRTY_VERTEX)) {
@@ -2041,7 +2097,11 @@ void MDCommandBuffer::render_begin_pass(RDD::RenderPassID p_render_pass, RDD::Fr
 	for (uint32_t i = 0; i < p_clear_values.size(); i++) {
 		render.clear_values[i] = p_clear_values[i];
 	}
-	render.is_rendering_entire_area = (p_rect.position == Point2i(0, 0)) && p_rect.size == fb->size;
+	// When render_area starts at (0, 0), MTLRenderPassDescriptor's renderTargetWidth/Height
+	// strictly bounds rasterization, LoadActionClear, and StoreActionStore to [0, width) x [0, height).
+	// Using hardware LoadActionClear avoids full-RT LoadActionLoad + ClearAttachments quad and
+	// preserves on-chip TBDR efficiency for tile-fused multipass pipelines under DRS.
+	render.is_rendering_entire_area = (p_rect.position == Point2i(0, 0));
 	render.frameBuffer = fb;
 	render_next_subpass();
 }
@@ -2054,7 +2114,6 @@ void MDCommandBuffer::render_next_subpass() {
 	if (pass.is_tile_fused && prev_subpass != nullptr) {
 		render.current_subpass = prev_subpass + 1;
 		render.dirty.set_flag(RenderState::DIRTY_PIPELINE);
-		render.dirty.set_flag(RenderState::DIRTY_DEPTH);
 		render.dirty.set_flag(RenderState::DIRTY_RASTER);
 		return;
 	}
@@ -2279,6 +2338,8 @@ void MDCommandBuffer::render_next_subpass() {
 		render.desc = desc;
 	} else {
 		render.encoder = NS::RetainPtr(command_buffer()->renderCommandEncoder(desc.get()));
+		render.clear_arg_buffer_cache();
+		render.encoder_raster = MDRenderPipeline::RasterState();
 		render.invalidate_encoder_bindings();
 		_encode_residency(render.encoder.get());
 		_fence_wait(render.encoder.get());
@@ -2449,6 +2510,8 @@ void MDCommandBuffer::render_end_pass() {
 #pragma mark - RenderState
 
 void MDCommandBuffer::RenderState::reset() {
+	clear_arg_buffer_cache();
+	encoder_raster = MDRenderPipeline::RasterState();
 	pass = nullptr;
 	frameBuffer = nullptr;
 	pipeline = nullptr;
@@ -2544,22 +2607,24 @@ void MDCommandBuffer::_compute_set_dirty_state() {
 	_compute_bind_uniform_sets();
 
 	if (compute.dirty.has_flag(ComputeState::DIRTY_PUSH)) {
-		if (push_constant_binding != UINT32_MAX) {
-			const bool same_push = compute.last_push_binding == push_constant_binding &&
+		if (push_constant_binding.has(RDD::SHADER_STAGE_COMPUTE)) {
+			const uint32_t slot = push_constant_binding.get_binding();
+			const bool same_push = compute.last_push_binding == slot &&
 					compute.last_push_len == push_constant_data_len &&
 					(push_constant_data_len == 0 || memcmp(compute.last_push_data, push_constant_data, push_constant_data_len) == 0);
 			if (!same_push) {
-				compute.encoder->setBytes(push_constant_data, push_constant_data_len, push_constant_binding);
-				compute.last_push_binding = push_constant_binding;
+				compute.encoder->setBytes(push_constant_data, push_constant_data_len, slot);
+				binding_cache.invalidate_buffer(slot);
+				compute.last_push_binding = slot;
 				compute.last_push_len = push_constant_data_len;
 				if (push_constant_data_len > 0) {
 					memcpy(compute.last_push_data, push_constant_data, push_constant_data_len);
 				}
-				if (push_constant_binding < ComputeState::MAX_CACHED_ARG_SETS) {
-					compute.bound_arg_buffers[push_constant_binding] = nullptr;
+				if (slot < ComputeState::MAX_CACHED_ARG_SETS) {
+					compute.bound_arg_buffers[slot] = nullptr;
 				}
-				if (push_constant_binding < compute.uniform_sets.size()) {
-					compute.uniform_sets[push_constant_binding] = nullptr;
+				if (slot < compute.uniform_sets.size()) {
+					compute.uniform_sets[slot] = nullptr;
 				}
 			}
 		}
@@ -2610,6 +2675,12 @@ void MDCommandBuffer::_compute_bind_uniform_sets() {
 			if (set == nullptr || index >= shader_set_count) {
 				continue;
 			}
+			for (MDAccelerationStructure *as : set->acceleration_structures) {
+				compute.encoder->useResource(as->resource.get(), MTL::ResourceUsageRead);
+				if (!as->children.is_empty()) {
+					compute.encoder->useResources(as->children.ptr(), as->children.size(), MTL::ResourceUsageRead);
+				}
+			}
 			const UniformSet &shader_set = shader->sets[index];
 			if (likely(shader_set.dynamic_uniforms.is_empty() && index < ComputeState::MAX_CACHED_ARG_SETS)) {
 				if (unlikely(sync_mode == RDM::SyncMode::HazardTracking)) {
@@ -2653,6 +2724,12 @@ void MDCommandBuffer::_compute_bind_uniform_sets() {
 			MDUniformSet *set = compute.uniform_sets[index];
 			if (set == nullptr || index >= shader_set_count) {
 				continue;
+			}
+			for (MDAccelerationStructure *as : set->acceleration_structures) {
+				compute.encoder->useResource(as->resource.get(), MTL::ResourceUsageRead);
+				if (!as->children.is_empty()) {
+					compute.encoder->useResources(as->children.ptr(), as->children.size(), MTL::ResourceUsageRead);
+				}
 			}
 			memset(compute.bound_arg_buffers, 0, sizeof(compute.bound_arg_buffers));
 			compute.last_push_binding = UINT32_MAX;
@@ -2744,7 +2821,7 @@ void MDCommandBuffer::compute_dispatch_indirect(RDD::BufferID p_indirect_buffer,
 }
 
 void MDCommandBuffer::reset() {
-	push_constant_binding = UINT32_MAX;
+	push_constant_binding = MetalPushConstantBinding();
 	push_constant_data_len = 0;
 	type = MDCommandBufferStateType::None;
 	binding_cache.clear();
@@ -2875,6 +2952,17 @@ void DirectEncoder::set(MTL::SamplerState **p_samplers, NS::Range p_range) {
 
 GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wunguarded-availability-new")
 
+void MDCommandBuffer::_set_arg_buffer(MTL::RenderCommandEncoder *p_enc, const UniformSet &p_shader_set, MTL::Buffer *p_buffer, uint32_t p_offset, uint32_t p_set_index) {
+	if (p_shader_set.active_stages.has_flag(RDD::SHADER_STAGE_VERTEX_BIT) &&
+			render.arg_buffer_cache[RenderState::ARG_BUFFER_STAGE_VERTEX].update(p_buffer, p_offset, p_set_index)) {
+		p_enc->setVertexBuffer(p_buffer, p_offset, p_set_index);
+	}
+	if (p_shader_set.active_stages.has_flag(RDD::SHADER_STAGE_FRAGMENT_BIT) &&
+			render.arg_buffer_cache[RenderState::ARG_BUFFER_STAGE_FRAGMENT].update(p_buffer, p_offset, p_set_index)) {
+		p_enc->setFragmentBuffer(p_buffer, p_offset, p_set_index);
+	}
+}
+
 void MDCommandBuffer::_bind_uniforms_argument_buffers(MDUniformSet *p_set, MDShader *p_shader, uint32_t p_set_index, uint32_t p_dynamic_offsets) {
 	DEV_ASSERT(p_shader->uses_argument_buffers);
 	DEV_ASSERT(render.encoder.get() != nullptr);
@@ -2922,14 +3010,14 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers(MDUniformSet *p_set, MDSha
 			*(uint64_t *)(ptr + idx.buffer) = gpu_address;
 		}
 
-		enc->setVertexBuffer(alloc.buffer, alloc.offset, p_set_index);
-		enc->setFragmentBuffer(alloc.buffer, alloc.offset, p_set_index);
+		_set_arg_buffer(enc, shader_set, alloc.buffer, alloc.offset, p_set_index);
 		if (p_set_index < RenderState::MAX_CACHED_ARG_SETS) {
 			render.bound_arg_buffers[p_set_index] = alloc.buffer;
 			render.bound_arg_offsets[p_set_index] = alloc.offset;
 		}
 		if (p_set_index == render.last_push_binding) {
 			render.last_push_binding = UINT32_MAX;
+			render.last_push_stages = 0;
 		}
 	} else {
 		MTL::Buffer *arg_buf = p_set->arg_buffer_mtl();
@@ -2939,14 +3027,14 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers(MDUniformSet *p_set, MDSha
 						(p_set->arg_arena_bucket == UINT16_MAX ? p_set->arg_buffer.allocation.kind == MetalAllocation::Kind::INVALID : arg_buf->heap() == nullptr))) {
 			enc->useResource(arg_buf, MTL::ResourceUsageRead);
 		}
-		enc->setVertexBuffer(arg_buf, arg_off, p_set_index);
-		enc->setFragmentBuffer(arg_buf, arg_off, p_set_index);
+		_set_arg_buffer(enc, shader_set, arg_buf, arg_off, p_set_index);
 		if (p_set_index < RenderState::MAX_CACHED_ARG_SETS) {
 			render.bound_arg_buffers[p_set_index] = arg_buf;
 			render.bound_arg_offsets[p_set_index] = arg_off;
 		}
 		if (p_set_index == render.last_push_binding) {
 			render.last_push_binding = UINT32_MAX;
+			render.last_push_stages = 0;
 		}
 	}
 }
@@ -3036,6 +3124,10 @@ void MDCommandBuffer::_bind_uniforms_direct(MDUniformSet *p_set, MDShader *p_sha
 			case RDD::UNIFORM_TYPE_IMAGE_BUFFER: {
 				CRASH_NOW_MSG("not implemented: UNIFORM_TYPE_IMAGE_BUFFER");
 			} break;
+			case RDD::UNIFORM_TYPE_ACCELERATION_STRUCTURE: {
+				auto *as = (MDAccelerationStructure *)uniform.ids[0].id;
+				compute.encoder->setAccelerationStructure(as->resource.get(), indexes.buffer);
+			} break;
 			case RDD::UNIFORM_TYPE_UNIFORM_BUFFER:
 			case RDD::UNIFORM_TYPE_STORAGE_BUFFER: {
 				const RDM::BufferInfo *buf_info = (const RDM::BufferInfo *)uniform.ids[0].id;
@@ -3075,6 +3167,9 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers_compute(MDUniformSet *p_se
 	}
 
 	const UniformSet &shader_set = p_shader->sets[p_set_index];
+	if (!shader_set.active_stages.has_flag(RDD::SHADER_STAGE_COMPUTE_BIT)) {
+		return;
+	}
 
 	// Check if this set has dynamic uniforms.
 	if (!shader_set.dynamic_uniforms.is_empty()) {

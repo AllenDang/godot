@@ -44,8 +44,6 @@ float vec3_to_oct_lod(vec3 n_ddx, vec3 n_ddy, float pixel_size) {
 	// Approximate UV space derivatives by a factor of 0.5 because
 	// vec3_to_oct maps from [-1,1] to [0,1].
 	float pixel_size_sqr = 4.0 * pixel_size * pixel_size;
-	float ddx = dot(n_ddx, n_ddx) / pixel_size_sqr;
-	float ddy = dot(n_ddy, n_ddy) / pixel_size_sqr;
-	float dd_sqr = max(ddx, ddy);
+	float dd_sqr = max(dot(n_ddx, n_ddx), dot(n_ddy, n_ddy)) / pixel_size_sqr;
 	return 0.25 * log2(dd_sqr + 1e-6f);
 }

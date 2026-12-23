@@ -161,6 +161,7 @@ public:
 			TYPE_BIND_UNIFORM_SETS,
 			TYPE_BIND_VERTEX_BUFFERS,
 			TYPE_CLEAR_ATTACHMENTS,
+			TYPE_TIMESTAMP,
 			TYPE_DRAW,
 			TYPE_DRAW_INDEXED,
 			TYPE_DRAW_INDIRECT,
@@ -382,6 +383,8 @@ public:
 
 	struct WorkaroundsState {
 		bool draw_list_found = false;
+		bool compute_list_found = false;
+		bool bound_any_draw_list_pipeline = false;
 		bool cb_has_buffer_readback = false;
 		uint32_t cb_barrier_count = 0;
 		uint32_t cb_compute_dispatch_count = 0;
@@ -876,6 +879,11 @@ private:
 		}
 	};
 
+	struct DrawListTimestampInstruction : DrawListInstruction {
+		RDD::QueryPoolID pool;
+		uint32_t index;
+	};
+
 	struct DrawListNextSubpassInstruction : DrawListInstruction {
 		RDD::CommandBufferType command_buffer_type;
 	};
@@ -1113,6 +1121,7 @@ private:
 	DependencyPathResult _query_dependency_path(uint32_t p_source, uint32_t p_destination, const DependencyPathScratch &p_scratch, uint32_t &r_path_length) const;
 	DrawListInstruction *_allocate_draw_list_instruction(uint32_t p_instruction_size);
 	ComputeListInstruction *_allocate_compute_list_instruction(uint32_t p_instruction_size);
+	void _store_attachment(ResourceTracker *p_resource_tracker, int32_t p_command_index, bool p_store_color_or_depth, bool p_store_stencil);
 	void _check_discardable_attachment_dependency(ResourceTracker *p_resource_tracker, int32_t p_previous_command_index, int32_t p_command_index);
 	RaytracingListInstruction *_allocate_raytracing_list_instruction(uint32_t p_instruction_size);
 	void _add_command_to_graph(ResourceTracker **p_resource_trackers, ResourceUsage *p_resource_usages, uint32_t p_resource_count, int32_t p_command_index, RecordedCommand *r_command);
@@ -1209,6 +1218,7 @@ public:
 	RecordHandle add_draw_list_draw_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride);
 	RecordHandle add_draw_list_draw_indexed_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride);
 	void add_draw_list_execute_commands(RDD::CommandBufferID p_command_buffer);
+	void add_draw_list_timestamp(RDD::QueryPoolID p_pool, uint32_t p_index);
 	void add_draw_list_next_subpass(RDD::CommandBufferType p_command_buffer_type);
 	void add_draw_list_set_blend_constants(const Color &p_color);
 	void add_draw_list_set_line_width(float p_width);
@@ -1228,6 +1238,9 @@ public:
 	RecordHandle add_texture_update(RDD::TextureID p_dst, ResourceTracker *p_dst_tracker, VectorView<RecordedBufferToTextureCopy> p_buffer_copies, VectorView<ResourceTracker *> p_buffer_trackers = VectorView<ResourceTracker *>());
 	void add_capture_timestamp(RDD::QueryPoolID p_query_pool, uint32_t p_index);
 	void add_synchronization();
+	void preserve_depth_attachment(ResourceTracker *p_tracker);
+	void discard_resource_tracker(ResourceTracker *p_tracker);
+	void preserve_attachment_depth(ResourceTracker *p_resource_tracker);
 	void begin_label(const Span<char> &p_label_name, const Color &p_color);
 	void end_label();
 	void end(bool p_reorder_commands, bool p_full_barriers, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool);

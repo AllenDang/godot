@@ -67,8 +67,8 @@ layout(location = 0) out vec4 out_color;
 
 layout(push_constant, std430) uniform Params {
 	vec2 inv_size;
-	uint use_debanding;
-	float pad;
+	uint dither_levels;
+	uint frame_index;
 }
 params;
 
@@ -96,6 +96,8 @@ void SMAAMovc(bvec4 cond, inout vec4 variable, vec4 value) {
 	SMAAMovc(cond.xy, variable.xy, value.xy);
 	SMAAMovc(cond.zw, variable.zw, value.zw);
 }
+
+#include "animated_dither_inc.glsl"
 
 // From https://alex.vlachos.com/graphics/Alex_Vlachos_Advanced_VR_Rendering_GDC2015.pdf
 // and https://www.shadertoy.com/view/MslGR8 (5th one starting from the bottom)
@@ -138,8 +140,11 @@ void main() {
 		out_color.rgb = linear_to_srgb(out_color.rgb);
 		out_color.a = texture(color_tex, tex_coord).a;
 	}
-	if (bool(params.use_debanding)) {
+	if (params.dither_levels == 1u) {
+		// Preserve the clustered renderer's original 8-bit output.
 		// Divide by 255 to align to 8-bit quantization.
 		out_color.rgb += screen_space_dither(gl_FragCoord.xy, 255.0);
+	} else if (params.dither_levels > 1u) {
+		out_color.rgb += animated_ign_tpdf(gl_FragCoord.xy, params.frame_index) / float(params.dither_levels);
 	}
 }

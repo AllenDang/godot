@@ -508,6 +508,8 @@ vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {
 	return vec4(normalize(p_normal_roughness.xyz * 2.0 - 1.0) * 0.5 + 0.5, roughness);
 }
 
+#include "../normal_roughness_gather_inc.glsl"
+
 // https://google.github.io/filament/Filament.html#toc5.3.4.7
 // Note: We have an inverted Y-axis in the DFG; therefore, the roughness value must be inverted.
 vec2 prefiltered_dfg(float lod, float NoV) {

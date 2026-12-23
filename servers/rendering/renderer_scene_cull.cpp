@@ -43,6 +43,7 @@
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
+#include "servers/rendering/storage/camera_attributes_storage.h"
 #include "servers/rendering/storage/environment_storage.h"
 
 #include <cstdlib>
@@ -155,6 +156,12 @@ void RendererSceneCull::camera_set_transform(RID p_camera, const Transform3D &p_
 	camera->transform = p_transform.orthonormalized();
 }
 
+void RendererSceneCull::camera_notify_cut(RID p_camera) {
+	Camera *camera = camera_owner.get_or_null(p_camera);
+	ERR_FAIL_NULL(camera);
+	++camera->cut_revision;
+}
+
 void RendererSceneCull::camera_set_cull_mask(RID p_camera, uint32_t p_layers) {
 	Camera *camera = camera_owner.get_or_null(p_camera);
 	ERR_FAIL_NULL(camera);
@@ -184,6 +191,18 @@ void RendererSceneCull::camera_set_use_vertical_aspect(RID p_camera, bool p_enab
 	Camera *camera = camera_owner.get_or_null(p_camera);
 	ERR_FAIL_NULL(camera);
 	camera->vaspect = p_enable;
+}
+
+bool RendererSceneCull::camera_uses_motion_blur(RID p_camera, RID p_scenario) {
+	return RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(_render_get_environment(p_camera, p_scenario)).enabled;
+}
+
+bool RendererSceneCull::camera_uses_physical_dof(RID p_camera, RID p_scenario) const {
+	const Camera *camera = camera_owner.get_or_null(p_camera);
+	const Scenario *scenario = scenario_owner.get_or_null(p_scenario);
+	RID attributes = camera && camera->attributes.is_valid() ? camera->attributes : (scenario ? scenario->camera_attributes : RID());
+	const auto *settings = RSG::camera_attributes->get_camera_attributes(attributes);
+	return settings && settings->diaphragm.dof_physical_mode;
 }
 
 bool RendererSceneCull::is_camera(RID p_camera) const {
@@ -946,6 +965,9 @@ void RendererSceneCull::scenario_initialize(RID p_rid) {
 void RendererSceneCull::scenario_set_environment(RID p_scenario, RID p_environment) {
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
 	ERR_FAIL_NULL(scenario);
+	if (scenario->environment != p_environment) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	scenario->environment = p_environment;
 }
 
@@ -964,6 +986,9 @@ void RendererSceneCull::scenario_set_compositor(RID p_scenario, RID p_compositor
 void RendererSceneCull::scenario_set_fallback_environment(RID p_scenario, RID p_environment) {
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
 	ERR_FAIL_NULL(scenario);
+	if (scenario->fallback_environment != p_environment) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	scenario->fallback_environment = p_environment;
 }
 
@@ -1070,6 +1095,62 @@ void RendererSceneCull::_instance_update_mesh_instance(Instance *p_instance) con
 	}
 }
 
+enum class InstanceGIChange {
+	SURFACE,
+	VISIBILITY,
+	SCENARIO,
+	TRANSFORM,
+	PARAMETERS,
+};
+
+// Changes to culling or surface membership can affect clean bricks even if
+// the OR of all layer masks in the region stays the same.
+static void invalidate_voxel_region(const RendererSceneCull::Instance *p_instance) {
+	if (p_instance->scenario && p_instance->scenario->self == RendererUtilities::voxel_scenario) {
+		RendererUtilities::bump_voxel_mutation_epoch();
+	}
+}
+
+static void invalidate_instance_gi(const RendererSceneCull::Instance *p_instance, InstanceGIChange p_change, RID p_new_scenario = RID()) {
+	if (!p_instance->visible && p_change != InstanceGIChange::VISIBILITY) {
+		return;
+	}
+	const bool geometry = (1u << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK;
+	bool affects_rsm = !geometry || (p_instance->skeleton.is_null() && p_instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF);
+	bool affects_voxel = true;
+	if (geometry && p_change != InstanceGIChange::SURFACE && p_instance->base_data) {
+		const auto *geom = static_cast<const RendererSceneCull::InstanceGeometryData *>(p_instance->base_data);
+		affects_rsm = affects_rsm && geom->geometry_instance && geom->geometry_instance->may_contribute_to_rsm();
+		affects_voxel = p_instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY && geom->geometry_instance && geom->geometry_instance->may_contribute_to_voxel();
+
+		const RID scenario = RendererUtilities::voxel_scenario;
+		const AABB &bounds = RendererUtilities::voxel_bounds;
+		const AABB &old = p_instance->transformed_aabb;
+		if (affects_voxel && scenario.is_valid() && bounds.has_volume() && bounds.is_finite() &&
+				!p_instance->update_aabb && p_instance->aabb.has_surface() && old.has_surface() && old.is_finite()) {
+			// Scenario changes can remove a contributor or add it to the active grid.
+			affects_voxel = (p_instance->scenario && p_instance->scenario->self == scenario) || p_new_scenario == scenario;
+			if (affects_voxel) {
+				// The setter has assigned the new transform, but culling still holds the last flushed AABB.
+				const AABB next = p_instance->transform.xform(p_instance->aabb);
+				affects_voxel = !next.is_finite() || bounds.intersects_inclusive(old) || bounds.intersects_inclusive(next);
+				if (affects_voxel && p_change == InstanceGIChange::TRANSFORM && next.is_finite() && next.has_surface() &&
+						bounds.size == Vector3(32, 16, 32) && p_instance->visibility_dependencies.is_empty() &&
+						!RendererUtilities::voxel_all_dirty.load(std::memory_order_acquire)) {
+					// A merged in-flight grid has a different extent and must invalidate the whole capture.
+					RendererUtilities::bump_voxel_dirty_aabb(old, next);
+					affects_voxel = false;
+				}
+			}
+		}
+	}
+	// A visibility parent can hide children even when it is outside the volume.
+	if (!affects_voxel && !p_instance->visibility_dependencies.is_empty()) {
+		invalidate_voxel_region(p_instance);
+	}
+	RendererUtilities::bump_gi_scene_mutation_epoch(affects_rsm, affects_voxel);
+}
+
 void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
@@ -1078,7 +1159,10 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 
 	Scenario *scenario = instance->scenario;
 	if (scenario != nullptr && instance->base != p_base) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, InstanceGIChange::SURFACE);
+		if (instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF) {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 
 	if (instance->base_type != RSE::INSTANCE_NONE) {
@@ -1327,7 +1411,8 @@ void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 
 	if ((instance->scenario != nullptr || p_scenario.is_valid()) &&
 			((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, InstanceGIChange::SCENARIO, p_scenario);
+		instance->invalidate_shadow_caster();
 	}
 
 	if (instance->scenario) {
@@ -1433,17 +1518,17 @@ void RendererSceneCull::instance_set_layer_mask(RID p_instance, uint32_t p_mask)
 		return;
 	}
 
-	// Particles always need to be unpaired. Geometry may need to be unpaired, but only if lights or decals use pairing.
+	// Particles and geometries need to be unpaired.
 	// Needs to happen before layer mask changes so we can avoid attempting to unpair something that was never paired.
-	if (instance->base_type == RSE::INSTANCE_PARTICLES ||
-			(((geometry_instance_pair_mask & (1 << RSE::INSTANCE_LIGHT)) || (geometry_instance_pair_mask & (1 << RSE::INSTANCE_DECAL))) && ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK))) {
+	if (instance->base_type == RSE::INSTANCE_PARTICLES || ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK)) {
 		_unpair_instance(instance);
 		singleton->_instance_queue_update(instance, false, false);
 	}
 
 	instance->layer_mask = p_mask;
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, InstanceGIChange::PARAMETERS);
+		instance->invalidate_shadow_caster();
 	}
 	if (instance->scenario && instance->array_index >= 0) {
 		instance->scenario->instance_data[instance->array_index].layer_mask = p_mask;
@@ -1467,6 +1552,9 @@ void RendererSceneCull::instance_set_pivot_data(RID p_instance, float p_sorting_
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->sorting_offset != p_sorting_offset || instance->use_aabb_center != p_use_aabb_center) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->sorting_offset = p_sorting_offset;
 	instance->use_aabb_center = p_use_aabb_center;
 
@@ -1484,6 +1572,9 @@ void RendererSceneCull::instance_geometry_set_transparency(RID p_instance, float
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->transparency != p_transparency) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->transparency = p_transparency;
 
 	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
@@ -1491,6 +1582,52 @@ void RendererSceneCull::instance_geometry_set_transparency(RID p_instance, float
 		ERR_FAIL_NULL(geom->geometry_instance);
 		geom->geometry_instance->set_transparency(p_transparency);
 	}
+}
+
+static bool _instance_affects_gi(const RendererSceneCull::Instance *p_instance, bool p_visibility_change = false) {
+	if (!p_instance->scenario || (!p_instance->visible && !p_visibility_change)) {
+		return false;
+	}
+	const RSE::InstanceType type = p_instance->base_type;
+	if (!((1u << type) & RSE::INSTANCE_GEOMETRY_MASK)) {
+		return type == RSE::INSTANCE_LIGHT || type == RSE::INSTANCE_REFLECTION_PROBE || type == RSE::INSTANCE_VOXEL_GI;
+	}
+
+	if (p_instance->material_overlay.is_valid() && RSG::material_storage->material_affects_gi(p_instance->material_overlay)) {
+		return true;
+	}
+	if (p_instance->material_override.is_valid()) {
+		return RSG::material_storage->material_affects_gi(p_instance->material_override);
+	}
+
+	// Match the surface selection in _geometry_instance_update, including opaque particle draw passes.
+	auto mesh_affects_gi = [&](RID p_mesh) {
+		if (p_mesh.is_null()) {
+			return true;
+		}
+		const int count = RSG::mesh_storage->mesh_get_surface_count(p_mesh);
+		for (int i = 0; i < count; i++) {
+			RID material = type == RSE::INSTANCE_MESH && i < p_instance->materials.size() ? p_instance->materials[i] : RID();
+			if (material.is_null()) {
+				material = RSG::mesh_storage->mesh_surface_get_material(p_mesh, i);
+			}
+			if (material.is_null() || RSG::material_storage->material_affects_gi(material)) {
+				return true;
+			}
+		}
+		return count <= 0;
+	};
+	if (type == RSE::INSTANCE_PARTICLES) {
+		const int passes = RSG::particles_storage->particles_get_draw_passes(p_instance->base);
+		for (int i = 0; i < passes; i++) {
+			RID mesh = RSG::particles_storage->particles_get_draw_pass_mesh(p_instance->base, i);
+			if (mesh.is_valid() && mesh_affects_gi(mesh)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	return mesh_affects_gi(type == RSE::INSTANCE_MULTIMESH ? RSG::mesh_storage->multimesh_get_mesh(p_instance->base) : p_instance->base);
 }
 
 void RendererSceneCull::instance_set_transform(RID p_instance, const Transform3D &p_transform) {
@@ -1511,9 +1648,14 @@ void RendererSceneCull::instance_set_transform(RID p_instance, const Transform3D
 #endif
 	instance->scene_query_committed = false;
 	instance->transform = p_transform;
+	if (_instance_affects_gi(instance)) {
+		invalidate_instance_gi(instance, InstanceGIChange::TRANSFORM);
+	}
 	instance->scene_source_changed();
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		if (instance->visible) {
+			instance->invalidate_shadow_caster();
+		}
 	}
 	_instance_queue_update(instance, true);
 }
@@ -1552,7 +1694,8 @@ void RendererSceneCull::instance_set_surface_override_material(RID p_instance, i
 	ERR_FAIL_INDEX(p_surface, instance->materials.size());
 
 	if (instance->materials[p_surface] != p_material) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, InstanceGIChange::SURFACE);
+		instance->invalidate_shadow_caster();
 	}
 	instance->materials.write[p_surface] = p_material;
 
@@ -1568,8 +1711,12 @@ void RendererSceneCull::instance_set_visible(RID p_instance, bool p_visible) {
 	}
 
 	instance->visible = p_visible;
+	// Both hiding and revealing a contributor invalidate the captured scene.
+	if (_instance_affects_gi(instance, true)) {
+		invalidate_instance_gi(instance, InstanceGIChange::VISIBILITY);
+	}
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		instance->invalidate_shadow_caster();
 	}
 
 	if (p_visible) {
@@ -1619,6 +1766,10 @@ void RendererSceneCull::instance_set_custom_aabb(RID p_instance, AABB p_aabb) {
 	ERR_FAIL_NULL(instance);
 	instance->scene_query_committed = false;
 
+	if ((instance->custom_aabb ? *instance->custom_aabb : AABB()) != p_aabb) {
+		invalidate_voxel_region(instance);
+		instance->invalidate_shadow_caster();
+	}
 	if (p_aabb != AABB()) {
 		// Set custom AABB
 		if (instance->custom_aabb == nullptr) {
@@ -1647,6 +1798,8 @@ void RendererSceneCull::instance_attach_skeleton(RID p_instance, RID p_skeleton)
 		return;
 	}
 
+	invalidate_voxel_region(instance);
+	instance->invalidate_shadow_caster();
 	instance->skeleton = p_skeleton;
 
 	if (p_skeleton.is_valid()) {
@@ -1669,6 +1822,10 @@ void RendererSceneCull::instance_set_extra_visibility_margin(RID p_instance, rea
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->extra_margin != p_margin) {
+		invalidate_voxel_region(instance);
+		instance->invalidate_shadow_caster();
+	}
 	instance->extra_margin = p_margin;
 	_instance_queue_update(instance, true, false);
 }
@@ -1676,6 +1833,9 @@ void RendererSceneCull::instance_set_extra_visibility_margin(RID p_instance, rea
 void RendererSceneCull::instance_set_ignore_culling(RID p_instance, bool p_enabled) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	if (instance->ignore_all_culling != p_enabled) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->ignore_all_culling = p_enabled;
 
 	if (instance->scenario && instance->array_index >= 0) {
@@ -1686,6 +1846,20 @@ void RendererSceneCull::instance_set_ignore_culling(RID p_instance, bool p_enabl
 			idata.flags &= ~InstanceData::FLAG_IGNORE_ALL_CULLING;
 		}
 	}
+}
+
+// Called synchronously after scene culling. Include off-camera reflectors in this view's scenario.
+void RendererSceneCull::cull_reflection_meshes(RID p_scenario, const AABB &p_bounds, uint32_t p_layers, LocalVector<RenderGeometryInstance *> &r_instances) const {
+	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
+	auto collect = [&](void *p_data) {
+		const Instance *instance = static_cast<Instance *>(p_data);
+		if (instance->base_type == RSE::INSTANCE_MESH && instance->visible && (instance->layer_mask & p_layers) &&
+				instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
+			r_instances.push_back(static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance);
+		}
+		return false;
+	};
+	scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(p_bounds, collect);
 }
 
 Vector<ObjectID> RendererSceneCull::instances_cull_aabb(const AABB &p_aabb, RID p_scenario) const {
@@ -1709,6 +1883,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_aabb(const AABB &p_aabb, RID 
 	CullAABB cull_aabb;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(p_aabb, cull_aabb);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].aabb_query(p_aabb, cull_aabb);
+	scenario->local_fog.aabb_query(p_aabb, cull_aabb);
 	return cull_aabb.instances;
 }
 
@@ -1732,6 +1907,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_ray(const Vector3 &p_from, co
 	CullRay cull_ray;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].ray_query(p_from, p_to, cull_ray);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].ray_query(p_from, p_to, cull_ray);
+	scenario->local_fog.ray_query(p_from, p_to, cull_ray);
 	return cull_ray.instances;
 }
 
@@ -1757,6 +1933,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_convex(const Vector<Plane> &p
 	CullConvex cull_convex;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex);
+	scenario->local_fog.convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex);
 	return cull_convex.instances;
 }
 
@@ -1821,6 +1998,9 @@ void RendererSceneCull::instance_geometry_set_flag(RID p_instance, RSE::Instance
 
 		} break;
 		case RSE::INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING: {
+			if (instance->ignore_occlusion_culling != p_enabled) {
+				instance->invalidate_shadow_caster();
+			}
 			instance->ignore_occlusion_culling = p_enabled;
 
 			if (instance->scenario && instance->array_index >= 0) {
@@ -1841,6 +2021,12 @@ void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instanc
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->cast_shadows != p_shadow_casting_setting) {
+		if (instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY || p_shadow_casting_setting == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
+			invalidate_voxel_region(instance);
+		}
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	instance->cast_shadows = p_shadow_casting_setting;
 
 	if (instance->scenario && instance->array_index >= 0) {
@@ -1874,7 +2060,8 @@ void RendererSceneCull::instance_geometry_set_material_override(RID p_instance, 
 	ERR_FAIL_NULL(instance);
 
 	if (instance->material_override != p_material) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, InstanceGIChange::SURFACE);
+		instance->invalidate_shadow_caster();
 	}
 	instance->material_override = p_material;
 	_instance_queue_update(instance, false, true);
@@ -1890,6 +2077,14 @@ void RendererSceneCull::instance_geometry_set_material_overlay(RID p_instance, R
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->scenario && instance->visible && instance->material_overlay != p_material &&
+			((instance->material_overlay.is_valid() && RSG::material_storage->material_affects_gi(instance->material_overlay)) ||
+					(p_material.is_valid() && RSG::material_storage->material_affects_gi(p_material)))) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
+	if (instance->material_overlay != p_material) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->material_overlay = p_material;
 	_instance_queue_update(instance, false, true);
 
@@ -1904,6 +2099,10 @@ void RendererSceneCull::instance_geometry_set_visibility_range(RID p_instance, f
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->visibility_range_begin != p_min || instance->visibility_range_end != p_max || instance->visibility_range_begin_margin != p_min_margin || instance->visibility_range_end_margin != p_max_margin || instance->visibility_range_fade_mode != p_fade_mode) {
+		invalidate_voxel_region(instance);
+		instance->invalidate_shadow_caster();
+	}
 	instance->visibility_range_begin = p_min;
 	instance->visibility_range_end = p_max;
 	instance->visibility_range_begin_margin = p_min_margin;
@@ -1926,6 +2125,10 @@ void RendererSceneCull::instance_set_visibility_parent(RID p_instance, RID p_par
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if ((instance->visibility_parent ? instance->visibility_parent->self : RID()) != p_parent_instance) {
+		invalidate_voxel_region(instance);
+		instance->invalidate_shadow_caster();
+	}
 	Instance *old_parent = instance->visibility_parent;
 	if (old_parent) {
 		old_parent->visibility_dependencies.erase(instance);
@@ -2077,6 +2280,9 @@ void RendererSceneCull::instance_geometry_set_lod_bias(RID p_instance, float p_l
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->lod_bias != p_lod_bias) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->lod_bias = p_lod_bias;
 
 	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
@@ -2091,7 +2297,10 @@ void RendererSceneCull::instance_geometry_set_shader_parameter(RID p_instance, c
 	ERR_FAIL_NULL(instance);
 
 	if (instance->instance_uniforms.get(p_parameter) != p_value) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		if (_instance_affects_gi(instance)) {
+			invalidate_instance_gi(instance, InstanceGIChange::PARAMETERS);
+		}
+		instance->invalidate_shadow_caster();
 	}
 	instance->instance_uniforms.set(instance->self, p_parameter, p_value);
 }
@@ -2285,6 +2494,17 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 		}
 	}
 
+	if (p_instance->base_type == RSE::INSTANCE_FOG_VOLUME && RSG::fog->fog_volume_is_local(p_instance->base)) {
+		auto &tree = p_instance->scenario->local_fog;
+		if (p_instance->indexer_id.is_valid()) {
+			tree.update(p_instance->indexer_id, bvh_aabb);
+		} else {
+			p_instance->indexer_id = tree.insert(bvh_aabb, p_instance);
+		}
+		p_instance->prev_transformed_aabb = p_instance->transformed_aabb;
+		return;
+	}
+
 	if (!p_instance->indexer_id.is_valid()) {
 		if ((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
 			p_instance->indexer_id = p_instance->scenario->indexers[Scenario::INDEXER_GEOMETRY].insert(bvh_aabb, p_instance);
@@ -2444,6 +2664,12 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 void RendererSceneCull::_unpair_instance(Instance *p_instance) {
 	if (!p_instance->indexer_id.is_valid()) {
 		return; //nothing to do
+	}
+
+	if (p_instance->array_index == -1 && p_instance->base_type == RSE::INSTANCE_FOG_VOLUME) {
+		p_instance->scenario->local_fog.remove(p_instance->indexer_id);
+		p_instance->indexer_id = DynamicBVH::ID();
+		return;
 	}
 
 	while (p_instance->pairs.first()) {
@@ -2672,6 +2898,8 @@ void RendererSceneCull::_update_instance_lightmap_captures(Instance *p_instance)
 }
 
 void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, bool p_near_first, const Vector2 *p_receiver_depths) {
+	// For later tight culling, the light culler needs to know the details of the directional light.
+	light_culler->prepare_directional_light_begin(p_instance, p_shadow_index);
 	InstanceLightData *light = static_cast<InstanceLightData *>(p_instance->base_data);
 
 	Transform3D light_transform = p_instance->transform;
@@ -2738,7 +2966,6 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 	}
 	// Project and cull the same receivers, including the transition strip.
 	RSG::light_storage->light_instance_set_directional_blend_override(light->instance, near_first_pair);
-	light_culler->prepare_directional_light(p_instance, p_shadow_index, distances, slice_starts);
 
 	const Size2i tile_extent = use_distribution ? RSG::light_storage->get_directional_light_shadow_extent(light->instance) : Size2i();
 	const real_t texture_size = use_distribution ? MIN(tile_extent.x, tile_extent.y) : RSG::light_storage->get_directional_light_shadow_size(light->instance);
@@ -2781,11 +3008,14 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			camera_matrix.set_perspective(fov, aspect, slice_near, distances[i + 1], true);
 		}
 
-		//obtain the frustum endpoints
+		Vector<Plane> receiver_frustum_planes = camera_matrix.get_projection_planes(p_cam_transform);
 
+		//obtain the frustum endpoints
 		Vector3 endpoints[8]; // frustum plane endpoints
 		bool res = camera_matrix.get_endpoints(p_cam_transform, endpoints);
 		ERR_CONTINUE(!res);
+
+		light_culler->prepare_directional_light_cascade(p_shadow_index, i, receiver_frustum_planes, endpoints);
 
 		// obtain the light frustum ranges (given endpoints)
 
@@ -2928,7 +3158,14 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		// a pre pass will need to be needed to determine the actual z-near to be used
 
+		// Quantize light-space Z bounds to a coarse grid so camera translation keeps the
+		// ortho depth plane and projection invariant across frames for scrolling shadow caches.
 		z_max = z_vec.dot(center) + radius + pancake_size;
+		{
+			const real_t z_quantum = MAX(radius * 0.5, real_t(4.0));
+			z_max = Math::ceil(z_max / z_quantum) * z_quantum;
+			z_min_cam = Math::floor(z_min_cam / z_quantum) * z_quantum;
+		}
 
 		{
 			Projection ortho_camera;
@@ -2957,13 +3194,49 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 	cull_shadow.ortho_fast_valid = (valid_cascades == splits && splits > 0);
 }
 
-bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers) {
+bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers, bool *r_animated_only) {
 	InstanceLightData *light = static_cast<InstanceLightData *>(p_instance->base_data);
 
 	Transform3D light_transform = p_instance->transform;
 	light_transform.orthonormalize(); //scale does not count on lights
 
 	bool animated_material_found = false;
+	bool any_dynamic_found = false;
+	if (r_animated_only) {
+		*r_animated_only = false;
+	}
+	const uint32_t start_shadow_idx = max_shadows_used;
+	const bool is_full_update = light->is_shadow_update_full();
+	LocalVector<RenderGeometryInstance *> dynamic_scratch;
+
+	auto append_shadow_casters = [&](RendererSceneRender::RenderShadowData &r_shadow_data) {
+		dynamic_scratch.clear();
+		for (int j = 0; j < (int)instance_shadow_cull_result.size(); j++) {
+			Instance *instance = instance_shadow_cull_result[j];
+			if (!instance->visible || !((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) || !static_cast<InstanceGeometryData *>(instance->base_data)->can_cast_shadows || !(p_visible_layers & instance->layer_mask & RSG::light_storage->light_get_shadow_caster_mask(p_instance->base))) {
+				continue;
+			}
+			InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
+			bool is_dynamic = geom->material_is_animated;
+			if (geom->material_is_animated) {
+				animated_material_found = true;
+			}
+			if (instance->mesh_instance.is_valid()) {
+				RSG::mesh_storage->mesh_instance_check_for_update(instance->mesh_instance);
+				is_dynamic = true;
+			}
+			if (is_dynamic) {
+				any_dynamic_found = true;
+				dynamic_scratch.push_back(geom->geometry_instance);
+			} else {
+				r_shadow_data.instances.push_back(geom->geometry_instance);
+			}
+		}
+		r_shadow_data.static_instance_count = uint32_t(r_shadow_data.instances.size());
+		for (uint32_t dj = 0; dj < dynamic_scratch.size(); dj++) {
+			r_shadow_data.instances.push_back(dynamic_scratch[dj]);
+		}
+	};
 
 	switch (RSG::light_storage->light_get_type(p_instance->base)) {
 		case RSE::LIGHT_DIRECTIONAL: {
@@ -3015,22 +3288,7 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 						light_culler->cull_regular_light(instance_shadow_cull_result);
 					}
 
-					for (int j = 0; j < (int)instance_shadow_cull_result.size(); j++) {
-						Instance *instance = instance_shadow_cull_result[j];
-						if (!instance->visible || !((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) || !static_cast<InstanceGeometryData *>(instance->base_data)->can_cast_shadows || !(p_visible_layers & instance->layer_mask & RSG::light_storage->light_get_shadow_caster_mask(p_instance->base))) {
-							continue;
-						} else {
-							if (static_cast<InstanceGeometryData *>(instance->base_data)->material_is_animated) {
-								animated_material_found = true;
-							}
-
-							if (instance->mesh_instance.is_valid()) {
-								RSG::mesh_storage->mesh_instance_check_for_update(instance->mesh_instance);
-							}
-						}
-
-						shadow_data.instances.push_back(static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance);
-					}
+					append_shadow_casters(shadow_data);
 
 					RSG::mesh_storage->update_mesh_instances();
 
@@ -3098,21 +3356,7 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 						light_culler->cull_regular_light(instance_shadow_cull_result);
 					}
 
-					for (int j = 0; j < (int)instance_shadow_cull_result.size(); j++) {
-						Instance *instance = instance_shadow_cull_result[j];
-						if (!instance->visible || !((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) || !static_cast<InstanceGeometryData *>(instance->base_data)->can_cast_shadows || !(p_visible_layers & instance->layer_mask & RSG::light_storage->light_get_shadow_caster_mask(p_instance->base))) {
-							continue;
-						} else {
-							if (static_cast<InstanceGeometryData *>(instance->base_data)->material_is_animated) {
-								animated_material_found = true;
-							}
-							if (instance->mesh_instance.is_valid()) {
-								RSG::mesh_storage->mesh_instance_check_for_update(instance->mesh_instance);
-							}
-						}
-
-						shadow_data.instances.push_back(static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance);
-					}
+					append_shadow_casters(shadow_data);
 
 					RSG::mesh_storage->update_mesh_instances();
 					RSG::light_storage->light_instance_set_shadow_transform(light->instance, cm, xform, radius, 0, i, 0);
@@ -3166,21 +3410,7 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 				light_culler->cull_regular_light(instance_shadow_cull_result);
 			}
 
-			for (int j = 0; j < (int)instance_shadow_cull_result.size(); j++) {
-				Instance *instance = instance_shadow_cull_result[j];
-				if (!instance->visible || !((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) || !static_cast<InstanceGeometryData *>(instance->base_data)->can_cast_shadows || !(p_visible_layers & instance->layer_mask & RSG::light_storage->light_get_shadow_caster_mask(p_instance->base))) {
-					continue;
-				} else {
-					if (static_cast<InstanceGeometryData *>(instance->base_data)->material_is_animated) {
-						animated_material_found = true;
-					}
-
-					if (instance->mesh_instance.is_valid()) {
-						RSG::mesh_storage->mesh_instance_check_for_update(instance->mesh_instance);
-					}
-				}
-				shadow_data.instances.push_back(static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance);
-			}
+			append_shadow_casters(shadow_data);
 
 			RSG::mesh_storage->update_mesh_instances();
 
@@ -3232,22 +3462,7 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 				light_culler->cull_regular_light(instance_shadow_cull_result);
 			}
 
-			for (int j = 0; j < (int)instance_shadow_cull_result.size(); j++) {
-				Instance *instance = instance_shadow_cull_result[j];
-				if (!instance->visible || !((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) || !static_cast<InstanceGeometryData *>(instance->base_data)->can_cast_shadows || !(p_visible_layers & instance->layer_mask & RSG::light_storage->light_get_shadow_caster_mask(p_instance->base))) {
-					continue;
-				} else {
-					if (static_cast<InstanceGeometryData *>(instance->base_data)->material_is_animated) {
-						animated_material_found = true;
-					}
-
-					if (instance->mesh_instance.is_valid()) {
-						RSG::mesh_storage->mesh_instance_check_for_update(instance->mesh_instance);
-					}
-				}
-
-				shadow_data.instances.push_back(static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance);
-			}
+			append_shadow_casters(shadow_data);
 
 			RSG::mesh_storage->update_mesh_instances();
 
@@ -3255,6 +3470,21 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 			shadow_data.light = light->instance;
 			shadow_data.pass = 0;
 		}
+	}
+
+	uint64_t cache_version = 0;
+	if (is_full_update && any_dynamic_found) {
+		cache_version = (light->get_static_shadow_version() * 0x9E3779B97F4A7C15ULL) ^ uint64_t(p_visible_layers);
+		if (cache_version == 0) {
+			cache_version = 1;
+		}
+	}
+	for (uint32_t si = start_shadow_idx; si < max_shadows_used; si++) {
+		render_shadow_data[si].static_version = cache_version;
+		render_shadow_data[si].has_dynamic_casters = any_dynamic_found;
+	}
+	if (r_animated_only) {
+		*r_animated_only = animated_material_found;
 	}
 
 	return animated_material_found;
@@ -3269,7 +3499,7 @@ static bool _is_frame_start_camera_disabled_by_env() {
 }
 #endif
 
-bool RendererSceneCull::build_viewport_camera_data(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, Size2 p_viewport_size, uint32_t p_jitter_phase_count, RendererSceneRender::CameraData &r_camera_data, uint64_t p_frame_number) const {
+bool RendererSceneCull::build_viewport_camera_data(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, Size2 p_viewport_size, uint32_t p_jitter_phase_count, RendererSceneRender::CameraData &r_camera_data, uint64_t p_frame_number, RID p_scenario) const {
 #ifndef _3D_DISABLED
 	const Camera *camera = camera_owner.get_or_null(p_camera);
 	if (!camera || p_viewport_size.width <= 0.0f || p_viewport_size.height <= 0.0f) {
@@ -3320,6 +3550,16 @@ bool RendererSceneCull::build_viewport_camera_data(const Ref<RenderSceneBuffers>
 					camera->znear,
 					camera->zfar,
 					camera->vaspect);
+			const Scenario *scenario = p_scenario.is_valid() ? scenario_owner.get_or_null(p_scenario) : nullptr;
+			RID attr_rid = camera->attributes.is_valid() ? camera->attributes : (scenario ? scenario->camera_attributes : RID());
+			const auto *ca = RSG::camera_attributes ? RSG::camera_attributes->get_camera_attributes(attr_rid) : nullptr;
+			if (ca && ca->diaphragm.dof_physical_mode && ca->diaphragm.focus_breathing > 1e-4f) {
+				const float f_m = ca->diaphragm.focal_length_mm * 0.001f;
+				const float s1 = MAX(ca->diaphragm.effective_focus_distance_m, 0.1f);
+				const float m_breath = CLAMP(1.0f + ca->diaphragm.focus_breathing * f_m / MAX(s1 - f_m, 0.05f), 1.0f, 1.5f);
+				projection.columns[0][0] *= m_breath;
+				projection.columns[1][1] *= m_breath;
+			}
 		} break;
 		case Camera::FRUSTUM: {
 			projection.set_frustum(
@@ -3407,11 +3647,13 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	ERR_FAIL_NULL(camera);
 
 	RendererSceneRender::CameraData camera_data;
+	camera_data.camera = p_camera;
+	camera_data.cut_revision = camera->cut_revision;
 
 	// Setup Camera(s)
 	if (p_xr_interface.is_null()) {
 		// Normal camera
-		(void)build_viewport_camera_data(p_render_buffers, p_camera, p_viewport_size, p_jitter_phase_count, camera_data);
+		(void)build_viewport_camera_data(p_render_buffers, p_camera, p_viewport_size, p_jitter_phase_count, camera_data, UINT64_MAX, p_scenario);
 #ifndef XR_DISABLED
 	} else {
 		Vector2 jitter;
@@ -4211,6 +4453,21 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	scene_cull_result.clear();
 
+	if (unified_lighting && !scenario->local_fog.is_empty()) {
+		Vector3 corners[8];
+		p_camera_data->main_projection.get_endpoints(p_camera_data->main_transform, corners);
+		auto collect = [&](void *p_leaf) {
+			const Instance *instance = static_cast<const Instance *>(p_leaf);
+			if ((instance->layer_mask & p_visible_layers) && InstanceBounds(instance->transformed_aabb).in_frustum(cull.frustum)) {
+				auto *fog = static_cast<const InstanceFogVolumeData *>(instance->base_data);
+				scene_cull_result.fog_volumes.push_back(fog->instance);
+				return scene_cull_result.fog_volumes.size() == 64;
+			}
+			return false;
+		};
+		scenario->local_fog.convex_query(planes.ptr(), planes.size(), corners, 8, collect);
+	}
+
 	{
 		uint64_t cull_from = 0;
 		uint64_t cull_to = scenario->instance_data.size();
@@ -4283,7 +4540,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 					continue;
 				}
 				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
+				render_shadow_data[max_shadows_used].scenario = p_scenario;
 				render_shadow_data[max_shadows_used].pass = j;
+				render_shadow_data[max_shadows_used].static_version = 0;
+				render_shadow_data[max_shadows_used].static_instance_count = UINT32_MAX;
+				render_shadow_data[max_shadows_used].has_dynamic_casters = false;
 				render_shadow_data[max_shadows_used].instances.merge_unordered(scene_cull_result.directional_shadows[i].cascade_geometry_instances[j]);
 				max_shadows_used++;
 			}
@@ -4301,6 +4562,23 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 			if (!RSG::light_storage->light_instance_is_shadow_visible_at_position(light->instance, camera_position)) {
 				continue;
+			}
+
+			// Only use camera-independent zeros here. Keep the pairings and leave a
+			// full update pending even if the atlas still owns a clean shadow.
+			if (unified_lighting && RSG::light_storage->light_has_zero_emission(ins->base)) {
+				bool skip = true;
+				for (const Instance *receiver : light->geometries) {
+					const InstanceGeometryData *geom = static_cast<const InstanceGeometryData *>(receiver->base_data);
+					if (!geom->geometry_instance->can_ignore_zero_emission_lights()) {
+						skip = false;
+						break;
+					}
+				}
+				if (skip) {
+					light->request_full_shadow_update();
+					continue;
+				}
 			}
 
 			float coverage = 0.f;
@@ -4429,8 +4707,13 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			if (redraw && max_shadows_used < MAX_UPDATE_SHADOWS) {
 				//must redraw!
 				RENDER_TIMESTAMP("> Render Light3D " + itos(i));
-				if (_light_instance_update_shadow(ins, p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect, p_shadow_atlas, scenario, p_screen_mesh_lod_threshold, p_visible_layers)) {
-					light->make_shadow_dirty();
+				bool animated_only = false;
+				if (_light_instance_update_shadow(ins, p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect, p_shadow_atlas, scenario, p_screen_mesh_lod_threshold, p_visible_layers, &animated_only)) {
+					if (animated_only) {
+						light->request_full_shadow_update();
+					} else {
+						light->make_shadow_dirty();
+					}
 				}
 				RENDER_TIMESTAMP("< Render Light3D " + itos(i));
 			} else {
@@ -4447,6 +4730,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		// Q: Should this whole block be skipped if we're rendering our reflection probe?
 
 		sdfgi_update_data.update_static = false;
+		sdfgi_update_data.scenario = p_scenario;
 
 		if (cull.sdfgi.region_count > 0) {
 			//update regions
@@ -5039,6 +5323,14 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 				}
 				is_animated = RSG::material_storage->material_is_animated(p_instance->material_override);
 				p_instance->instance_uniforms.materials_append(p_instance->material_override);
+
+				// Keep deletion notifications for hidden surface overrides. The instance
+				// can outlive their materials when the whole-mesh override is cleared.
+				for (const RID &surface_material : p_instance->materials.span()) {
+					if (surface_material.is_valid()) {
+						RSG::material_storage->material_update_dependency(surface_material, &p_instance->dependency_tracker);
+					}
+				}
 			} else {
 				if (p_instance->base_type == RSE::INSTANCE_MESH) {
 					RID mesh = p_instance->base;
@@ -5207,6 +5499,9 @@ void RendererSceneCull::update() {
 		Scenario *s = scenario_owner.get_or_null(rids[i]);
 		s->indexers[Scenario::INDEXER_GEOMETRY].optimize_incremental(indexer_update_iterations);
 		s->indexers[Scenario::INDEXER_VOLUMES].optimize_incremental(indexer_update_iterations);
+		if (!s->local_fog.is_empty()) {
+			s->local_fog.optimize_incremental(indexer_update_iterations);
+		}
 	}
 	scene_render->update();
 	update_dirty_instances();
@@ -5254,6 +5549,7 @@ bool RendererSceneCull::free(RID p_rid) {
 		Instance *instance = instance_owner.get_or_null(p_rid);
 
 		instance_geometry_set_lightmap(p_rid, RID(), Rect2(), 0);
+		// Detaching from the scenario also invalidates any cached caster.
 		instance_set_scenario(p_rid, RID());
 		instance_set_base(p_rid, RID());
 		instance_geometry_set_material_override(p_rid, RID());

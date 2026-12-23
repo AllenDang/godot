@@ -32,18 +32,29 @@
 
 #include "core/templates/paged_allocator.h"
 #include "servers/rendering/multi_uma_buffer.h"
-#include "servers/rendering/renderer_rd/ange_unified/ange_temporal_upscaler.h"
+#include "servers/rendering/renderer_rd/ange_unified/ange_gpu_driver_quirks.h"
 #include "servers/rendering/renderer_rd/ange_unified/ange_unified_types.h"
+#include "servers/rendering/renderer_rd/ange_unified/half_res_local_fog.h"
 #include "servers/rendering/renderer_rd/ange_unified/kulla_conty_lut.h"
+#include "servers/rendering/renderer_rd/ange_unified/near_volumetric_fog.h"
 #include "servers/rendering/renderer_rd/ange_unified/realtime_hybrid_gi.h"
 #include "servers/rendering/renderer_rd/ange_unified/scene_shader_ange_unified.h"
+#include "servers/rendering/renderer_rd/ange_unified/screen_volumetric_cloud.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_fft.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_projected_area.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_rt_reflections.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_textures_lut.h"
+#include "servers/rendering/renderer_rd/ange_unified/world_volumetric_shafts.h"
 #include "servers/rendering/renderer_rd/ange_unified/world_voxel_gi.h"
 #include "servers/rendering/renderer_rd/ange_unified/zbin_light_grid.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/environment/mobile_fog.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/directional_shadow_minmax.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/sdsm_reduce.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/shadow_minmax.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/tile_lighting_pass.glsl.gen.h"
+#include "servers/rendering/storage/water_budget_view.h"
 
 #define RB_SCOPE_ANGE_UNIFIED SNAME("ange_unified")
 
@@ -75,6 +86,7 @@ private:
 		RENDER_LIST_OPAQUE, // Subpass 0: 96-bit G-Buffer (Opaque & Cutout Foliage/Grass/RVT Terrain)
 		RENDER_LIST_CUSTOM_FORWARD, // Subpass 2: Forward Escape-Hatch (custom light() / toon / lightmap)
 		RENDER_LIST_ALPHA, // Subpass 2 (or post-backbuffer copy): Sorted Transparents
+		RENDER_LIST_ALPHA_AFTER_DOF, // Separate Translucency bucket (composited post-DoF / post-TSR)
 		RENDER_LIST_SECONDARY, // PVSC virtual shadow slices, RSM, local light shadows, material baking
 		RENDER_LIST_MAX
 	};
@@ -89,7 +101,7 @@ private:
 		TILE_AREA_TEXTURE = 1u << 1,
 		TILE_WORLD_REFLECTIONS = 1u << 2,
 		TILE_NATIVE_HEIGHT_FOG = 1u << 3,
-		TILE_SKIP_EMPTY_BLEND = 1u << 4,
+		TILE_DIRECTIONAL_LIGHT_SIZE = 1u << 4,
 		TILE_HAS_FOLIAGE = 1u << 5,
 		TILE_CONTACT_SHADOWS = 1u << 6,
 		TILE_CAPSULE_AO = 1u << 7,
@@ -103,14 +115,38 @@ private:
 		TILE_SCREEN_GI = 1u << 15,
 		TILE_SKY_CAPTURE_BLEND = 1u << 16,
 		TILE_NO_DEBUG_DISABLED = 1u << 17,
+		TILE_WORKING_ACESCG = 1u << 27,
+		TILE_OMNI_SHADOWS = 1u << 28,
+		TILE_SPOT_SHADOWS = 1u << 29,
+		TILE_CHECK_RECEIVER_MASK = 1u << 30,
+		TILE_DIR_SHADOW_MINMAX = 1u << 31,
+		TILE_CAMERA_WATER = 1u << 18,
+		TILE_WATER_RECEIVER = 1u << 19,
+		TILE_WATER_WAVE_FIELD = 1u << 20,
+		TILE_WATER_CAUSTIC_CHROMA = 1u << 21,
+		TILE_PUNCTUAL_SHADOWS = 1u << 22,
+		TILE_WATER_SHAFTS_PRECOMPUTED = 1u << 23,
+		TILE_CAMERA_WATER_SUBMERGED = 1u << 24,
+		TILE_ORTHO_CAMERA = 1u << 25,
+		TILE_FOG_DEBUG = 1u << 26,
 	};
 
 	struct TileLightFeatures {
 		uint32_t types = 0;
+		bool has_negative_light = false;
+		uint32_t visible_types = 0;
+		uint32_t tile_types = 0;
+		bool punctual_shadows = false;
+		bool directional_size = false;
 		bool projector = false;
 		bool area_shadows = false;
 		bool area_texture = false;
 		bool has_light_size = false;
+		bool has_directional_shadows = false;
+		bool has_local_light_size = false;
+		bool has_omni_shadows = false;
+		bool has_spot_shadows = false;
+		bool check_receiver_mask = false;
 	};
 
 	// Compile-time ShaderRD variant bits for tile_lighting_pass.glsl.
@@ -122,8 +158,33 @@ private:
 		TILE_SHADER_WORLD_REFLECTIONS = 1u << 2,
 		TILE_SHADER_EXTENDED_SHADING = 1u << 3,
 		TILE_SHADER_MULTIVIEW = 1u << 4,
-		TILE_SHADER_VARIANT_MAX = 1u << 5,
+		TILE_SHADER_COMPACT_NORMAL = 1u << 5,
+		TILE_SHADER_BASE_FIRST = 1u << 6,
+		TILE_SHADER_LOCAL_FIRST = TILE_SHADER_BASE_FIRST + 16,
+		TILE_SHADER_LOCAL_MRT_FIRST = TILE_SHADER_LOCAL_FIRST + 4,
+		TILE_SHADER_SHARP_FIRST = TILE_SHADER_LOCAL_MRT_FIRST + 4,
+		TILE_SHADER_SHARP_MRT_FIRST = TILE_SHADER_SHARP_FIRST + 4,
+		TILE_SHADER_INDIRECT_FIRST = TILE_SHADER_SHARP_MRT_FIRST + 4,
+		TILE_SHADER_DIR_FIRST = TILE_SHADER_INDIRECT_FIRST + 4,
+		TILE_SHADER_FOG = TILE_SHADER_DIR_FIRST + 2,
+		TILE_SHADER_VARIANT_MAX = TILE_SHADER_FOG + 1,
 	};
+
+	// Pack only the features compiled into each single-view draw.
+	static uint32_t _tile_base_variant(uint32_t p_features) {
+		const uint32_t bits = p_features & (TILE_SHADER_NATIVE_FOG | TILE_SHADER_WORLD_REFLECTIONS | TILE_SHADER_EXTENDED_SHADING);
+		return TILE_SHADER_BASE_FIRST + (bits >> 1) + ((p_features & TILE_SHADER_COMPACT_NORMAL) ? 8u : 0u);
+	}
+
+	static uint32_t _tile_local_variant(uint32_t p_features, bool p_has_compact_attachment) {
+		const uint32_t first = p_has_compact_attachment ? TILE_SHADER_LOCAL_MRT_FIRST : TILE_SHADER_LOCAL_FIRST;
+		return first + (p_features & TILE_SHADER_AREA_LIGHTS) + ((p_features & TILE_SHADER_EXTENDED_SHADING) ? 2u : 0u);
+	}
+
+	static uint32_t _tile_sharp_variant(uint32_t p_features, bool p_has_compact_attachment) {
+		const uint32_t first = p_has_compact_attachment ? TILE_SHADER_SHARP_MRT_FIRST : TILE_SHADER_SHARP_FIRST;
+		return first + ((p_features & TILE_SHADER_NATIVE_FOG) ? 1u : 0u) + ((p_features & TILE_SHADER_EXTENDED_SHADING) ? 2u : 0u);
+	}
 
 	struct TilePipelineKey {
 		RD::FramebufferFormatID fb_format = 0;
@@ -133,11 +194,14 @@ private:
 		uint32_t spec_packed_0 = 0;
 		uint32_t spec_packed_1 = 0;
 		float spec_packed_2 = 1.0f;
+		bool has_compact_attachment = false;
+		bool preserve_alpha = false;
 
 		bool operator==(const TilePipelineKey &p_other) const {
 			return fb_format == p_other.fb_format && subpass == p_other.subpass && variant == p_other.variant &&
 					view_features == p_other.view_features && spec_packed_0 == p_other.spec_packed_0 &&
-					spec_packed_1 == p_other.spec_packed_1 && spec_packed_2 == p_other.spec_packed_2;
+					spec_packed_1 == p_other.spec_packed_1 && spec_packed_2 == p_other.spec_packed_2 &&
+					has_compact_attachment == p_other.has_compact_attachment && preserve_alpha == p_other.preserve_alpha;
 		}
 
 		static uint32_t hash(const TilePipelineKey &p_key) {
@@ -148,19 +212,60 @@ private:
 			h = hash_murmur3_one_32(p_key.spec_packed_0, h);
 			h = hash_murmur3_one_32(p_key.spec_packed_1, h);
 			h = hash_murmur3_one_float(p_key.spec_packed_2, h);
+			h = hash_murmur3_one_32(p_key.has_compact_attachment, h);
+			h = hash_murmur3_one_32(p_key.preserve_alpha, h);
 			return hash_fmix32(h);
 		}
 	};
 	HashMap<TilePipelineKey, RID, TilePipelineKey> tile_lighting_pipelines;
 
 	KullaContyLut kulla_conty_lut;
+	RID water_absorption_lut;
+	WaterTexturesLut water_textures;
+	friend class WaterRTReflections;
+	WaterRTReflections water_rt;
+	RID current_water_caustics, current_water_height, current_water_shafts, current_water_wave;
 	ZBinLightGrid zbin_light_grid;
+	RID rsm_cloud_environment;
+	uint64_t rsm_cloud_generation = 0;
 	RealtimeHybridGI hybrid_gi;
+	NearVolumetricFog near_fog;
+	ScreenVolumetricCloud screen_cloud;
+	HalfResLocalFog local_fog;
+	WorldVolumetricShafts world_shafts;
+	AngeGpuDriverQuirks driver_quirks;
 	WorldVoxelGI world_voxels;
+	struct VoxelSurface {
+		uint64_t instance_revision;
+		uint64_t material_version;
+		uint32_t shader_generation;
+	};
+	LocalVector<VoxelSurface> voxel_surfaces;
+	uint64_t voxel_revision = 0;
+	bool voxel_surfaces_valid = false;
+	bool _update_voxel_surfaces(const PagedArray<RenderGeometryInstance *> &p_region);
 	float world_probe_gain = 0.0f;
-	AngeTemporalUpscaler temporal_upscaler;
+
 	RendererRD::AerialPerspective aerial_perspective;
 	RendererRD::MobileFog mobile_fog;
+
+	struct DirectionalShadowTiles {
+		DirectionalShadowMinmaxShaderRD shader;
+		RID version;
+		RID pipelines[2];
+		RID raw;
+		RID dilated;
+		RID fallback;
+		RID source_atlas;
+		Size2i size;
+		Size2i quadrant_tiles;
+		bool active = false;
+
+		RID texture_for(RID p_atlas) const {
+			return active && source_atlas.is_valid() && source_atlas == p_atlas ? dilated : fallback;
+		}
+	} shadow_tiles;
+	void _update_directional_shadow_tiles(const RenderDataRD *p_render_data, bool p_directional_reused);
 
 	SdsmReduceShaderRD sdsm_shader;
 	RID sdsm_version;
@@ -168,20 +273,26 @@ private:
 	RID unified_params_ubo;
 	ScreenGITextures current_screen_gi;
 	RID current_prev_depth_tex;
+	RID transparent_hiz;
+	WaterFFT water_fft;
+	WaterFFT::Textures water_maps;
 	AngeUnifiedParamsUBO active_ubo_cpu = {};
+	WaterProjectedArea water_area;
 
-	static constexpr uint32_t MAX_TILE_RECEIVER_MASKS = 8;
+	static constexpr uint32_t MAX_TILE_RECEIVER_MASKS = 4;
 	struct TileLightingPushConstant {
 		uint32_t probe_count = 0;
 		uint32_t receiver_masks[MAX_TILE_RECEIVER_MASKS] = {};
 	} tile_lighting_constants;
+	static_assert(sizeof(TileLightingPushConstant) == 20);
 	uint32_t receiver_mask_count = 0;
+	bool gbuffer_has_fractional_alpha = false;
 	uint8_t gbuffer_model_mask = SceneShaderAngeUnified::ShaderData::GBUF_MODEL_FOLIAGE |
 			SceneShaderAngeUnified::ShaderData::GBUF_MODEL_CLEARCOAT |
 			SceneShaderAngeUnified::ShaderData::GBUF_MODEL_CHARACTER;
 
 	bool disable_ubershaders = false;
-	bool enable_taau = false;
+	bool use_dual_src_tile_fog = false;
 
 	class RenderBufferDataAngeUnified : public RenderBufferCustomDataRD {
 		GDCLASS(RenderBufferDataAngeUnified, RenderBufferCustomDataRD);
@@ -195,12 +306,18 @@ private:
 		RID gbuf0; // RGBA8_UNORM: Albedo.rgb + Roughness
 		RID gbuf1; // RGB10A2_UNORM: OctNormal(10+10) + ParamB(10) + ShadingModel(2)
 		RID gbuf2; // RGBA8_UNORM: AO + ParamG + ParamB2 + Flags
-		RID gbuf_depth[2]; // Ping-pong R32_SFLOAT Reversed-Z depth (zero-copy prev_depth!)
-		RID raw_scene_color; // Jittered HDR scene target prior to TAAU resolve
+		RID gbuf_depth[2]; // R32F history when hardware depth cannot be an input attachment.
 
 		RID last_resolved_color;
 		RID last_resolved_depth;
 		ScreenGIHistory screen_history;
+		WaterReflectionBuffers water_reflections;
+		WaterCausticsCache water_caustics;
+		WaterBudgetView water_budget;
+		WaterBudgetGovernor draw_budget;
+		NearVolumetricFog::History fog_history;
+		ScreenVolumetricCloud::History cloud_history;
+		HalfResAirHistory local_history, shaft_history;
 
 		struct ShadowDistribution {
 			RID buffer;
@@ -217,11 +334,13 @@ private:
 			bool pending = false;
 			bool requested = false;
 		} sdsm;
-		Projection prev_view_proj;
+
+		uint32_t depth_ping_index = 0;
 		uint32_t curr_depth_ping = 0;
 		uint32_t last_valid_depth_ping = 0;
 		bool prev_frame_valid = false;
 		bool velocity_static_cleared = false;
+		RID cleared_reactive_mask;
 
 		struct MainFBCacheEntry {
 			RID fb;
@@ -230,9 +349,10 @@ private:
 			RID gbuf0_rid;
 			RID vis_tex;
 			RID vel_tex;
+			RID output;
 			uint32_t views = 0;
 		};
-		MainFBCacheEntry cached_main_fb[64];
+		MainFBCacheEntry cached_main_fb[128];
 
 		struct GBufferInputUsetEntry {
 			RID shader_rd;
@@ -240,30 +360,37 @@ private:
 			RID gbuf_depth_rid;
 			RID uset;
 		};
-		GBufferInputUsetEntry cached_gbuf_input_uset[2];
+		GBufferInputUsetEntry cached_gbuf_input_uset[2][5];
 
 		void clear_cached_handles() {
-			for (int i = 0; i < 64; i++) {
+			for (int i = 0; i < 128; i++) {
 				cached_main_fb[i] = MainFBCacheEntry();
 			}
 			for (int i = 0; i < 2; i++) {
-				cached_gbuf_input_uset[i] = GBufferInputUsetEntry();
+				for (int j = 0; j < 5; j++) {
+					cached_gbuf_input_uset[i][j] = GBufferInputUsetEntry();
+				}
 			}
 		}
 
 		void ensure_allocated(RD::DataFormat p_color_format);
-		RID ensure_raw_scene_color();
-		RID get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
-		RID get_single_forward_fb(bool p_use_raw_color, bool p_resolve_depth = false);
-		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
-		RID get_motion_vectors_fb();
+		void sync_depth_ping(uint32_t p_ping);
+		RID get_depth_ping(uint32_t p_ping) const;
+		RID tile_color;
+		RID compact_normal;
+		bool gbuf0_wide = false;
+		void set_normal_export(bool p_needed, bool p_wide_roughness = true);
+		RID get_main_multipass_fb(RID p_output, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false, bool p_water_input = false);
+		RID get_single_forward_fb(bool p_resolve_depth = false);
+		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd, uint32_t p_pass_slot = 0u);
+		RID get_motion_vectors_fb(bool p_depth = true);
 
 		virtual void free_data() override;
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override;
 	};
 
 	static void _receive_shadow_depths(const PackedByteArray &p_bytes, const Ref<RenderBufferDataAngeUnified> &p_data, uint64_t p_generation);
-	void _sample_shadow_depths(const Ref<RenderBufferDataAngeUnified> &p_data, uint64_t p_frame);
+	void _sample_shadow_depths(const Ref<RenderBufferDataAngeUnified> &p_data, const Projection &p_projection, uint64_t p_frame);
 	virtual Vector2 get_shadow_receiver_depths(const Ref<RenderSceneBuffers> &p_buffers, RID p_scenario, uint32_t p_layers, const CameraData &p_camera) override;
 
 	virtual void setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_render_buffers) override;
@@ -277,15 +404,25 @@ private:
 		PASS_MODE_GBUFFER,
 		PASS_MODE_COLOR,
 		PASS_MODE_COLOR_TRANSPARENT,
+		PASS_MODE_SEPARATE_TRANSLUCENCY,
+		PASS_MODE_REACTIVE_OPAQUE,
 		PASS_MODE_SHADOW,
 		PASS_MODE_SHADOW_DP,
 		PASS_MODE_DEPTH_MATERIAL,
+		PASS_MODE_COMPACT,
 		PASS_MODE_RSM,
 		PASS_MODE_VOXEL,
 		PASS_MODE_MOTION_VECTORS,
 	};
 
 	struct RenderElementInfo;
+
+	struct WaterDraw {
+		uint32_t index;
+		Rect2 projected;
+		bool has_local_lights;
+		bool skip_grid;
+	};
 
 	struct RenderListParameters {
 		GeometryInstanceSurfaceDataCache **elements = nullptr;
@@ -298,6 +435,7 @@ private:
 		bool force_wireframe = false;
 		Vector2 uv_offset;
 		SceneShaderAngeUnified::ShaderSpecialization base_specialization;
+		uint32_t forward_features = 0;
 		float lod_distance_multiplier = 0.0f;
 		float screen_mesh_lod_threshold = 0.0f;
 		RD::FramebufferFormatID framebuffer_format = 0;
@@ -305,8 +443,23 @@ private:
 		uint32_t subpass = 0;
 		bool use_material_feedback = false;
 		bool dynamic_motion_only = false;
+		bool alpha_motion_only = false;
 		bool allow_reflection_probes = true;
+		uint32_t water_quality = 0;
+		bool water_input = false;
+		bool water_early_z = false;
+		bool water_subpass_early_z = false;
+		SceneShaderAngeUnified::ShaderVersion water_prepass_version = SceneShaderAngeUnified::SHADER_VERSION_MAX;
+		bool water_underside = false;
+		bool water_depth_write = false;
+		const TileLightFeatures *water_zbin = nullptr;
+		const WaterDraw *water_draws = nullptr;
+		bool lake_ppr = false;
+		RD::FramebufferFormatID fused_format = 0;
+		int fused_subpass = -1;
 		bool defer_opaque_fog = false;
+		bool write_reactive = false;
+		bool incomplete_shadow = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, RID p_render_pass_uniform_set, SceneShaderAngeUnified::ShaderSpecialization p_base_specialization, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -328,12 +481,64 @@ private:
 
 	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D());
 	void _render_shadow_begin();
-	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), bool p_is_directional = false, int32_t p_cascade_index = 0, PassMode p_override_mode = PASS_MODE_SHADOW);
+	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), bool p_is_directional = false, int32_t p_cascade_index = 0, PassMode p_override_mode = PASS_MODE_SHADOW, float p_split_far = 0.0f);
 	void _render_shadow_process();
-	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true);
+	bool _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true, uint32_t p_directional_count = 0, bool p_partial_directional = false, bool p_stamp_timestamps = true, bool p_stamp_dir_timestamp = true);
 
-	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction);
-	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection);
+	// The directional texture is shared by all views. Only retain one complete
+	// single-light layout. Other writers invalidate it before drawing.
+	struct DirectionalCascadeCache {
+		struct Caster {
+			const RenderGeometryInstance *instance = nullptr;
+			uint64_t revision = 0;
+			float lod_bias = 0;
+		};
+		struct Cascade {
+			bool valid = false;
+			Rect2i rect;
+			Projection projection;
+			Transform3D transform;
+			LocalVector<Caster> casters;
+		} cascades[4];
+
+		RID atlas;
+		RID light;
+		RID scenario;
+		RID environment;
+		ObjectID buffers;
+		RID camera;
+		Transform3D camera_transform;
+		Projection camera_projection;
+		uint32_t layers = 0;
+		uint32_t count = 0;
+		uint64_t epoch = 0;
+		uint64_t light_version = 0;
+		float lod_threshold = 0;
+		bool far_leaf_cutout = false;
+
+		void invalidate() {
+			for (Cascade &cascade : cascades) {
+				cascade.valid = false;
+			}
+		}
+	} directional_cache;
+
+	struct ShadowMinmax {
+		ShadowMinmaxShaderRD shader;
+		RID version;
+		RID pipeline;
+		RID atlas;
+		int size = 0;
+		RID texture;
+		RID uniform_set;
+		RID tiles_8;
+		bool valid = false;
+	} shadow_minmax;
+
+	void _update_shadow_minmax(bool p_needed, bool p_draw_directional);
+	uint32_t _prepare_directional_shadow_cache(const RenderDataRD *p_render_data, bool p_far_leaf_cutout);
+	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction, bool p_tile_pcss = false);
+	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection, bool p_water, bool p_has_water, bool p_time_water);
 	RID _get_tile_lighting_shader(uint32_t p_variant);
 	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key, RID p_shader_rid);
 	RID _get_tile_base_uniform_set(uint32_t p_variant, RID p_tile_shader_rd);
@@ -344,6 +549,8 @@ private:
 	struct RenderPassUsetKey {
 		RID shader_rd;
 		RID ap_tex[2];
+		RID cloud_plate, near_volume, near_shafts;
+		WaterFFT::Textures water;
 		RID scene_ubo;
 		RID inst_buf;
 		RID rad;
@@ -351,8 +558,11 @@ private:
 		RID ref_tex;
 		RID sh_tex;
 		RID dsh_tex;
+		RID dsh_minmax;
+		RID dsh_tiles;
 		RID lightmaps[MAX_LIGHTMAPS * 2];
 		RID dtex;
+		RID normal_roughness;
 		RID ctex;
 		RID decal_sampler;
 		RID proj_sampler;
@@ -370,6 +580,9 @@ private:
 		RID voxel_geom;
 		RID voxel_params;
 		RID screen_rad;
+		RID pre_exposure;
+		RID water_depth, water_hiz, water_radiance, water_input, lake_reflection, water_dispatch;
+		RID water_reflection_resolved, water_caustics_map, water_height_grid, water_shafts, water_scene_color_full, water_wave_field, water_reflection_guide;
 	};
 	static constexpr uint32_t RP_USET_MEMO_BUCKETS = 32;
 	struct RenderPassUsetMemoEntry {
@@ -396,9 +609,11 @@ private:
 	void _update_render_base_uniform_set();
 
 	void _fill_instance_data(RenderListType p_render_list, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true, bool p_gbuffer_only = false);
+	static bool _is_moving_instance(const GeometryInstanceSurfaceDataCache *p_surface);
+	Rect2i _separate_translucency_rect(const RenderSceneDataRD &p_scene, Size2i p_size) const;
 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false, bool p_defer_fog = false);
 
-	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false);
+	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false, RID p_radiance = RID());
 	void _setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform);
 
 	RID render_base_uniform_set;
@@ -431,6 +646,8 @@ private:
 			PushConstantUbershader ubershader;
 		};
 
+		static_assert(sizeof(PushConstant) == 32 && offsetof(PushConstant, ubershader) == 16);
+
 		struct InstanceData {
 			float transform[12];
 			float compressed_aabb_position[4];
@@ -448,7 +665,8 @@ private:
 			uint32_t spot_lights[2];
 			uint32_t area_lights[2];
 			uint32_t decals[2];
-			uint32_t padding[2];
+			float material_reactive;
+			uint32_t padding;
 #ifdef REAL_T_IS_DOUBLE
 			float model_precision[4];
 			float prev_model_precision[4];
@@ -491,6 +709,7 @@ private:
 			}
 		};
 
+		static_assert(offsetof(InstanceData, material_reactive) == 216);
 		static_assert(std::is_trivially_destructible_v<InstanceData>);
 		static_assert(std::is_trivially_constructible_v<InstanceData>);
 
@@ -498,6 +717,7 @@ private:
 			MultiUmaBuffer<1u>("ANGE_RENDER_LIST_OPAQUE"),
 			MultiUmaBuffer<1u>("ANGE_RENDER_LIST_CUSTOM_FORWARD"),
 			MultiUmaBuffer<1u>("ANGE_RENDER_LIST_ALPHA"),
+			MultiUmaBuffer<1u>("ANGE_RENDER_LIST_ALPHA_AFTER_DOF"),
 			MultiUmaBuffer<1u>("ANGE_RENDER_LIST_SECONDARY")
 		};
 		InstanceData *curr_gpu_ptr[RENDER_LIST_MAX] = {};
@@ -515,10 +735,23 @@ private:
 
 		bool used_screen_texture = false;
 		bool used_depth_texture = false;
+		bool need_normal_roughness = false;
+		bool used_linear_hiz = false;
+		bool used_lake = false;
+		AABB lake_bounds;
+		AABB lake_cull_aabb;
+		bool lake_cull_safe = true;
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
+		bool has_alpha_stencil = false;
+		bool has_sep_trans_stencil = false;
 		bool has_dynamic_opaque_motion = false;
+		bool has_moving_alpha_motion = false;
+		bool has_static_alpha_motion = false;
+		bool has_reactive_opaque = false;
+		bool has_depth_writing_custom_forward = false;
 		bool has_depth_writing_alpha = false;
+		bool has_custom_gbuffer_depth = false;
 
 		struct ShadowPass {
 			uint32_t element_from = 0;
@@ -533,12 +766,18 @@ private:
 
 			RID framebuffer;
 			Rect2i rect;
+			Rect2i scissor_rect;
+			Rect2i dp_render_area;
 			bool clear_depth = true;
 			bool is_directional = false;
+			RID light;
+			uint64_t light_version = 0;
+			bool pancake = false;
 			int32_t cascade_index = 0;
 			Projection projection;
 			Transform3D transform;
 			float zfar = 0.0f;
+			float split_far = 0.0f;
 		};
 
 		LocalVector<ShadowPass> shadow_passes;
@@ -546,11 +785,64 @@ private:
 		void grow_instance_buffer(RenderListType p_render_list, uint32_t p_req_element_count, bool p_append);
 	} scene_state;
 
+	// The directional atlas is shared across views. Only its last complete
+	// contents can be reused, and only for the identical ordered draw list.
+	struct DirectionalShadowCache {
+		struct Flora {
+			uint64_t shadow_key = 0;
+			uint64_t rb_id = 0;
+			ObjectID callback_id;
+			StringName method;
+			bool has_shadow = false;
+			bool accepts_cutout = false;
+
+			bool operator==(const Flora &p_other) const {
+				return has_shadow == p_other.has_shadow && shadow_key == p_other.shadow_key && rb_id == p_other.rb_id &&
+						callback_id == p_other.callback_id && method == p_other.method && accepts_cutout == p_other.accepts_cutout;
+			}
+		} flora;
+		struct Caster {
+			RID vertices;
+			RID shadow_vertices;
+			const void *surface;
+			RID shader_version;
+			RID material;
+			RID material_uniform_set;
+			uint64_t code_revision;
+			uint64_t param_revision;
+			Transform3D transform;
+			uint32_t lod;
+			bool double_sided;
+			bool mirror;
+			bool non_uniform_scale;
+			bool shared;
+
+			bool operator==(const Caster &p_other) const {
+				return vertices == p_other.vertices && shadow_vertices == p_other.shadow_vertices && surface == p_other.surface &&
+						shader_version == p_other.shader_version && code_revision == p_other.code_revision && shared == p_other.shared &&
+						material == p_other.material && material_uniform_set == p_other.material_uniform_set && param_revision == p_other.param_revision &&
+						transform == p_other.transform && lod == p_other.lod && double_sided == p_other.double_sided &&
+						mirror == p_other.mirror && non_uniform_scale == p_other.non_uniform_scale;
+			}
+		};
+		LocalVector<SceneState::ShadowPass> cascades;
+		LocalVector<Caster> casters;
+		RendererRD::MaterialStorage::Samplers samplers;
+		RID atlas;
+		Size2i size;
+		uint64_t epoch = 0;
+		uint64_t frame = 0;
+		bool far_leaf_cutout = false;
+		bool valid = false;
+	} directional_shadow_cache;
+	bool _reuse_directional_shadow_atlas(uint32_t p_end, RID p_atlas, Size2i p_size, bool p_far_leaf_cutout, const DirectionalShadowCache::Flora &p_flora);
+
 	struct RenderList {
 		LocalVector<GeometryInstanceSurfaceDataCache *> elements;
 		LocalVector<RenderElementInfo> element_info;
 
 		struct SortKeyEntry {
+			uint32_t bucket_key;
 			uint64_t sort_key2;
 			uint64_t sort_key1;
 			GeometryInstanceSurfaceDataCache *surf;
@@ -558,6 +850,9 @@ private:
 
 		struct SortKeyEntryComparator {
 			_FORCE_INLINE_ bool operator()(const SortKeyEntry &A, const SortKeyEntry &B) const {
+				if (A.bucket_key != B.bucket_key) {
+					return A.bucket_key < B.bucket_key;
+				}
 				return (A.sort_key2 == B.sort_key2) ? (A.sort_key1 < B.sort_key1) : (A.sort_key2 < B.sort_key2);
 			}
 		};
@@ -573,6 +868,9 @@ private:
 			sort_by_key_range(0u, elements.size());
 		}
 
+		void sort_gbuffer_solid_first();
+		void sort_shadow_range(uint32_t p_from, uint32_t p_size);
+
 		void sort_by_key_range(uint32_t p_from, uint32_t p_size) {
 			if (p_size <= 1u) {
 				return;
@@ -582,7 +880,7 @@ private:
 			SortKeyEntry *entries = sort_scratch.ptr();
 			for (uint32_t i = 0u; i < p_size; i++) {
 				GeometryInstanceSurfaceDataCache *s = elems[i];
-				entries[i] = { s->sort.sort_key2, s->sort.sort_key1, s };
+				entries[i] = { 0u, s->sort.sort_key2, s->sort.sort_key1, s };
 			}
 			SortArray<SortKeyEntry, SortKeyEntryComparator> sorter;
 			sorter.sort(entries, p_size);
@@ -612,7 +910,11 @@ private:
 			struct {
 				uint32_t lod_index : 8;
 				uint32_t uses_lightmap : 1;
-				uint32_t reserved : 23;
+				uint32_t omni_lights : 2;
+				uint32_t spot_lights : 2;
+				uint32_t area_lights : 2;
+				uint32_t has_local_lights : 1;
+				uint32_t reserved : 16;
 			};
 			uint32_t value;
 		};
@@ -630,6 +932,10 @@ private:
 
 	uint64_t caster_visit_counter = 1;
 	LocalVector<ZBinLightGrid::LightEntry> scratch_zbin_entries;
+	Transform3D zbin_view;
+	real_t _max_opaque_distance(const Vector3 &p_eye, real_t p_limit) const;
+	void _group_water_draws(LocalVector<WaterDraw> &r_draws, const RenderListParameters &p_params, Size2i p_size) const;
+	bool _water_has_local_lights(const GeometryInstanceSurfaceDataCache *p_surface, const RenderListParameters *p_params) const;
 	PagedArrayPool<RenderGeometryInstance *> scratch_page_pool;
 
 protected:
@@ -690,6 +996,8 @@ protected:
 			FLAG_USES_DOUBLE_SIDED_SHADOWS = 32768,
 			FLAG_USES_PARTICLE_TRAILS = 65536,
 			FLAG_USES_STENCIL = 131072,
+			FLAG_USES_LATE_ZS = 262144,
+			FLAG_USES_LINEAR_HIZ = 524288,
 		};
 
 		union {
@@ -743,6 +1051,7 @@ protected:
 			RID pipeline;
 			bool valid = false;
 		};
+		mutable uint32_t fused_hash = 0, fused_generation = UINT32_MAX;
 		mutable PsoCache pso_cache[2]; // 0 = main pass, 1 = shadow pass (specialized PSOs only)
 
 		GeometryInstanceSurfaceDataCache *next = nullptr;
@@ -765,12 +1074,14 @@ protected:
 		uint32_t instance_count = 0;
 		uint32_t trail_steps = 1;
 
+		uint64_t shadow_revision = 0;
 		uint64_t prev_transform_change_frame = UINT_MAX;
-		bool prev_transform_dirty = true;
+		bool prev_transform_dirty = false;
 		Transform3D prev_transform;
 		float transform_3x4[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
 		float prev_transform_3x4[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
 		uint64_t pvsc_visit_tag = 0;
+		uint64_t voxel_revision = 0;
 
 		uint32_t gi_offset_cache = 0;
 		RID lightmap_instance;
@@ -796,11 +1107,14 @@ protected:
 				dirty_list_element(this) {}
 
 		virtual void _mark_dirty() override;
+		virtual bool may_contribute_to_rsm() const override;
+		virtual bool may_contribute_to_voxel() const override;
 
 		virtual void set_transform(const Transform3D &p_transform, const AABB &p_aabb, const AABB &p_transformed_aabb) override;
 		virtual void set_use_lightmap(RID p_lightmap_instance, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice_index) override;
 		virtual void set_lightmap_capture(const Color *p_sh9) override;
 
+		virtual bool can_ignore_zero_emission_lights() const override;
 		virtual void clear_light_instances() override;
 		virtual void pair_light_instance(const RID p_light_instance, RSE::LightType light_type, uint32_t placement_idx) override;
 		virtual void pair_reflection_probe_instances(const RID *p_reflection_probe_instances, uint32_t p_reflection_probe_instance_count) override;
@@ -828,6 +1142,7 @@ protected:
 			LocalVector<uint64_t> last_pass;
 		};
 
+		uint64_t light_pass = 0;
 		ForwardIDAllocator forward_id_allocators[RendererRD::FORWARD_ID_MAX];
 
 		virtual RendererRD::ForwardID allocate_forward_id(RendererRD::ForwardIDType p_type) override;
@@ -838,7 +1153,7 @@ protected:
 
 	ForwardIDStorageUnified *forward_id_storage_unified = nullptr;
 
-	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance, uint64_t p_current_frame, bool p_gbuffer_only = false);
+	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceSurfaceDataCache *p_surface, RenderElementInfo &r_info, uint64_t p_current_frame, bool p_gbuffer_only = false);
 
 	virtual RendererRD::ForwardIDStorage *create_forward_id_storage() override {
 		forward_id_storage_unified = memnew(ForwardIDStorageUnified);
@@ -854,6 +1169,7 @@ protected:
 	};
 
 public:
+	RID fog_terrain_texture(const RenderSceneBuffersRD *p_buffers) const;
 	static RenderAngeUnified *get_singleton() { return singleton; }
 
 	virtual RID reflection_probe_create_framebuffer(RID p_color, RID p_depth) override;

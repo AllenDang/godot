@@ -319,6 +319,9 @@ public:
 	enum ColorSpace {
 		COLOR_SPACE_REC709_LINEAR,
 		COLOR_SPACE_REC709_NONLINEAR_SRGB,
+		COLOR_SPACE_DISPLAY_P3_SRGB,
+		COLOR_SPACE_DISPLAY_P3_LINEAR,
+		COLOR_SPACE_REC2020_PQ,
 		COLOR_SPACE_MAX,
 	};
 
@@ -1042,6 +1045,8 @@ public:
 		SUPPORTS_HDR_OUTPUT,
 		SUPPORTS_RASTERIZATION_RATE_MAP,
 		SUPPORTS_GPU_MAPPABLE_BUFFER,
+		SUPPORTS_DEPTH_INPUT_ATTACHMENT,
+		SUPPORTS_DUAL_SRC_BLEND,
 	};
 
 	enum SubgroupOperations {
@@ -1058,8 +1063,10 @@ public:
 	// Driver workarounds that require higher level code and cannot be solely implemented in RenderingDeviceDriver.
 	struct DriverWorkarounds {
 		bool avoid_compute_after_draw = false;
+		bool avoid_draw_after_compute = false;
 		bool dont_print_on_render_pipeline_creation_failure = false;
 		bool disable_ubershaders = false;
+		bool avoid_store_op_dont_care_in_draw_list_with_no_bound_pipeline = false;
 		uint32_t max_barriers_per_command_buffer = 0;
 		uint32_t max_dispatches_per_command_buffer = 0;
 		bool split_compute_before_graphics = false;
@@ -1077,6 +1084,10 @@ protected:
 
 	static const char *const FORMAT_NAMES[DATA_FORMAT_MAX];
 
+public:
+	static const char *get_data_format_name(DataFormat p_format) { return FORMAT_NAMES[p_format]; }
+
+protected:
 	/*****************/
 	/**** TEXTURE ****/
 	/*****************/
@@ -1087,7 +1098,6 @@ protected:
 
 	static void get_compressed_image_format_block_dimensions(DataFormat p_format, uint32_t &r_w, uint32_t &r_h);
 	uint32_t get_compressed_image_format_block_byte_size(DataFormat p_format) const;
-	static uint32_t get_compressed_image_format_pixel_rshift(DataFormat p_format);
 	static uint32_t get_compressed_image_format_pixels_shifted(DataFormat p_format, uint32_t p_pixels);
 	static uint32_t get_image_format_required_size(DataFormat p_format, uint32_t p_width, uint32_t p_height, uint32_t p_depth, uint32_t p_mipmaps, uint32_t *r_blockw = nullptr, uint32_t *r_blockh = nullptr, uint32_t *r_depth = nullptr);
 	static uint32_t get_image_required_mipmaps(uint32_t p_width, uint32_t p_height, uint32_t p_depth);

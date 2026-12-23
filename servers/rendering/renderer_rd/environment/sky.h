@@ -39,6 +39,7 @@
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/shader_compiler.h"
+#include "servers/rendering/storage/water_view_medium.h"
 
 // Forward declare RendererSceneRenderRD so we can pass it into some of our methods, these classes are pretty tightly bound
 class RendererSceneRenderRD;
@@ -104,8 +105,10 @@ private:
 		float border_size[2]; // 8 - 88
 		float luminance_multiplier; // 4 - 92
 		float brightness_multiplier; // 4 - 96
-		// 128 is the max size of a push constant. We can replace "pad" but we can't add any more.
+		float flat_background[4]; // Linear RGB; w selects opaque (1) or transparent (-1).
 	};
+
+	static_assert(sizeof(SkyPushConstant) == 112);
 
 	struct SkyShaderData : public RendererRD::MaterialStorage::ShaderData {
 		bool valid = false;
@@ -135,11 +138,12 @@ private:
 		virtual ~SkyShaderData();
 	};
 
-	void _render_sky(RD::DrawListID p_list, float p_time, RID p_fb, PipelineCacheRD *p_pipeline, RID p_uniform_set, RID p_texture_set, const Projection &p_projection, const Basis &p_orientation, const Vector3 &p_position, float p_luminance_multiplier, float p_brightness_modifier, float p_border_size = 0.0, RID p_scene_uniform_set = RID());
+	void _render_sky(RD::DrawListID p_list, float p_time, RID p_fb, PipelineCacheRD *p_pipeline, RID p_uniform_set, RID p_texture_set, const Projection &p_projection, const Basis &p_orientation, const Vector3 &p_position, float p_luminance_multiplier, float p_brightness_modifier, float p_border_size = 0.0, uint32_t p_water_features = 0, RID p_scene_uniform_set = RID(), const Color *p_flat_background = nullptr);
 
 public:
 	PhysicalSkyView physical_sky_view;
 	struct SkySceneState {
+		RID water_shafts, water_caustics;
 		struct UBO {
 			float combined_reprojection[RendererSceneRender::MAX_RENDER_VIEWS][16]; // 2 x 64 - 128
 			float view_inv_projections[RendererSceneRender::MAX_RENDER_VIEWS][16]; // 2 x 64 - 256
@@ -161,7 +165,7 @@ public:
 			float z_far; // 4 - 340
 			uint32_t directional_light_count; // 4 - 344
 			uint32_t fog_use_legacy_blending; // 4 - 348
-			uint32_t pad1; // 4 - 352
+			uint32_t sky_flags; // 4 - 352
 			RendererEnvironmentStorage::HeightFogData height_fog;
 			float height_fog_world_from_view[16];
 			float height_fog_sky_orientation[16]; // artwork direction -> physical world ray in capture
@@ -169,13 +173,25 @@ public:
 			float height_fog_capture_next_xform[12];
 			float height_fog_inv_projection[16];
 			float height_fog_view[4]; // orthographic, capture view, complete source, exposure
+			WaterViewMedium water_view;
 			float height_fog_capture[4]; // managed, shared blend, old complete, roughness layers
 			float height_fog_fallback[4];
-			float height_fog_radiance[4]; // border, reserved
-			float physical_sky_view[4]; // active, ready, capture altitude km, reserved
+			float height_fog_radiance[4]; // border, near fog mode, far distance, slice count
+			float cirrus_drift[4];
+			float physical_sky_view[4]; // active, ready, capture altitude km, storm intensity
+			float solar_direction[4];
+			float solar_corona[4];
+			float aurora_strength;
+			float rainbow_sun_scale;
+			float cloud_base_m;
+			uint32_t dynamic_clouds;
 		};
 
+		static_assert(offsetof(UBO, height_fog) == 352);
+		static_assert(offsetof(UBO, dynamic_clouds) == 1132);
+		static_assert(sizeof(UBO) == 1136);
 		UBO ubo;
+		uint32_t water_features(bool p_background) const;
 		RID physical_sky_view_texture;
 
 		uint32_t view_count = 1;
@@ -195,11 +211,7 @@ public:
 		RID fog_shader;
 		RID fog_material;
 
-		// These are lazily initialized, use "get_fog_only_texture_uniform_set" instead.
-		RID fog_only_texture_uniform_set;
-		RID fog_only_texture_multiview_uniform_set;
-
-		RID get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview);
+		RID get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview, const Ref<RenderSceneBuffersRD> &rb);
 	} sky_scene_state;
 
 	struct ReflectionData {
@@ -272,6 +284,7 @@ private:
 
 public:
 	struct CaptureInput {
+		uint64_t cloud_generation = 0;
 		RID material;
 		int64_t generation = 0;
 		Vector3 origin;
@@ -283,6 +296,8 @@ public:
 		SkySceneState::UBO scene_ubo = {};
 	};
 	struct Sky {
+		RID cloud_environment;
+		uint64_t cloud_generation = 0;
 		static inline const int REAL_TIME_SIZE = 256;
 		static inline const int REAL_TIME_ROUGHNESS_LAYERS = 7;
 
@@ -296,6 +311,7 @@ public:
 		RID capture_scene_set;
 		int capture_phase = 0;
 		int capture_filter = 1;
+		uint64_t published_cloud_generation = 0;
 		int64_t published_generation = 0;
 		Vector3 published_origin;
 		Basis published_fog_orientation;
@@ -361,6 +377,7 @@ public:
 
 	uint32_t sky_ggx_samples_quality;
 	bool sky_use_octmap_array;
+	bool compiling_clear_color_sky = false;
 
 	Sky *dirty_sky_list = nullptr;
 	mutable RID_Owner<Sky, true> sky_owner;
@@ -390,10 +407,10 @@ public:
 	LocalVector<RID> capture_queue;
 	uint32_t capture_cursor = 0;
 	uint64_t last_capture_frame = UINT64_MAX;
-	void setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size);
+	void setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size, bool p_screen_clouds = false);
 	void update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, const Vector3 &p_global_pos, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
 	void update_res_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
-	void draw_sky(RD::DrawListID p_draw_list, Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, RID p_fb, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
+	void draw_sky(RD::DrawListID p_draw_list, Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, RID p_fb, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0, const Color *p_flat_background = nullptr);
 	void warm_fog_only_pipeline(RD::FramebufferFormatID p_fb_format, uint32_t p_subpass, bool p_is_multiview = false);
 
 	void invalidate_sky(Sky *p_sky);

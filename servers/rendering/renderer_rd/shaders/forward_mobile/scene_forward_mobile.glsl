@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  scene_forward_mobile.glsl                                             */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #[vertex]
 
 #version 450
@@ -180,6 +210,8 @@ layout(location = 14) out vec2 point_coord_interp;
 
 invariant gl_Position;
 
+float scene_time;
+
 #GLOBALS
 
 #define scene_data scene_data_block.data
@@ -305,7 +337,9 @@ void vertex_shader(in vec3 vertex,
 		in mat3x4 in_inv_view_matrix,
 		in vec2 viewport_size,
 		in uint scene_directional_light_count,
+		in float p_scene_time,
 		out vec4 screen_position_output) {
+	scene_time = p_scene_time;
 	vec4 instance_custom = vec4(0.0);
 #if defined(COLOR_USED)
 	vec4 color_highp = color_attrib;
@@ -338,8 +372,8 @@ void vertex_shader(in vec3 vertex,
 	mat3 model_normal_matrix = instance192_record.normal;
 	mat4 instance192_inverse_model_matrix = instance192_record.inverse_model;
 	// Horizon 2 [B-091]: Quadratic GPU fillrate clamp driven by CommercialBudgetOrchestrator
-	// effective_size_scale (encoded in instances.data[instance_index].padding.x; 0u = 1.0x bypass).
-	uint external_size_bits = instances.data[instance_index].padding.x;
+	// effective_size_scale (encoded in instances.data[instance_index].padding; 0u = 1.0x bypass).
+	uint external_size_bits = instances.data[instance_index].padding;
 	if (external_size_bits != 0u) {
 		float ext_scale = clamp(uintBitsToFloat(external_size_bits), 0.25, 1.0);
 		model_matrix[0].xyz *= ext_scale;
@@ -490,14 +524,14 @@ void vertex_shader(in vec3 vertex,
 	vertex = (model_matrix * vec4(vertex, 1.0)).xyz;
 
 #ifdef NORMAL_USED
+	// For correct non-uniform scale handling, normal has to be transformed by normal matrix, but tangent vectors need to use model matrix as is
 	normal_highp = model_normal_matrix * normal_highp;
 #endif
 
 #if defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
-
-	tangent_highp = model_normal_matrix * tangent_highp;
-	binormal_highp = model_normal_matrix * binormal_highp;
-
+	// For non-uniform scale, this produces non-orthogonal TBNs; ideally binormal should be reconstructed in fragment shader with cross
+	tangent_highp = mat3(model_matrix) * tangent_highp;
+	binormal_highp = mat3(model_matrix) * binormal_highp;
 #endif
 #endif
 
@@ -573,13 +607,14 @@ void vertex_shader(in vec3 vertex,
 	vertex = (modelview * vec4(vertex, 1.0)).xyz;
 
 #ifdef NORMAL_USED
+	// For correct non-uniform scale handling, normal has to be transformed by normal matrix, but tangent vectors need to use model matrix as is
 	normal_highp = modelview_normal * normal_highp;
 #endif
 
 #if defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
-
-	binormal_highp = modelview_normal * binormal_highp;
-	tangent_highp = modelview_normal * tangent_highp;
+	// For non-uniform scale, this produces non-orthogonal TBNs; ideally binormal should be reconstructed in fragment shader with cross
+	tangent_highp = mat3(modelview) * tangent_highp;
+	binormal_highp = mat3(modelview) * binormal_highp;
 #endif
 #endif // !defined(SKIP_TRANSFORM_USED) && !defined(VERTEX_WORLD_COORDS_USED)
 
@@ -599,8 +634,7 @@ void vertex_shader(in vec3 vertex,
 
 	vertex_interp = vertex;
 
-	// Normalize TBN vectors before interpolation, per MikkTSpace.
-	// See: http://www.mikktspace.com/
+	// Normalize TBN vectors to account for model/normal transforms that may have scale
 #ifdef NORMAL_USED
 	normal_interp = hvec3(normalize(normal_highp));
 #endif
@@ -661,7 +695,7 @@ void vertex_shader(in vec3 vertex,
 			}
 			if (i == 0) {
 				light_compute_vertex(normal, hvec3(directional_lights.data[0].direction), view,
-						hvec3(directional_lights.data[0].color * directional_lights.data[0].energy),
+						hvec3(directional_lights.data[0].color * directional_lights.data[0].energy * sample_unified_cloud_transmittance((inv_view_matrix * vec4(vertex, 1.0)).xyz, mat3(inv_view_matrix) * directional_lights.data[0].direction)),
 						true, roughness,
 						directional_diffuse,
 						directional_specular);
@@ -870,6 +904,7 @@ void main() {
 			scene_data_block.prev_data.inv_view_matrix,
 			scene_data_block.prev_data.viewport_size,
 			scene_data_block.prev_data.directional_light_count,
+			scene_data_block.prev_data.time,
 			prev_screen_position);
 #else
 	// Unused output.
@@ -938,6 +973,7 @@ void main() {
 			scene_data_block.data.inv_view_matrix,
 			scene_data_block.data.viewport_size,
 			scene_data_block.data.directional_light_count,
+			scene_data_block.data.time,
 			screen_position);
 }
 
@@ -1126,6 +1162,8 @@ layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms
 /* clang-format on */
 #endif
 
+float scene_time;
+
 #GLOBALS
 
 #define scene_data scene_data_block.data
@@ -1153,6 +1191,11 @@ layout(location = 1) out vec4 specular_buffer; //specular and SSS (subsurface sc
 #else
 
 layout(location = 0) out vec4 frag_color;
+#ifdef WRITE_REACTIVE
+layout(location = 1) out vec2 reactive_coverage;
+#elif defined(SEPARATE_TRANSLUCENCY)
+layout(location = 1) out float transmittance;
+#endif
 #ifdef DEFER_OPAQUE_FOG
 layout(location = 1) out float fog_eligibility;
 #endif
@@ -1169,6 +1212,8 @@ layout(location = 1) out float fog_eligibility;
 #define SPECULAR_SCHLICK_GGX
 #endif
 
+#include "../specular_occlusion_inc.glsl"
+#define MOBILE_GGX_MULTISCATTER
 #include "../scene_forward_lights_inc.glsl"
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(USE_VERTEX_LIGHTING)
@@ -1247,6 +1292,7 @@ hvec4 fog_process(vec3 vertex) {
 #endif //!MODE_RENDER DEPTH
 
 void main() {
+	scene_time = scene_data_block.data.time;
 #ifdef USE_INSTANCE192_OUTPUT
 	if (instance192_discard_face(MATERIAL_FRONT_FACING)) {
 		discard;
@@ -1447,7 +1493,7 @@ void main() {
 #endif
 	hvec4 fog = hvec4(fog_highp);
 #ifndef MODE_RENDER_DEPTH
-	vec4 native_height_fog = vec4(0.0, 0.0, 0.0, 1.0);
+	AirSegment native_height_fog = air_identity();
 	bool use_native_height_fog = false;
 #endif
 #ifdef CUSTOM_RADIANCE_USED
@@ -1629,7 +1675,7 @@ void main() {
 
 	if (scene_data.height_fog.options.z > 0.0) {
 		use_native_height_fog = true;
-		native_height_fog = native_height_fog_process(vertex);
+		native_height_fog = air_from_fog(native_height_fog_process(vertex));
 	} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 		fog = fog_process(vertex);
 	}
@@ -1637,13 +1683,13 @@ void main() {
 #endif //!CUSTOM_FOG_USED
 
 	if (native_ap_enabled()) {
-		vec4 ap = native_ap_process(vertex);
+		AirSegment ap = native_ap_process(vertex);
 		if (!use_native_height_fog) {
 			// Preserve the native depth/custom fog layer, when present. Its source
 			// is already exposed; the shared tail expects canonical scene radiance.
-			native_height_fog = vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a));
+			native_height_fog = air_from_fog(vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a)));
 		}
-		native_height_fog = vec4(native_height_fog.rgb + native_height_fog.a * ap.rgb, native_height_fog.a * clamp(ap.a, 0.0, 1.0));
+		native_height_fog = air_compose(native_height_fog, ap);
 		if (scene_data.aerial_perspective.z > 0.0) {
 			native_height_fog = ap;
 		}
@@ -1811,6 +1857,13 @@ void main() {
 #endif // NORMAL_USED
 	//apply energy conservation
 
+#ifndef MODE_RENDER_DEPTH
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
+		albedo = hvec3(max(SCENE_REC709_TO_AP1 * vec3(albedo), vec3(0.0)));
+		emission = hvec3(max(SCENE_REC709_TO_AP1 * vec3(emission), vec3(0.0)));
+	}
+#endif
+
 	hvec3 indirect_specular_light = hvec3(0.0);
 	hvec3 direct_specular_light = hvec3(0.0);
 	hvec3 diffuse_light = hvec3(0.0);
@@ -1842,7 +1895,7 @@ void main() {
 			hvec3 anisotropic_direction = anisotropy >= 0.0 ? binormal : tangent;
 			hvec3 anisotropic_tangent = cross(anisotropic_direction, view);
 			hvec3 anisotropic_normal = cross(anisotropic_tangent, anisotropic_direction);
-			hvec3 bent_normal = normalize(mix(indirect_normal, anisotropic_normal, anisotropy * clamp(half(5.0) * roughness, half(0.0), half(1.0))));
+			hvec3 bent_normal = normalize(mix(indirect_normal, anisotropic_normal, abs(anisotropy) * clamp(half(5.0) * roughness, half(0.0), half(1.0))));
 			hvec3 ref_vec = reflect(-view, bent_normal);
 			ref_vec = mix(ref_vec, bent_normal, roughness * roughness);
 #else
@@ -1869,6 +1922,15 @@ void main() {
 			indirect_specular_light *= half(scene_data.IBL_exposure_normalization);
 			indirect_specular_light *= horizon * horizon;
 			indirect_specular_light *= half(scene_data.ambient_light_color_energy.a);
+		} else if (any(greaterThan(scene_data.flat_reflection.rgb, vec3(0.0)))) {
+			indirect_specular_light = hvec3(scene_data.flat_reflection.rgb);
+#ifndef SPECULAR_OCCLUSION_DISABLED
+			// Mobile has no voxel lobes. Integrate the visible sky hemisphere analytically
+			// and use the same specular cone response as Unified before local probes.
+			half sky_visibility = half(0.5) + half(0.5) * (hmat3(inv_view_matrix) * indirect_normal).y;
+			half ndotv = clamp(dot(normal, view), half(0.0), half(1.0));
+			indirect_specular_light *= ange_compute_specular_occlusion_h(ndotv, ao, roughness, reflect(-view, normal), indirect_normal, sky_visibility, half(0.78));
+#endif
 		}
 
 #if defined(CUSTOM_RADIANCE_USED)
@@ -2108,6 +2170,13 @@ void main() {
 		indirect_specular_light *= specular_occlusion;
 #endif // BENT_NORMAL_MAP_USED
 #endif // USE_SPECULAR_OCCLUSION
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
+			ambient_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(ambient_light), vec3(0.0)));
+			indirect_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(indirect_specular_light), vec3(0.0)));
+#ifdef LIGHT_CLEARCOAT_USED
+			cc_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(cc_specular_light), vec3(0.0)));
+#endif
+		}
 		ambient_light *= albedo.rgb;
 
 #endif // !AMBIENT_LIGHT_DISABLED
@@ -2172,6 +2241,19 @@ void main() {
 #ifdef USE_VERTEX_LIGHTING
 		diffuse_light += hvec3(diffuse_light_interp.rgb);
 		direct_specular_light += hvec3(specular_light_interp.rgb) * f0;
+#else
+	// Kulla-Conty view term shared by directional, omni and spot lights.
+	hvec3 kc_prefactor = hvec3(0.0);
+#if defined(SPECULAR_SCHLICK_GGX)
+	if (metallic > half(0.0) && roughness >= half(0.045)) {
+		vec2 uv = clamp(vec2(dot(normal, view), roughness), vec2(0.01), vec2(0.99));
+		hvec2 ev = hvec2(textureLod(sampler2D(kulla_conty_lut, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), uv, 0.0).rg);
+		half e_avg = max(ev.g, half(0.02));
+		hvec3 f_avg = f0 + (hvec3(1.0) - f0) * half(1.0 / 21.0);
+		kc_prefactor = ((f_avg * f_avg * e_avg) / max(hvec3(1.0) - f_avg * (half(1.0) - e_avg), hvec3(1e-4))) *
+				((half(1.0) - ev.r) / max(half(M_PI) * (half(1.0) - e_avg), half(1e-4)));
+	}
+#endif
 #endif
 
 		uint directional_lights_count = sc_directional_lights(scene_data.directional_light_count);
@@ -2278,21 +2360,21 @@ void main() {
 							half pssm_blend;
 							float blur_factor2;
 
-							if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
+							if (depth_z < directional_lights.data[i].shadow_split_offsets.x && directional_lights.data[i].shadow_split_offsets.y > 0.0) {
 								vec4 v = vec4(vertex, 1.0);
 								BIAS_FUNC(v, 1)
 								pssm_coord = (directional_lights.data[i].shadow_matrix2 * v);
 								pssm_blend = half(smoothstep(directional_lights.data[i].shadow_split_offsets.x - directional_lights.data[i].shadow_split_offsets.x * 0.1, directional_lights.data[i].shadow_split_offsets.x, depth_z));
 								// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 								blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.y;
-							} else if (depth_z < directional_lights.data[i].shadow_split_offsets.y) {
+							} else if (depth_z < directional_lights.data[i].shadow_split_offsets.y && directional_lights.data[i].shadow_split_offsets.z > 0.0) {
 								vec4 v = vec4(vertex, 1.0);
 								BIAS_FUNC(v, 2)
 								pssm_coord = (directional_lights.data[i].shadow_matrix3 * v);
 								pssm_blend = half(smoothstep(directional_lights.data[i].shadow_split_offsets.y - directional_lights.data[i].shadow_split_offsets.y * 0.1, directional_lights.data[i].shadow_split_offsets.y, depth_z));
 								// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 								blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.z;
-							} else if (depth_z < directional_lights.data[i].shadow_split_offsets.z) {
+							} else if (depth_z < directional_lights.data[i].shadow_split_offsets.z && directional_lights.data[i].shadow_split_offsets.w > 0.0) {
 								vec4 v = vec4(vertex, 1.0);
 								BIAS_FUNC(v, 3)
 								pssm_coord = (directional_lights.data[i].shadow_matrix4 * v);
@@ -2304,10 +2386,12 @@ void main() {
 								blur_factor2 = 1.0;
 							}
 
-							pssm_coord /= pssm_coord.w;
+							if (pssm_blend > half(0.0)) {
+								pssm_coord /= pssm_coord.w;
 
-							half shadow2 = half(sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * blend_split_weight), pssm_coord, scene_data.taa_frame_count));
-							shadow = mix(shadow, shadow2, pssm_blend);
+								half shadow2 = half(sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * blend_split_weight), pssm_coord, scene_data.taa_frame_count));
+								shadow = mix(shadow, shadow2, pssm_blend);
+							}
 						}
 
 #ifdef USE_LIGHTMAP
@@ -2383,9 +2467,9 @@ void main() {
 				float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
 
 				light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
-						hvec3(directional_lights.data[i].color * directional_lights.data[i].energy * tint),
+						hvec3(scene_rec709_to_working(directional_lights.data[i].color * directional_lights.data[i].energy * (i == 0u ? sample_unified_cloud_transmittance((inv_view_matrix * vec4(vertex, 1.0)).xyz, mat3(inv_view_matrix) * directional_lights.data[i].direction) : 1.0) * tint, scene_data.flags)),
 						true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
-						screen_uv, hvec3(1.0),
+						screen_uv, kc_prefactor,
 #ifdef LIGHT_BACKLIGHT_USED
 						backlight,
 #endif
@@ -2429,7 +2513,7 @@ void main() {
 					continue;
 				}
 
-				light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
+				light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, kc_prefactor,
 #ifdef LIGHT_BACKLIGHT_USED
 						backlight,
 #endif
@@ -2470,7 +2554,7 @@ void main() {
 					continue;
 				}
 
-				light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
+				light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, kc_prefactor,
 #ifdef LIGHT_BACKLIGHT_USED
 						backlight,
 #endif
@@ -2609,10 +2693,10 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
-		diffuse_buffer.rgb = diffuse_buffer.rgb * native_height_fog.a + native_height_fog.rgb * scene_data.emissive_exposure_normalization;
-		specular_buffer.rgb *= native_height_fog.a;
+		diffuse_buffer.rgb = diffuse_buffer.rgb * native_height_fog.transmittance + scene_rec709_to_working(native_height_fog.inscatter, scene_data.flags) * scene_data.emissive_exposure_normalization;
+		specular_buffer.rgb *= native_height_fog.transmittance;
 	} else {
-		diffuse_buffer.rgb = mix(diffuse_buffer.rgb, fog.rgb, fog.a);
+		diffuse_buffer.rgb = mix(diffuse_buffer.rgb, scene_rec709_to_working(fog.rgb, scene_data.flags), fog.a);
 		specular_buffer.rgb = mix(specular_buffer.rgb, vec3(0.0), fog.a);
 	}
 #endif // !FOG_DISABLED
@@ -2628,7 +2712,7 @@ void main() {
 #ifndef FOG_DISABLED
 	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
 	if (!use_native_height_fog) {
-		out_color.rgb = mix(out_color.rgb, fog.rgb, fog.a);
+		out_color.rgb = mix(out_color.rgb, hvec3(scene_rec709_to_working(vec3(fog.rgb), scene_data.flags)), fog.a);
 	}
 #endif // !FOG_DISABLED
 
@@ -2641,11 +2725,11 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
-		vec3 fog_L = native_height_fog.rgb * scene_data.emissive_exposure_normalization / sc_luminance_multiplier();
+		vec3 fog_L = scene_rec709_to_working(native_height_fog.inscatter, scene_data.flags) * scene_data.emissive_exposure_normalization / sc_luminance_multiplier();
 #ifdef HEIGHT_FOG_BLEND_MUL
-		out_color.rgb = hvec3(mix(vec3(1.0), vec3(out_color.rgb), native_height_fog.a));
+		out_color.rgb = hvec3(mix(vec3(1.0), vec3(out_color.rgb), native_height_fog.transmittance));
 #else
-		out_color.rgb *= half(native_height_fog.a);
+		out_color.rgb *= hvec3(native_height_fog.transmittance);
 #if !defined(HEIGHT_FOG_BLEND_ADD_SUB)
 #ifdef HEIGHT_FOG_BLEND_PREMULTIPLIED
 		out_color.rgb += hvec3(fog_L * float(alpha));
@@ -2656,9 +2740,9 @@ void main() {
 #endif
 		float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
 		if (air_debug == 1.0) {
-			out_color.rgb = hvec3(vec3(native_height_fog.a) / sc_luminance_multiplier());
+			out_color.rgb = hvec3(vec3(native_height_fog.transmittance) / sc_luminance_multiplier());
 		} else if (air_debug == 2.0) {
-			out_color.rgb = hvec3(native_height_fog.rgb / sc_luminance_multiplier());
+			out_color.rgb = hvec3(native_height_fog.inscatter / sc_luminance_multiplier());
 		}
 	}
 #endif
@@ -2674,6 +2758,25 @@ void main() {
 	}
 	out_color.rgb = clamp(out_color.rgb, hvec3(0.0), hvec3(65504.0));
 	frag_color = out_color;
+#ifdef SEPARATE_TRANSLUCENCY
+	transmittance = 1.0 - clamp(float(alpha), 0.0, 1.0);
+#endif
+#ifdef WRITE_REACTIVE
+	float mat_reactive = instances.data[draw_call.instance_index].material_reactive;
+	float reactive_r = mat_reactive >= 0.0 ? clamp(mat_reactive, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0);
+	float shading_change = 0.0;
+#if !defined(MODE_UNSHADED) && defined(NORMAL_USED)
+	{
+		float gloss = 1.0 - clamp(float(roughness), 0.0, 1.0);
+		vec3 n_v = normalize(vec3(normal));
+		float n_curv = length(dFdx(n_v)) + length(dFdy(n_v));
+		float fresnel = pow(1.0 - clamp(dot(n_v, vec3(view)), 0.0, 1.0), 4.0);
+		shading_change = gloss * gloss * clamp(4.0 * n_curv + fresnel, 0.0, 1.0);
+	}
+#endif
+	reactive_coverage = vec2(reactive_r, shading_change);
+#endif
+	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
 
 	if (sc_use_material_debanding()) {
 		// From https://alex.vlachos.com/graphics/Alex_Vlachos_Advanced_VR_Rendering_GDC2015.pdf

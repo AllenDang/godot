@@ -330,6 +330,11 @@ RID XRInterfaceExtension::get_render_target_texture(RID p_render_target) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	ERR_FAIL_NULL_V_MSG(texture_storage, RID(), "Texture storage not setup");
 
+	// A plugin may use an engine-owned color target for compute. External
+	// swapchain images keep the usage flags chosen by their owner.
+	if (texture_storage->render_target_get_override_color(p_render_target).is_null()) {
+		ERR_FAIL_COND_V(!texture_storage->render_target_ensure_storage(p_render_target), RID());
+	}
 	return texture_storage->render_target_get_rd_texture(p_render_target);
 }
 

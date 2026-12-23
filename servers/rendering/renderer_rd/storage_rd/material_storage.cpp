@@ -840,6 +840,18 @@ void MaterialStorage::MaterialData::update_uniform_buffer(const HashMap<StringNa
 	}
 }
 
+bool MaterialStorage::MaterialData::has_only_immutable_textures() const {
+	if (texture_cache.is_empty()) {
+		return false;
+	}
+	for (RID texture : texture_cache) {
+		if (!RD::get_singleton()->texture_is_immutable(texture)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 MaterialStorage::MaterialData::~MaterialData() {
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 
@@ -986,10 +998,21 @@ void MaterialStorage::MaterialData::update_textures(const HashMap<StringName, Va
 				RID rd_texture;
 
 				if (tex) {
+					// Remember resolved bindings, including globals, arrays, shader defaults and skies.
+					tex->was_material_texture = true;
 					if (srgb && tex->rd_texture_srgb.is_valid() && RD::get_singleton()->texture_is_valid(tex->rd_texture_srgb)) {
 						rd_texture = tex->rd_texture_srgb;
 					} else if (tex->rd_texture.is_valid() && RD::get_singleton()->texture_is_valid(tex->rd_texture)) {
 						rd_texture = tex->rd_texture;
+					}
+					if (p_3d_material) {
+						tex->used_by_3d_material = true;
+						if (tex->proxy_to.is_valid()) {
+							TextureStorage::Texture *owner = TextureStorage::get_singleton()->get_texture(tex->proxy_to);
+							if (owner) {
+								owner->used_by_3d_material = true;
+							}
+						}
 					}
 #ifdef TOOLS_ENABLED
 					if (tex->detect_3d_callback && p_3d_material) {
@@ -2353,6 +2376,7 @@ void MaterialStorage::global_shader_parameter_add(const StringName &p_name, RSE:
 		global_shader_uniforms.must_update_buffer_materials = true; //normally there are none
 	}
 
+	RendererUtilities::bump_shadow_mutation_epoch();
 	global_shader_uniforms.variables[p_name] = gv;
 }
 
@@ -2369,6 +2393,7 @@ void MaterialStorage::global_shader_parameter_remove(const StringName &p_name) {
 		global_shader_uniforms.must_update_texture_materials = true;
 	}
 
+	RendererUtilities::bump_shadow_mutation_epoch();
 	global_shader_uniforms.variables.erase(p_name);
 }
 
@@ -2388,6 +2413,9 @@ Vector<StringName> MaterialStorage::global_shader_parameter_get_list() const {
 void MaterialStorage::global_shader_parameter_set(const StringName &p_name, const Variant &p_value) {
 	ERR_FAIL_COND(!global_shader_uniforms.variables.has(p_name));
 	GlobalShaderUniforms::Variable &gv = global_shader_uniforms.variables[p_name];
+	if (gv.value != p_value) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	gv.value = p_value;
 	if (gv.override.get_type() == Variant::NIL) {
 		if (gv.buffer_index >= 0) {
@@ -2415,6 +2443,9 @@ void MaterialStorage::global_shader_parameter_set_override(const StringName &p_n
 
 	GlobalShaderUniforms::Variable &gv = global_shader_uniforms.variables[p_name];
 
+	if (gv.override != p_value) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	gv.override = p_value;
 
 	if (gv.buffer_index >= 0) {
@@ -2546,6 +2577,7 @@ void MaterialStorage::global_shader_parameters_load_settings(bool p_load_texture
 }
 
 void MaterialStorage::global_shader_parameters_clear() {
+	RendererUtilities::bump_shadow_mutation_epoch();
 	global_shader_uniforms.variables.clear(); //not right but for now enough
 }
 
@@ -2742,6 +2774,8 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 
 	MutexLock lock(*shader->mutex);
 
+	const bool was_spatial = shader->type == SHADER_TYPE_3D;
+	const bool affected_gi = !shader->owners.is_empty() && _shader_affects_gi(shader);
 	shader->code = p_code;
 	String mode_string = ShaderLanguage::get_shader_type(p_code);
 
@@ -2762,6 +2796,9 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 		new_type = SHADER_TYPE_MAX;
 	}
 
+	if (new_type == SHADER_TYPE_3D || shader->type == SHADER_TYPE_3D) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	if (new_type != shader->type) {
 		if (shader->data) {
 			memdelete(shader->data);
@@ -2792,6 +2829,9 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 				material->data->self = material->self;
 				material->data->set_next_pass(material->next_pass);
 				material->data->set_render_priority(material->priority);
+				material->data->postfx_translucency_stage = material->postfx_translucency_stage;
+				material->data->postfx_reactive = material->postfx_reactive;
+				material->data->postfx_motion_vectors = material->postfx_motion_vectors;
 			}
 			material->shader_type = new_type;
 		}
@@ -2810,6 +2850,10 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 		shader->data->set_code(p_code);
 	}
 
+	// Recompiling in place can move existing surfaces into or out of the opaque pass.
+	if (!shader->owners.is_empty() && (affected_gi || _shader_affects_gi(shader) || was_spatial != (shader->type == SHADER_TYPE_3D))) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	for (Material *E : shader->owners) {
 		Material *material = E;
 		if (material->generation != UINT64_MAX) {
@@ -2852,6 +2896,9 @@ void MaterialStorage::shader_set_default_texture_parameter(RID p_shader, const S
 	Shader *shader = shader_owner.get_or_null(p_shader);
 	ERR_FAIL_NULL(shader);
 	ERR_FAIL_COND_MSG(_shader_native_immutable_busy(shader), "Shader native inputs are immutable while retained.");
+	if (shader->type == SHADER_TYPE_3D) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 
 	if (p_texture.is_valid() && TextureStorage::get_singleton()->owns_texture(p_texture)) {
 		if (!shader->default_texture_parameter.has(p_name)) {
@@ -3039,6 +3086,32 @@ void MaterialStorage::material_free(RID p_rid) {
 	material_owner.free(p_rid);
 }
 
+bool MaterialStorage::_shader_affects_gi(const Shader *p_shader) {
+	// The opaque capture passes include cutouts and unshaded emitters. The shader's
+	// shadow predicate also conservatively includes alpha depth prepasses.
+	return !p_shader || p_shader->type == SHADER_TYPE_SKY || p_shader->type == SHADER_TYPE_MAX ||
+			(p_shader->type == SHADER_TYPE_3D && (!p_shader->data || p_shader->data->casts_shadows()));
+}
+
+bool MaterialStorage::_material_affects_gi(const Material *p_material) const {
+	for (int depth = 0; depth < 8; depth++) {
+		if (!p_material || _shader_affects_gi(p_material->shader)) {
+			return true;
+		}
+		if (p_material->next_pass.is_null()) {
+			return false;
+		}
+		p_material = material_owner.get_or_null(p_material->next_pass);
+	}
+	return true; // Cyclic or unusually long pass chain.
+}
+
+bool MaterialStorage::material_affects_gi(RID p_material) const {
+	const Material *material = material_owner.get_or_null(p_material);
+	// A missing or incompatible surface material falls back to the default opaque material.
+	return !material || material->shader_type != SHADER_TYPE_3D || !material->data || _material_affects_gi(material);
+}
+
 void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
 	_material_set_shader(p_material, p_shader, false);
 }
@@ -3053,10 +3126,15 @@ void MaterialStorage::_material_set_shader(RID p_material, RID p_shader, bool p_
 	}
 
 	Shader *next_shader = p_shader.is_valid() ? shader_owner.get_or_null(p_shader) : nullptr;
+	// Switching between spatial and missing/incompatible shaders changes the opaque fallback.
+	const bool was_spatial = material->shader_type == SHADER_TYPE_3D;
+	const bool is_spatial = next_shader && next_shader->type == SHADER_TYPE_3D;
 	if (material->shader != next_shader &&
-			((material->shader && (material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY)) ||
-					(next_shader && (next_shader->type == SHADER_TYPE_3D || next_shader->type == SHADER_TYPE_SKY)))) {
+			(was_spatial != is_spatial || (material->shader && _shader_affects_gi(material->shader)) || (next_shader && _shader_affects_gi(next_shader)))) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		if ((material->shader && material->shader->type == SHADER_TYPE_3D) || (next_shader && next_shader->type == SHADER_TYPE_3D)) {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 
 	if (material->data) {
@@ -3101,6 +3179,9 @@ void MaterialStorage::_material_set_shader(RID p_material, RID p_shader, bool p_
 	material->data->generation = material->generation;
 	material->data->set_next_pass(material->next_pass);
 	material->data->set_render_priority(material->priority);
+	material->data->postfx_translucency_stage = material->postfx_translucency_stage;
+	material->data->postfx_reactive = material->postfx_reactive;
+	material->data->postfx_motion_vectors = material->postfx_motion_vectors;
 	//updating happens later
 	material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
 	_material_queue_update(material, true, true);
@@ -3162,8 +3243,11 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 		changed = (existing == nullptr) || (*existing != p_value);
 		material->params[p_param] = p_value;
 	}
-	if (changed && (!material->shader || material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY)) {
+	if (changed && _material_affects_gi(material)) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		if (material->shader && material->shader->type == SHADER_TYPE_3D) {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 
 	if (material->shader && material->shader->data) { //shader is valid
@@ -3196,12 +3280,16 @@ void MaterialStorage::material_set_next_pass(RID p_material, RID p_next_material
 		return;
 	}
 
+	if ((material->next_pass.is_valid() && _material_affects_gi(get_material(material->next_pass))) ||
+			(p_next_material.is_valid() && _material_affects_gi(get_material(p_next_material)))) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+		if (material->shader && material->shader->type == SHADER_TYPE_3D) {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
+	}
 	material->next_pass = p_next_material;
 	if (material->generation != UINT64_MAX) {
 		material->generation++;
-	}
-	if (!material->shader || material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 	if (material->data) {
 		material->data->set_next_pass(p_next_material);
@@ -3215,8 +3303,11 @@ void MaterialStorage::material_set_render_priority(RID p_material, int priority)
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
 	ERR_FAIL_COND_MSG(material->data && material->data->native_immutable_busy(), "Material native inputs are immutable while retained.");
-	if (material->priority != priority && (!material->shader || material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY)) {
+	if (material->priority != priority && _material_affects_gi(material)) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		if (material->shader && material->shader->type == SHADER_TYPE_3D) {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 	material->priority = priority;
 	if (material->generation != UINT64_MAX) {
@@ -3227,6 +3318,34 @@ void MaterialStorage::material_set_render_priority(RID p_material, int priority)
 		material->data->generation = material->generation;
 	}
 	material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
+}
+
+void MaterialStorage::material_set_postfx_hints(RID p_material, int p_translucency_stage, float p_reactive, bool p_motion_vectors) {
+	Material *material = material_owner.get_or_null(p_material);
+	ERR_FAIL_NULL(material);
+	const uint8_t stage = uint8_t(CLAMP(p_translucency_stage, 0, 2));
+	const float reactive = p_reactive < 0.0f ? -1.0f : CLAMP(p_reactive, 0.0f, 1.0f);
+	material->postfx_translucency_stage = stage;
+	material->postfx_reactive = reactive;
+	material->postfx_motion_vectors = p_motion_vectors;
+	if (material->data) {
+		material->data->postfx_translucency_stage = stage;
+		material->data->postfx_reactive = reactive;
+		material->data->postfx_motion_vectors = p_motion_vectors;
+	}
+	material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
+}
+
+Dictionary MaterialStorage::material_get_postfx_hints(RID p_material) const {
+	Dictionary out;
+	const Material *material = material_owner.get_or_null(p_material);
+	if (!material) {
+		return out;
+	}
+	out["translucency_stage"] = int(material->postfx_translucency_stage);
+	out["reactive"] = material->postfx_reactive;
+	out["motion_vectors"] = material->postfx_motion_vectors;
+	return out;
 }
 
 uint64_t MaterialStorage::material_get_generation(RID p_material) const {
@@ -3318,7 +3437,7 @@ void MaterialStorage::material_update_dependency(RID p_material, DependencyTrack
 	}
 }
 
-MaterialStorage::Samplers MaterialStorage::samplers_rd_allocate(float p_mipmap_bias, RSE::ViewportAnisotropicFiltering anisotropic_filtering_level) const {
+MaterialStorage::Samplers MaterialStorage::samplers_rd_allocate(float p_mipmap_bias, RSE::ViewportAnisotropicFiltering anisotropic_filtering_level, bool p_anisotropic_mipmaps) const {
 	Samplers samplers;
 	samplers.mipmap_bias = p_mipmap_bias;
 	samplers.anisotropic_filtering_level = (int)anisotropic_filtering_level;
@@ -3352,7 +3471,8 @@ MaterialStorage::Samplers MaterialStorage::samplers_rd_allocate(float p_mipmap_b
 					sampler_state.min_filter = RD::SAMPLER_FILTER_LINEAR;
 					sampler_state.mip_filter = mip_filter;
 					sampler_state.lod_bias = samplers.mipmap_bias;
-
+					sampler_state.use_anisotropy = p_anisotropic_mipmaps;
+					sampler_state.anisotropy_max = anisotropy_max;
 				} break;
 				case RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST_WITH_MIPMAPS_ANISOTROPIC: {
 					sampler_state.mag_filter = RD::SAMPLER_FILTER_NEAREST;

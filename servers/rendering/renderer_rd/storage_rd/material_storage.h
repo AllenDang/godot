@@ -259,12 +259,14 @@ public:
 		const NativeMaterialSnapshot &get_snapshot() const { return snapshot; }
 	};
 	struct MaterialData {
+		RID get_material_rid() const { return self; }
 		// Original backend chooses its actual normal opaque Instance192 variant.
 		// Refusal leaves all outputs unchanged; no compilation is requested.
 		virtual uint32_t get_native_recipe_backend() const { return 0; }
 		virtual Error get_native_recipe_shader_if_ready(RID &r_shader, uint64_t &r_mask, RID &r_set, uint32_t p_allowed_rejections = 0) const { return ERR_UNAVAILABLE; }
 		uint64_t generation = 0;
 		Vector<RendererRD::TextureStorage::RenderTarget *> render_target_cache;
+		bool has_only_immutable_textures() const;
 		void update_uniform_buffer(const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const HashMap<StringName, Variant> &p_parameters, uint8_t *p_buffer, uint32_t p_buffer_size, bool p_use_linear_color);
 		void update_textures(const HashMap<StringName, Variant> &p_parameters, const HashMap<StringName, HashMap<int, RID>> &p_default_textures, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, RID *p_textures, bool p_use_linear_color, bool p_3d_material);
 		void set_as_used();
@@ -272,6 +274,9 @@ public:
 
 		virtual void set_render_priority(int p_priority) = 0;
 		virtual void set_next_pass(RID p_pass) = 0;
+		uint8_t postfx_translucency_stage = 0; // 0=auto, 1=main, 2=after_dof
+		float postfx_reactive = -1.0f; // <0 unset, 0..1 explicit reactive
+		bool postfx_motion_vectors = false;
 		virtual bool update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) = 0;
 		virtual bool update_retained_env_ubo(const HashMap<StringName, Variant> &p_parameters) { return false; }
 		virtual ~MaterialData();
@@ -496,6 +501,9 @@ private:
 		HashMap<StringName, Variant> params;
 		int32_t priority = 0;
 		RID next_pass;
+		uint8_t postfx_translucency_stage = 0;
+		float postfx_reactive = -1.0f;
+		bool postfx_motion_vectors = false;
 		SelfList<Material> update_element;
 
 		Dependency dependency;
@@ -507,6 +515,8 @@ private:
 	MaterialDataRequestFunction material_data_request_func[SHADER_TYPE_MAX];
 	mutable RID_Owner<Material, true> material_owner;
 	Material *get_material(RID p_rid) { return material_owner.get_or_null(p_rid); }
+	static bool _shader_affects_gi(const Shader *p_shader);
+	bool _material_affects_gi(const Material *p_material) const;
 
 	SelfList<Material>::List material_update_list;
 	Mutex material_update_list_mutex;
@@ -633,7 +643,7 @@ public:
 
 	/* Samplers */
 
-	Samplers samplers_rd_allocate(float p_mipmap_bias = 0.0f, RSE::ViewportAnisotropicFiltering anisotropic_filtering_level = RSE::ViewportAnisotropicFiltering::VIEWPORT_ANISOTROPY_4X) const;
+	Samplers samplers_rd_allocate(float p_mipmap_bias = 0.0f, RSE::ViewportAnisotropicFiltering anisotropic_filtering_level = RSE::ViewportAnisotropicFiltering::VIEWPORT_ANISOTROPY_4X, bool p_anisotropic_mipmaps = false) const;
 	void samplers_rd_free(Samplers &p_samplers) const;
 
 	_FORCE_INLINE_ RID sampler_rd_get_default(RSE::CanvasItemTextureFilter p_filter, RSE::CanvasItemTextureRepeat p_repeat) {
@@ -715,12 +725,15 @@ public:
 
 	virtual void material_set_next_pass(RID p_material, RID p_next_material) override;
 	virtual void material_set_render_priority(RID p_material, int priority) override;
+	virtual void material_set_postfx_hints(RID p_material, int p_translucency_stage, float p_reactive, bool p_motion_vectors) override;
+	virtual Dictionary material_get_postfx_hints(RID p_material) const override;
 	uint64_t material_get_generation(RID p_material) const;
 	// Borrowed only for synchronous render-thread preparation; no source admission or lifetime grant.
 	Error material_get_native_preparation_data(RID p_material, uint64_t p_expected_generation, MaterialData *&r_data);
 
 	virtual bool material_is_animated(RID p_material) override;
 	virtual bool material_casts_shadows(RID p_material) override;
+	virtual bool material_affects_gi(RID p_material) const override;
 	virtual RSE::CullMode material_get_cull_mode(RID p_material) const override;
 
 	virtual void material_get_instance_shader_parameters(RID p_material, List<InstanceShaderParam> *r_parameters) override;

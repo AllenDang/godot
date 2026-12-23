@@ -30,6 +30,9 @@
 
 #include "render_scene_data_rd.h"
 
+#include "servers/rendering/renderer_rd/ange_unified/near_volumetric_fog.h"
+#include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -67,11 +70,34 @@ Projection RenderSceneDataRD::get_view_projection(uint32_t p_view) const {
 	return correction * view_projection[p_view];
 }
 
+RID RenderSceneDataRD::cloud_plate_resources(RID p_env, float *r_control, float *r_origin) {
+	const auto plate = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_env);
+	auto *storage = RendererRD::TextureStorage::get_singleton();
+	if (plate.mode == 2) {
+		RID map = HemioctCloudCache::shadow(p_env, r_control, r_origin);
+		if (map.is_valid()) {
+			return map;
+		}
+	}
+	const bool active = plate.mode == 1 && plate.texture.is_valid() && plate.shape.w > 0 && plate.shape.z > 0;
+	if (r_control) {
+		r_control[0] = active ? 1.0f : 0.0f;
+		r_control[1] = plate.shape.x;
+		r_control[2] = plate.shape.w * plate.shape.z;
+		r_control[3] = plate.wind.w;
+		r_origin[0] = plate.wind.x;
+		r_origin[1] = plate.wind.y;
+		r_origin[2] = plate.wind.z;
+		r_origin[3] = plate.shape.y;
+	}
+	return active ? storage->texture_get_rd_texture(plate.texture, true) : storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+}
+
 RID RenderSceneDataRD::create_uniform_buffer() {
 	return RD::get_singleton()->uniform_buffer_create(sizeof(UBODATA));
 }
 
-void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, Error *p_error) {
+void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, RenderSceneBuffersRD *p_flora_view, RID p_radiance, Error *p_error) {
 	RendererSceneRenderRD *render_scene_render = RendererSceneRenderRD::get_singleton();
 
 	UBODATA ubo_data{};
@@ -118,6 +144,11 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 	ubo.z_near = z_near;
 
 	ubo.flags = p_reflection_probe_instance.is_valid() ? SCENE_DATA_FLAGS_IN_REFLECTION_PROBE : 0;
+	ubo.flags |= dual_source_fog ? SCENE_DATA_FLAGS_DUAL_SOURCE_FOG : 0;
+	if (!p_reflection_probe_instance.is_valid() && p_env.is_valid() &&
+			bool(RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_env).get("working_acescg", false))) {
+		ubo.flags |= SCENE_DATA_FLAGS_WORKING_ACESCG;
+	}
 
 	ubo.flags |= p_pancake_shadows ? SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS : 0;
 
@@ -200,6 +231,13 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		RSE::EnvironmentReflectionSource ref_src = render_scene_render->environment_get_reflection_source(p_env);
 		if ((ref_src == RSE::ENV_REFLECTION_SOURCE_BG && env_bg == RSE::ENV_BG_SKY) || ref_src == RSE::ENV_REFLECTION_SOURCE_SKY) {
 			ubo.flags |= SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP;
+		} else if (ref_src == RSE::ENV_REFLECTION_SOURCE_BG && (env_bg == RSE::ENV_BG_COLOR || env_bg == RSE::ENV_BG_CLEAR_COLOR)) {
+			const Color background = env_bg == RSE::ENV_BG_COLOR ? render_scene_render->environment_get_bg_color(p_env) : p_default_bg_color;
+			const float exposure = p_camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_camera_attributes) : 1.0f;
+			const Color radiance = background.srgb_to_linear() * (bg_energy_multiplier * render_scene_render->environment_get_bg_intensity(p_env) * exposure);
+			ubo.flat_reflection[0] = radiance.r;
+			ubo.flat_reflection[1] = radiance.g;
+			ubo.flat_reflection[2] = radiance.b;
 		}
 
 		if ((ubo.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP) || (ubo.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_env).source[3] > 0.0f) {
@@ -209,8 +247,27 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		}
 
 		ubo.flags |= render_scene_render->environment_get_fog_enabled(p_env) ? SCENE_DATA_FLAGS_USE_FOG : 0;
+		cloud_plate_resources(p_env, ubo.air.cloud_shadow_params, ubo.air.cloud_shadow_origin_and_rect);
+		if (ubo.air.cloud_shadow_params[0] != 2.0f) {
+			for (int axis = 0; axis < 3; ++axis) {
+				ubo.air.cloud_shadow_origin_and_rect[axis] += cam_transform.origin[axis];
+			}
+		}
+		ubo.air.froxel_params[0] = NearVolumetricFog::mode(p_flora_view);
+		const bool dense_fog = NearVolumetricFog::ultra(p_flora_view);
+		ubo.air.froxel_params[1] = dense_fog ? NearVolumetricFog::ULTRA_DISTANCE : NearVolumetricFog::MAX_DISTANCE;
+		ubo.air.froxel_params[2] = 1.0f / Math::log2(2.0f * ubo.air.froxel_params[1]);
+		ubo.air.froxel_params[3] = dense_fog ? NearVolumetricFog::ULTRA_DEPTH : NearVolumetricFog::DEPTH;
 		ubo.height_fog = RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_env);
-		ubo.height_fog_view[0] = cam_orthogonal ? 1.0f : 0.0f;
+		auto *ap = RendererRD::AerialPerspective::get_singleton();
+		const Vector4 spectral = ap ? ap->get_extinction_and_start(p_env) : Vector4(1, 1, 1, 32);
+		for (int i = 0; i < 4; ++i) {
+			ubo.air.ap_extinction_ratio_and_start[i] = spectral[i];
+		}
+		ubo.air.hfog_phase_and_mip[0] = ubo.height_fog.options[3];
+		ubo.air.hfog_phase_and_mip[1] = -0.25f;
+		ubo.air.hfog_phase_and_mip[2] = MAX(ubo.height_fog.options[0], 0.75f);
+		ubo.air.hfog_phase_and_mip[3] = ubo.height_fog.density[3] + 600.0f;
 		for (int i = 0; i < 4; i++) {
 			ubo.aerial_perspective[i] = aerial_perspective_parameters[i];
 		}
@@ -242,6 +299,11 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 			ubo.ambient_light_color_energy[1] = clear_color.g;
 			ubo.ambient_light_color_energy[2] = clear_color.b;
 			ubo.ambient_light_color_energy[3] = 1.0;
+			if (p_reflection_probe_instance.is_null()) {
+				ubo.flat_reflection[0] = clear_color.r;
+				ubo.flat_reflection[1] = clear_color.g;
+				ubo.flat_reflection[2] = clear_color.b;
+			}
 		}
 	}
 
@@ -257,6 +319,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		RendererRD::MaterialStorage::store_transform_3x3(old_capture_correction, ubo.sky_capture_old_xform);
 		RendererRD::MaterialStorage::store_transform_3x3(next_capture_correction, ubo.sky_capture_next_xform);
 	}
+	ubo.height_fog_view[0] = cam_orthogonal ? 1.0f : 0.0f;
 	if (p_camera_attributes.is_valid()) {
 		ubo.emissive_exposure_normalization = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_camera_attributes);
 		ubo.IBL_exposure_normalization = 1.0;
@@ -291,7 +354,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 
 	bool roughness_limiter_enabled = p_opaque_render_buffers && render_scene_render->screen_space_roughness_limiter_is_active();
 	ubo.flags |= roughness_limiter_enabled ? SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER : 0;
-	ubo.roughness_limiter_amount = render_scene_render->screen_space_roughness_limiter_get_amount();
+	ubo.roughness_limiter_amount = render_scene_render->screen_space_roughness_limiter_get_amount() * roughness_limiter_scale;
 	ubo.roughness_limiter_limit = render_scene_render->screen_space_roughness_limiter_get_limit();
 
 	if (calculate_motion_vectors) {
@@ -316,13 +379,58 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 #endif
 
 		for (uint32_t v = 0; v < view_count; v++) {
-			prev_projection = prev_correction * view_projection[v];
+			prev_projection = prev_correction * prev_view_projection[v];
 			RendererRD::MaterialStorage::store_camera(prev_projection, prev_ubo.projection_matrix_view[v]);
 			RendererRD::MaterialStorage::store_camera(prev_projection.inverse(), prev_ubo.inv_projection_matrix_view[v]);
 		}
 		prev_ubo.taa_jitter[0] = prev_taa_jitter.x;
 		prev_ubo.taa_jitter[1] = prev_taa_jitter.y;
-		prev_ubo.time -= time_step;
+		prev_ubo.time -= time_step > 0.0f ? time_step : prev_time_step;
+	}
+
+	if (p_flora_view && p_flora_view->is_flora_tile_vis_active() && p_flora_view->get_flora_air_callback().is_valid()) {
+		struct alignas(16) FloraAirView {
+			RendererEnvironmentStorage::HeightFogData height_fog;
+			UnifiedAirTransportGPU air;
+			float view[4], aerial_perspective[4], radiance_inverse_xform[12];
+			float capture_data[4], capture_fallback[4], old_xform[12], next_xform[12];
+			float depth[4], depth_color[4];
+			uint32_t light_grid[4];
+			float grid_depth[4], terrain_rect[4], terrain_heights[4], sampling[4];
+		};
+		static_assert(sizeof(FloraAirView) == 34 * 16);
+		FloraAirView f{};
+		f.height_fog = ubo.height_fog;
+		f.air = ubo.air;
+		f.view[0] = ubo.height_fog_view[0];
+		f.view[1] = ubo.height_fog_view[2];
+		f.view[2] = ubo.z_near;
+		f.view[3] = ubo.z_far;
+		memcpy(f.aerial_perspective, ubo.aerial_perspective, sizeof(f.aerial_perspective));
+		memcpy(f.radiance_inverse_xform, ubo.radiance_inverse_xform, sizeof(f.radiance_inverse_xform));
+		memcpy(f.capture_data, ubo.sky_capture_data, sizeof(f.capture_data));
+		memcpy(f.capture_fallback, ubo.sky_capture_fallback, sizeof(f.capture_fallback));
+		memcpy(f.old_xform, ubo.sky_capture_old_xform, sizeof(f.old_xform));
+		memcpy(f.next_xform, ubo.sky_capture_next_xform, sizeof(f.next_xform));
+		f.depth[0] = ubo.fog_depth_curve;
+		f.depth[1] = ubo.fog_depth_begin;
+		f.depth[2] = ubo.fog_depth_end;
+		f.depth[3] = ubo.fog_density;
+		memcpy(f.depth_color, ubo.fog_light_color, sizeof(ubo.fog_light_color));
+		f.depth_color[3] = ubo.fog_aerial_perspective;
+		f.sampling[0] = ubo.radiance_border_size;
+		f.sampling[1] = render_scene_render->get_roughness_layers() - 1;
+		f.sampling[2] = ubo.emissive_exposure_normalization;
+		f.sampling[3] = (ubo.flags & SCENE_DATA_FLAGS_USE_FOG) && render_scene_render->environment_get_fog_mode(p_env) == RSE::ENV_FOG_MODE_DEPTH;
+		PackedByteArray params;
+		params.resize(sizeof(f));
+		memcpy(params.ptrw(), &f, sizeof(f));
+		if (p_radiance.is_null()) {
+			p_radiance = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(render_scene_render->is_using_radiance_octmap_array() ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		}
+		RID next = p_env.is_valid() ? render_scene_render->get_sky()->sky_get_next_radiance_texture_rd(render_scene_render->environment_get_sky(p_env), false) : RID();
+		bool active = (f.height_fog.control[3] > 0 && f.height_fog.control[0] > 0) || f.sampling[3] > 0 || f.aerial_perspective[0] > 0;
+		p_flora_view->get_flora_air_callback().call(params, p_radiance, next.is_valid() ? next : p_radiance, RendererRD::AerialPerspective::get_singleton()->get_texture(0), cloud_plate_resources(p_env), active || f.air.froxel_params[0] > 0, RID(), RID(), RID(), Array(), NearVolumetricFog::texture(p_flora_view, false), NearVolumetricFog::texture(p_flora_view, true));
 	}
 
 	uniform_buffer = p_uniform_buffer;

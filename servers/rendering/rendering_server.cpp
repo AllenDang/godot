@@ -40,6 +40,8 @@
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/shader_language.h"
 #include "servers/rendering/shader_warnings.h"
+#include "servers/rendering/storage/water_budget_view.h"
+#include "servers/rendering/storage/water_view_medium.h"
 
 RenderingServer *RenderingServer::singleton = nullptr;
 RenderingServer *(*RenderingServer::create_func)() = nullptr;
@@ -1453,6 +1455,7 @@ Array RenderingServer::_get_array_from_surface(uint64_t p_format, Vector<uint8_t
 									Vector3 vec = Vector3(float(v[0]) / 65535.0, float(v[1]) / 65535.0, float(v[2]) / 65535.0);
 									w[j] = (vec * p_aabb.size) + p_aabb.position;
 								}
+								ret[i] = arr_3d;
 								continue;
 							}
 
@@ -2087,6 +2090,54 @@ String RenderingServer::get_current_rendering_driver_name() const {
 	return ::OS::get_singleton()->get_current_rendering_driver_name();
 }
 
+Dictionary RenderingServer::get_postfx_display_info(int p_window) const {
+	Dictionary info;
+	auto *rd = get_rendering_device();
+	if (!rd) {
+		return info;
+	}
+	const auto out = rd->screen_get_output(p_window);
+	if (out.format == RD::DATA_FORMAT_MAX || out.color_space == RD::COLOR_SPACE_MAX) {
+		return info;
+	}
+	info["pixel_format"] = RD::get_data_format_name(out.format);
+	info["primaries"] = out.color_space == RD::COLOR_SPACE_REC2020_PQ ? "Rec.2020" : (out.color_space == RD::COLOR_SPACE_DISPLAY_P3_LINEAR || out.color_space == RD::COLOR_SPACE_DISPLAY_P3_SRGB) ? "Display P3"
+																																																  : "Rec.709";
+	info["transfer"] = out.color_space == RD::COLOR_SPACE_REC2020_PQ ? "ST2084 PQ" : out.extended() ? "Linear EDR"
+																									: "sRGB";
+	info["headroom"] = out.headroom;
+	info["linear_unit_nits"] = out.linear_unit_nits;
+	info["peak_nits"] = out.peak;
+	info["paper_white_nits"] = out.paper_white;
+	return info;
+}
+
+Dictionary RenderingServer::get_postfx_capabilities() const {
+	Dictionary caps;
+	const String method = get_current_rendering_method();
+	if (get_current_rendering_driver_name() == "dummy" || method == "dummy" ||
+			(!get_rendering_device() && method != "gl_compatibility")) {
+		caps["state_only"] = true;
+		caps["rcas"] = true;
+		caps["physical_bloom"] = true;
+		caps["local_exposure"] = true;
+		return caps;
+	}
+	if (method == "mobile" || method == "ange_unified") {
+		caps["display_color_space"] = true;
+		caps["pre_taau_dof"] = true;
+		caps["compact_normal_roughness"] = method == "ange_unified";
+		caps["combine_lut"] = true;
+		caps["histogram"] = true;
+		caps["taau_fragment"] = true;
+		caps["metalfx_temporal"] = get_rendering_device() && get_rendering_device()->has_feature(RenderingDevice::SUPPORTS_METALFX_TEMPORAL);
+		caps["rcas"] = true;
+		caps["physical_bloom"] = true;
+		caps["local_exposure"] = true;
+	}
+	return caps;
+}
+
 String RenderingServer::get_current_rendering_method() const {
 	// Needs to remain in OS, since it's actually OS that interacts with it, but it's better exposed here.
 	return ::OS::get_singleton()->get_current_rendering_method();
@@ -2249,6 +2300,11 @@ void RenderingServer::get_argument_options(const StringName &p_function, int p_i
 #endif
 
 void RenderingServer::_bind_methods() {
+	bind_water_budget_methods();
+	ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_set_water_medium", "target", "camera", "waterline", "extinction", "scatter", "profile", "control", "endpoints", "domain", "wake", "displacement", "bed", "wave"), &set_viewport_water_medium,
+			DEFVAL(PackedFloat32Array()), DEFVAL(Vector4()), DEFVAL(Vector4()), DEFVAL(Vector4()), DEFVAL(Vector4()),
+			DEFVAL(RID()), DEFVAL(RID()), DEFVAL(RID()));
+	ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_set_water_height_grid", "target", "camera", "texture", "origin_xz", "inv_span", "wind", "ocean_normals", "sea_origin", "wave_texture"), &set_viewport_water_height_grid);
 	BIND_CONSTANT(RSE::NO_INDEX_ARRAY);
 	BIND_CONSTANT(RSE::ARRAY_WEIGHTS_SIZE);
 	BIND_CONSTANT(RSE::CANVAS_ITEM_Z_MIN);
@@ -2348,6 +2404,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("material_set_render_priority", "material", "priority"), &RenderingServer::material_set_render_priority);
 
 	ClassDB::bind_method(D_METHOD("material_set_next_pass", "material", "next_material"), &RenderingServer::material_set_next_pass);
+	ClassDB::bind_method(D_METHOD("material_set_postfx_hints", "material", "translucency_stage", "reactive", "motion_vectors"), &RenderingServer::material_set_postfx_hints);
+	ClassDB::bind_method(D_METHOD("material_get_postfx_hints", "material"), &RenderingServer::material_get_postfx_hints);
 
 	ClassDB::bind_method(D_METHOD("material_set_use_debanding", "enable"), &RenderingServer::material_set_use_debanding);
 
@@ -2385,6 +2443,11 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("mesh_surface_update_attribute_region", "mesh", "surface", "offset", "data"), &RenderingServer::mesh_surface_update_attribute_region);
 	ClassDB::bind_method(D_METHOD("mesh_surface_update_skin_region", "mesh", "surface", "offset", "data"), &RenderingServer::mesh_surface_update_skin_region);
 	ClassDB::bind_method(D_METHOD("mesh_surface_update_index_region", "mesh", "surface", "offset", "data"), &RenderingServer::mesh_surface_update_index_region);
+
+	ClassDB::bind_method(D_METHOD("mesh_surface_get_vertex_buffer_rd_rid", "mesh", "surface"), &RenderingServer::mesh_surface_get_vertex_buffer_rd_rid);
+	ClassDB::bind_method(D_METHOD("mesh_surface_get_attribute_buffer_rd_rid", "mesh", "surface"), &RenderingServer::mesh_surface_get_attribute_buffer_rd_rid);
+	ClassDB::bind_method(D_METHOD("mesh_surface_get_skin_buffer_rd_rid", "mesh", "surface"), &RenderingServer::mesh_surface_get_skin_buffer_rd_rid);
+	ClassDB::bind_method(D_METHOD("mesh_surface_get_index_buffer_rd_rid", "mesh", "surface"), &RenderingServer::mesh_surface_get_index_buffer_rd_rid);
 
 	ClassDB::bind_method(D_METHOD("mesh_set_shadow_mesh", "mesh", "shadow_mesh"), &RenderingServer::mesh_set_shadow_mesh);
 
@@ -2447,6 +2510,8 @@ void RenderingServer::_bind_methods() {
 	BIND_BITFIELD_FLAG(RSE::ARRAY_FLAG_USES_EMPTY_VERTEX_ARRAY);
 
 	BIND_BITFIELD_FLAG(RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES);
+
+	BIND_BITFIELD_FLAG(RSE::ARRAY_FLAG_USE_STORAGE_BUFFER);
 
 	BIND_BITFIELD_FLAG(RSE::ARRAY_FLAG_FORMAT_VERSION_BASE);
 	BIND_BITFIELD_FLAG(RSE::ARRAY_FLAG_FORMAT_VERSION_SHIFT);
@@ -2821,6 +2886,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("fog_volume_create"), &RenderingServer::fog_volume_create);
 	ClassDB::bind_method(D_METHOD("fog_volume_set_shape", "fog_volume", "shape"), &RenderingServer::fog_volume_set_shape);
 	ClassDB::bind_method(D_METHOD("fog_volume_set_size", "fog_volume", "size"), &RenderingServer::fog_volume_set_size);
+	ClassDB::bind_method(D_METHOD("fog_volume_set_local_fog", "volume", "density", "falloff", "color", "softness", "follow_terrain", "noise_phase"), &RenderingServer::fog_volume_set_local_fog, DEFVAL(Vector4(0.55, 1, 1, 0.55)));
 	ClassDB::bind_method(D_METHOD("fog_volume_set_material", "fog_volume", "material"), &RenderingServer::fog_volume_set_material);
 
 	BIND_ENUM_CONSTANT(RSE::FOG_VOLUME_SHAPE_ELLIPSOID);
@@ -2863,6 +2929,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_size", "viewport", "width", "height", "view_count"), &RenderingServer::viewport_set_size, DEFVAL(1));
 	ClassDB::bind_method(D_METHOD("viewport_set_active", "viewport", "active"), &RenderingServer::viewport_set_active);
 	ClassDB::bind_method(D_METHOD("viewport_set_parent_viewport", "viewport", "parent_viewport"), &RenderingServer::viewport_set_parent_viewport);
+	ClassDB::bind_method(D_METHOD("viewport_set_use_parent_output", "viewport", "enable"), &RenderingServer::viewport_set_use_parent_output);
 	ClassDB::bind_method(D_METHOD("viewport_attach_to_screen", "viewport", "rect", "screen"), &RenderingServer::viewport_attach_to_screen, DEFVAL(Rect2()), DEFVAL(DisplayServerEnums::MAIN_WINDOW_ID));
 	ClassDB::bind_method(D_METHOD("viewport_set_render_direct_to_screen", "viewport", "enabled"), &RenderingServer::viewport_set_render_direct_to_screen);
 	ClassDB::bind_method(D_METHOD("viewport_set_canvas_cull_mask", "viewport", "canvas_cull_mask"), &RenderingServer::viewport_set_canvas_cull_mask);
@@ -2870,6 +2937,12 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_scaling_3d_mode", "viewport", "scaling_3d_mode"), &RenderingServer::viewport_set_scaling_3d_mode);
 	ClassDB::bind_method(D_METHOD("viewport_set_scaling_3d_scale", "viewport", "scale"), &RenderingServer::viewport_set_scaling_3d_scale);
 	ClassDB::bind_method(D_METHOD("viewport_set_fsr_sharpness", "viewport", "sharpness"), &RenderingServer::viewport_set_fsr_sharpness);
+	ClassDB::bind_method(D_METHOD("viewport_get_postfx", "viewport"), &RenderingServer::viewport_get_postfx);
+	ClassDB::bind_method(D_METHOD("viewport_set_postfx", "viewport", "profile", "upscaler", "mip_lod_bias_offset", "sharpness"), &RenderingServer::viewport_set_postfx);
+	ClassDB::bind_method(D_METHOD("viewport_set_postfx_tier", "viewport", "tier"), &RenderingServer::viewport_set_postfx_tier);
+	ClassDB::bind_method(D_METHOD("viewport_get_postfx_tier", "viewport"), &RenderingServer::viewport_get_postfx_tier);
+	ClassDB::bind_method(D_METHOD("viewport_set_drs", "viewport", "enabled", "target_fps", "min_scale", "max_scale"), &RenderingServer::viewport_set_drs);
+	ClassDB::bind_method(D_METHOD("viewport_get_drs_info", "viewport"), &RenderingServer::viewport_get_drs_info);
 	ClassDB::bind_method(D_METHOD("viewport_set_texture_mipmap_bias", "viewport", "mipmap_bias"), &RenderingServer::viewport_set_texture_mipmap_bias);
 	ClassDB::bind_method(D_METHOD("viewport_set_anisotropic_filtering_level", "viewport", "anisotropic_filtering_level"), &RenderingServer::viewport_set_anisotropic_filtering_level);
 	ClassDB::bind_method(D_METHOD("viewport_set_update_mode", "viewport", "update_mode"), &RenderingServer::viewport_set_update_mode);
@@ -2903,6 +2976,9 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_msaa_3d", "viewport", "msaa"), &RenderingServer::viewport_set_msaa_3d);
 	ClassDB::bind_method(D_METHOD("viewport_set_msaa_2d", "viewport", "msaa"), &RenderingServer::viewport_set_msaa_2d);
 	ClassDB::bind_method(D_METHOD("viewport_set_use_hdr_2d", "viewport", "enabled"), &RenderingServer::viewport_set_use_hdr_2d);
+	ClassDB::bind_method(D_METHOD("viewport_is_compositing_linear", "viewport"), &RenderingServer::viewport_is_compositing_linear);
+	ClassDB::bind_method(D_METHOD("viewport_get_display_paper_white", "viewport"), &RenderingServer::viewport_get_display_paper_white);
+	ClassDB::bind_method(D_METHOD("viewport_set_hdr_ui_calibration", "viewport", "paper_white_nits", "scrim_nits"), &RenderingServer::viewport_set_hdr_ui_calibration);
 	ClassDB::bind_method(D_METHOD("viewport_set_screen_space_aa", "viewport", "mode"), &RenderingServer::viewport_set_screen_space_aa);
 	ClassDB::bind_method(D_METHOD("viewport_set_use_taa", "viewport", "enable"), &RenderingServer::viewport_set_use_taa);
 	ClassDB::bind_method(D_METHOD("viewport_set_use_debanding", "viewport", "enable"), &RenderingServer::viewport_set_use_debanding);
@@ -3092,8 +3168,18 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_adjustment", "env", "enable", "brightness", "contrast", "saturation", "use_1d_color_correction", "color_correction"), &RenderingServer::environment_set_adjustment);
 	ClassDB::bind_method(D_METHOD("environment_set_ssr", "env", "enable", "max_steps", "fade_in", "fade_out", "depth_tolerance"), &RenderingServer::environment_set_ssr);
 	ClassDB::bind_method(D_METHOD("environment_get_unified_lighting_state", "env"), &RenderingServer::environment_get_unified_lighting_state);
+	ClassDB::bind_method(D_METHOD("environment_set_motion_blur", "env", "enabled", "shutter_angle", "max_radius_px"), &RenderingServer::environment_set_motion_blur);
+	ClassDB::bind_method(D_METHOD("environment_get_motion_blur", "env"), &RenderingServer::environment_get_motion_blur);
+	ClassDB::bind_method(D_METHOD("environment_set_postfx_state", "env", "state"), &RenderingServer::environment_set_postfx_state);
+	ClassDB::bind_method(D_METHOD("environment_get_postfx_state", "env"), &RenderingServer::environment_get_postfx_state);
+	ClassDB::bind_method(D_METHOD("get_postfx_display_info", "window"), &RenderingServer::get_postfx_display_info, DEFVAL(0));
+	ClassDB::bind_method(D_METHOD("get_postfx_capabilities"), &RenderingServer::get_postfx_capabilities);
 	ClassDB::bind_method(D_METHOD("environment_set_unified_lighting", "env", "options"), &RenderingServer::environment_set_unified_lighting);
 	ClassDB::bind_method(D_METHOD("environment_set_ssao", "env", "enable", "radius", "intensity", "power", "detail", "horizon", "sharpness", "light_affect", "ao_channel_affect"), &RenderingServer::environment_set_ssao);
+	ClassDB::bind_method(D_METHOD("environment_set_sky_artistic_grading", "env", "zenith_tint", "horizon_tint", "sun_azimuth_tint", "horizon_power"), &RenderingServer::environment_set_sky_artistic_grading);
+	ClassDB::bind_method(D_METHOD("environment_set_volumetric_light_mode", "env", "mode", "intensity", "temporal_weight", "extinction_phase_quality"), &RenderingServer::environment_set_volumetric_light_mode, DEFVAL(Vector3(1, 0.68, -1)));
+	ClassDB::bind_method(D_METHOD("environment_set_weather", "env", "weather", "wind"), &RenderingServer::environment_set_weather);
+	ClassDB::bind_method(D_METHOD("environment_set_dynamic_clouds", "env", "mode", "weather_or_plate_tex", "shape_params", "wind_and_shadow_params", "deck", "ground_albedo"), &RenderingServer::environment_set_dynamic_clouds, DEFVAL(Vector2(0, 0.45)), DEFVAL(Vector3(0.4, 0.4, 0.4)));
 	ClassDB::bind_method(D_METHOD("environment_set_height_fog_state", "env", "state"), &RenderingServer::environment_set_height_fog_state);
 	ClassDB::bind_method(D_METHOD("environment_get_height_fog_state", "env"), &RenderingServer::environment_get_height_fog_state);
 	ClassDB::bind_method(D_METHOD("environment_get_height_fog_status", "env"), &RenderingServer::environment_get_height_fog_status);
@@ -3156,6 +3242,9 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_FILMIC);
 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_ACES);
 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_AGX);
+	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_GT7);
+	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_ACES2);
+	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_PBR_NEUTRAL);
 
 	BIND_ENUM_CONSTANT(RSE::ENV_SSR_ROUGHNESS_QUALITY_DISABLED);
 	BIND_ENUM_CONSTANT(RSE::ENV_SSR_ROUGHNESS_QUALITY_LOW);
@@ -3214,6 +3303,10 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur_quality", "quality", "use_jitter"), &RenderingServer::camera_attributes_set_dof_blur_quality);
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur_bokeh_shape", "shape"), &RenderingServer::camera_attributes_set_dof_blur_bokeh_shape);
 
+	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_diaphragm", "camera_attributes", "dof_physical_mode", "focal_length_mm", "aperture_fstop", "focus_distance_m", "aperture_blades", "blade_curvature", "blade_rotation_rad", "cats_eye_vignetting", "max_coc_px"), &RenderingServer::camera_attributes_set_dof_diaphragm);
+	ClassDB::bind_method(D_METHOD("camera_attributes_get_dof_diaphragm", "camera_attributes"), &RenderingServer::camera_attributes_get_dof_diaphragm);
+	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_optics", "camera_attributes", "optics"), &RenderingServer::camera_attributes_set_dof_optics);
+	ClassDB::bind_method(D_METHOD("camera_attributes_get_dof_optics", "camera_attributes"), &RenderingServer::camera_attributes_get_dof_optics);
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur", "camera_attributes", "far_enable", "far_distance", "far_transition", "near_enable", "near_distance", "near_transition", "amount"), &RenderingServer::camera_attributes_set_dof_blur);
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_exposure", "camera_attributes", "multiplier", "normalization"), &RenderingServer::camera_attributes_set_exposure);
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_auto_exposure", "camera_attributes", "enable", "min_sensitivity", "max_sensitivity", "speed", "scale"), &RenderingServer::camera_attributes_set_auto_exposure);

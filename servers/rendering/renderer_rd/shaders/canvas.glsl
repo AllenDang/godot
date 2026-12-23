@@ -856,5 +856,5 @@ void main() {
 	color.a *= light_only_alpha;
 #endif
 
-	frag_color = color;
+	frag_color = vec4(display_primaries(color.rgb, uint(canvas_data.flags) >> 8), color.a);
 }

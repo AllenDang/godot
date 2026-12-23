@@ -80,6 +80,22 @@ void MetalDeviceAllocator::free_texture(MetalTexture &p_texture) {
 	p_texture.texture.reset();
 }
 
+MTL::Heap *MetalDeviceAllocator::create_aliasing_heap(uint64_t p_size, bool p_hazard_tracked) {
+	NS::SharedPtr<MTL::HeapDescriptor> desc = NS::TransferPtr(MTL::HeapDescriptor::alloc()->init());
+	desc->setType(MTL::HeapTypePlacement);
+	desc->setStorageMode(MTL::StorageModePrivate);
+	desc->setCpuCacheMode(MTL::CPUCacheModeDefaultCache);
+	desc->setHazardTrackingMode(p_hazard_tracked ? MTL::HazardTrackingModeTracked : MTL::HazardTrackingModeUntracked);
+	desc->setSize(p_size);
+	return device->newHeap(desc.get());
+}
+
+void MetalDeviceAllocator::free_aliasing_heap(MTL::Heap *p_heap) {
+	if (p_heap) {
+		p_heap->release();
+	}
+}
+
 uint64_t MetalDeviceAllocator::get_heaps(LocalVector<MTL::Heap *> &r_heaps) {
 	return 0;
 }
@@ -676,6 +692,44 @@ void MetalHeapAllocator::free_buffer(MetalBuffer &p_buffer) {
 void MetalHeapAllocator::free_texture(MetalTexture &p_texture) {
 	p_texture.texture.reset();
 	_free_allocation(p_texture.allocation);
+}
+
+MTL::Heap *MetalHeapAllocator::create_aliasing_heap(uint64_t p_size, bool p_hazard_tracked) {
+	NS::SharedPtr<MTL::HeapDescriptor> desc = NS::TransferPtr(MTL::HeapDescriptor::alloc()->init());
+	desc->setType(MTL::HeapTypePlacement);
+	desc->setStorageMode(MTL::StorageModePrivate);
+	desc->setCpuCacheMode(MTL::CPUCacheModeDefaultCache);
+	desc->setHazardTrackingMode(p_hazard_tracked ? MTL::HazardTrackingModeTracked : MTL::HazardTrackingModeUntracked);
+	desc->setSize(p_size);
+	MTL::Heap *heap = device->newHeap(desc.get());
+	if (!heap) {
+		return nullptr;
+	}
+	Pool &pool = pools[POOL_PRIVATE];
+	{
+		SpinLockGuard lock(pool.mutex);
+		heap->retain();
+		pool.dedicated_heaps.push_back(heap);
+	}
+	generation.fetch_add(1, std::memory_order_relaxed);
+	return heap;
+}
+
+void MetalHeapAllocator::free_aliasing_heap(MTL::Heap *p_heap) {
+	if (!p_heap) {
+		return;
+	}
+	Pool &pool = pools[POOL_PRIVATE];
+	{
+		SpinLockGuard lock(pool.mutex);
+		int64_t idx = pool.dedicated_heaps.find(p_heap);
+		if (idx >= 0) {
+			pool.dedicated_heaps.remove_at_unordered(idx);
+			p_heap->release();
+		}
+	}
+	generation.fetch_add(1, std::memory_order_relaxed);
+	p_heap->release();
 }
 
 uint64_t MetalHeapAllocator::get_heaps(LocalVector<MTL::Heap *> &r_heaps) {

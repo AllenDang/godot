@@ -80,6 +80,7 @@ class DisplayServerAndroid : public DisplayServer {
 
 #if defined(RD_ENABLED)
 	RenderingDevice *rendering_device = nullptr;
+	bool hdr_requested = false;
 #endif
 	NativeMenu *native_menu = nullptr;
 
@@ -154,6 +155,15 @@ public:
 	virtual Point2i screen_get_position(int p_screen = DisplayServerEnums::SCREEN_OF_MAIN_WINDOW) const override;
 	virtual Size2i screen_get_size(int p_screen = DisplayServerEnums::SCREEN_OF_MAIN_WINDOW) const override;
 	virtual Rect2i screen_get_usable_rect(int p_screen = DisplayServerEnums::SCREEN_OF_MAIN_WINDOW) const override;
+#ifdef RD_ENABLED
+	void window_request_hdr_output(bool p_enable, DisplayServerEnums::WindowID p_window) override;
+	bool window_is_hdr_output_supported(DisplayServerEnums::WindowID p_window) const override;
+	bool window_is_hdr_output_requested(DisplayServerEnums::WindowID p_window) const override;
+	bool window_is_hdr_output_enabled(DisplayServerEnums::WindowID p_window) const override;
+	float window_get_hdr_output_current_reference_luminance(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+	float window_get_hdr_output_current_max_luminance(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+	float window_get_output_max_linear_value(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+#endif
 	virtual int screen_get_dpi(int p_screen = DisplayServerEnums::SCREEN_OF_MAIN_WINDOW) const override;
 	virtual float screen_get_scale(int p_screen = DisplayServerEnums::SCREEN_OF_MAIN_WINDOW) const override;
 	virtual float screen_get_refresh_rate(int p_screen = DisplayServerEnums::SCREEN_OF_MAIN_WINDOW) const override;

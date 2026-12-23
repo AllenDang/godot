@@ -11,7 +11,7 @@ struct VoxelLight {
 
 #ifdef MODE_VOXEL_CAPTURE
 layout(set = 1, binding = 40, std430) restrict buffer VoxelGeometry {
-#elif defined(ANGE_SAMPLE_WORLD_REFLECTION)
+#elif defined(ANGE_SAMPLE_WORLD_REFLECTION) && !defined(ANGE_WATER_TRACE)
 layout(set = 1, binding = 40, std430) restrict readonly buffer VoxelGeometry {
 #elif defined(ANGE_STORE_SURFACE_RADIANCE)
 layout(set = 0, binding = 0, std430) restrict buffer VoxelGeometry {
@@ -27,9 +27,11 @@ voxels;
 const int VOXEL_BRICKS = VOXEL_COUNT;
 const int VOXEL_PAYLOAD = VOXEL_BRICKS + VOXEL_COUNT / (64 * 32);
 const int VOXEL_SURFACES = VOXEL_PAYLOAD + 6 * VOXEL_COUNT;
+const int VOXEL_LAYERS = VOXEL_SURFACES + 12 * VOXEL_COUNT;
 // Zero-initialized 6-word global occupied brick AABB (8 words reserved):
 // [0..2] = {16 - bmin_x, 8 - bmin_y, 16 - bmin_z}, [3..5] = {bmax_x + 1, bmax_y + 1, bmax_z + 1}.
-const int VOXEL_BRICK_AABB = VOXEL_SURFACES + 12 * VOXEL_COUNT;
+const int VOXEL_BRICK_AABB = VOXEL_LAYERS + 6 * VOXEL_COUNT;
+const int VOXEL_AABB_CHANGED = VOXEL_BRICK_AABB + 6;
 
 uvec2 voxel_surface(int slot) {
 	int word = VOXEL_SURFACES + 2 * slot;
@@ -37,7 +39,7 @@ uvec2 voxel_surface(int slot) {
 }
 
 #ifndef ANGE_VOXEL_CLEAR
-#if defined(MODE_VOXEL_CAPTURE) || defined(ANGE_SAMPLE_WORLD_REFLECTION)
+#if defined(MODE_VOXEL_CAPTURE) || (defined(ANGE_SAMPLE_WORLD_REFLECTION) && !defined(ANGE_WATER_TRACE))
 layout(set = 1, binding = 41, std140) uniform VoxelParams {
 #else
 layout(set = 0, binding = 1, std140) uniform VoxelParams {
@@ -46,8 +48,14 @@ layout(set = 0, binding = 1, std140) uniform VoxelParams {
 	vec4 sun_direction;
 	vec4 sun_power; // rgb directional irradiance, w camera emission exposure
 	uvec4 counts; // local light count, primary sun cull mask
+	uvec4 dirty_bmin; // inclusive brick bounds, w enables incremental capture
+	uvec4 dirty_bmax;
 }
 voxel_params;
+
+bool voxel_dirty_brick(uvec3 brick) {
+	return all(greaterThanEqual(brick, voxel_params.dirty_bmin.xyz)) && all(lessThanEqual(brick, voxel_params.dirty_bmax.xyz));
+}
 #endif
 
 #if defined(ANGE_STORE_SURFACE_RADIANCE) || defined(ANGE_SAMPLE_WORLD_REFLECTION)
@@ -92,8 +100,9 @@ uint voxel_faces(uint coverage) {
 }
 
 uint voxel_quadrant_bit(int face, vec3 cell_position) {
-	int axis = face / 2;
-	int quadrant = int(cell_position[(axis + 1) % 3] >= 0.5) + 2 * int(cell_position[(axis + 2) % 3] >= 0.5);
+	int axis = face >> 1;
+	vec2 uv = (axis == 0) ? cell_position.yz : ((axis == 1) ? cell_position.zx : cell_position.xy);
+	int quadrant = int(uv.x >= 0.5) | (int(uv.y >= 0.5) << 1);
 	return 1u << uint(6 * quadrant + face);
 }
 
@@ -119,6 +128,21 @@ vec3 voxel_face_center(ivec3 cell, int face, uint emission_depth) {
 
 #ifdef ANGE_LDS_BRICKS
 shared uint s_bricks[64];
+
+// Conservative slab test in cell space, before any traversal clipping.
+// Padding covers the plane tolerance and near-parallel DDA rounding.
+bool voxel_ray_hits_dirty(vec3 start, vec3 dir, float max_t, float padding) {
+	vec3 lo = vec3(voxel_params.dirty_bmin.xyz * 4u) - padding;
+	vec3 hi = vec3((voxel_params.dirty_bmax.xyz + 1u) * 4u) + padding;
+	vec3 inv = 1.0 / mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
+	vec3 a = (lo - start) * inv;
+	vec3 b = (hi - start) * inv;
+	vec3 near_t = min(a, b);
+	vec3 far_t = max(a, b);
+	float enter = max(max(near_t.x, near_t.y), max(near_t.z, 0.0));
+	float exit_t = min(min(far_t.x, far_t.y), min(far_t.z, max_t));
+	return exit_t >= enter;
+}
 #endif
 
 // March occupied cells conservatively; resolve the first actual plane within
@@ -155,10 +179,10 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 			if (end >= max_t) {
 				break;
 			}
-			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining)));
-			crossed = mix(crossed, remaining + 1, lessThanEqual(far_planes, vec3(end)));
-			cell += crossed * step_dir;
-			boundary += vec3(crossed) * inv;
+			vec3 crossed = clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining));
+			crossed = mix(crossed, vec3(remaining + 1), lessThanEqual(far_planes, vec3(end)));
+			cell += ivec3(crossed) * step_dir;
+			boundary += crossed * inv;
 			entry = end;
 			continue;
 		}
@@ -181,10 +205,10 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 			if (end >= max_t) {
 				break;
 			}
-			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining)));
-			crossed = mix(crossed, remaining + 1, lessThanEqual(far_planes, vec3(end)));
-			cell += crossed * step_dir;
-			boundary += vec3(crossed) * inv;
+			vec3 crossed = clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining));
+			crossed = mix(crossed, vec3(remaining + 1), lessThanEqual(far_planes, vec3(end)));
+			cell += ivec3(crossed) * step_dir;
+			boundary += crossed * inv;
 			entry = end;
 			continue;
 		}
@@ -210,10 +234,10 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 			if (end >= max_t) {
 				break;
 			}
-			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining)));
-			crossed = mix(crossed, remaining + 1, lessThanEqual(far_planes, vec3(end)));
-			cell += crossed * step_dir;
-			boundary += vec3(crossed) * inv;
+			vec3 crossed = clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining));
+			crossed = mix(crossed, vec3(remaining + 1), lessThanEqual(far_planes, vec3(end)));
+			cell += ivec3(crossed) * step_dir;
+			boundary += crossed * inv;
 			entry = end;
 			continue;
 		}

@@ -2028,7 +2028,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_batch_fast_lock
 		uint64_t hash64;
 		PersistentSetEntry *entry;
 	};
-	thread_local PersistentSetKey tls_keys[PIPE_WIN];
+	thread_local LocalVector<PersistentSetKey> tls_keys;
+	if (unlikely(tls_keys.size() != PIPE_WIN)) {
+		tls_keys.resize(PIPE_WIN);
+	}
 	PipelinedSet win[PIPE_WIN];
 
 	uint32_t cur = p_start;

@@ -180,6 +180,7 @@ public:
 		RSE::ViewportScaling3DMode scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
 		float scaling_3d_scale = 1.0;
 		float fsr_sharpness = 0.2f;
+		ViewportPostFX postfx;
 		float texture_mipmap_bias = 0.0f;
 		RSE::ViewportAnisotropicFiltering anisotropic_filtering_level = RSE::VIEWPORT_ANISOTROPY_4X;
 		bool fsr_enabled = false;
@@ -237,6 +238,7 @@ public:
 		bool use_occlusion_culling = false;
 		bool occlusion_buffer_dirty = false;
 
+		bool use_parent_output = false;
 		DisplayServerEnums::WindowID viewport_to_screen = DisplayServerEnums::INVALID_WINDOW_ID;
 		Rect2 viewport_to_screen_rect;
 		bool viewport_render_direct_to_screen = false;
@@ -308,6 +310,20 @@ public:
 		Transform2D global_transform;
 
 		HashMap<RID, CanvasData> canvas_map;
+
+		struct DRSState {
+			bool enabled = false;
+			float target_fps = 60.0f;
+			float min_scale = 0.55f;
+			float max_scale = 1.0f;
+			float allocated_max_scale = 1.0f;
+			float current_scale = 1.0f;
+			float ema_gpu_ms = 0.0f;
+			bool has_ema = false;
+			int cooldown = 0;
+			uint64_t realloc_count = 0;
+			Size2i active_effective_size;
+		} drs;
 
 		RenderingServerTypes::RenderInfo render_info;
 
@@ -409,7 +425,7 @@ private:
 	void _configure_3d_render_buffers(Viewport *p_viewport, bool p_preserve_initial_presentation_key = false);
 	void _draw_3d(Viewport *p_viewport);
 	void _draw_viewport(Viewport *p_viewport);
-	DisplayServerEnums::WindowID _get_containing_window(Viewport *p_viewport);
+	DisplayServerEnums::WindowID _resolve_output_window(const Viewport *p_viewport) const;
 
 	int occlusion_rays_per_thread = 512;
 
@@ -425,6 +441,7 @@ public:
 
 	void viewport_set_size(RID p_viewport, int p_width, int p_height, int p_view_count = 1);
 
+	void viewport_set_use_parent_output(RID p_viewport, bool p_enable);
 	void viewport_attach_to_screen(RID p_viewport, const Rect2 &p_rect = Rect2(), DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
 	void viewport_set_render_direct_to_screen(RID p_viewport, bool p_enable);
 
@@ -434,6 +451,12 @@ public:
 	void viewport_set_scaling_3d_mode(RID p_viewport, RSE::ViewportScaling3DMode p_mode);
 	void viewport_set_scaling_3d_scale(RID p_viewport, float p_scaling_3d_scale);
 	void viewport_set_fsr_sharpness(RID p_viewport, float p_sharpness);
+	Dictionary viewport_get_postfx(RID p_viewport) const;
+	void viewport_set_postfx(RID p_viewport, int p_profile, int p_upscaler, float p_mip_lod_bias_offset, float p_sharpness);
+	void viewport_set_postfx_tier(RID p_viewport, int p_tier);
+	Dictionary viewport_get_postfx_tier(RID p_viewport) const;
+	void viewport_set_drs(RID p_viewport, bool p_enabled, float p_target_fps, float p_min_scale, float p_max_scale);
+	Dictionary viewport_get_drs_info(RID p_viewport) const;
 	void viewport_set_texture_mipmap_bias(RID p_viewport, float p_mipmap_bias);
 	void viewport_set_anisotropic_filtering_level(RID p_viewport, RSE::ViewportAnisotropicFiltering p_anisotropic_filtering_level);
 
@@ -532,6 +555,9 @@ public:
 	void viewport_set_use_hdr_2d(RID p_viewport, bool p_use_hdr_2d);
 
 	bool viewport_is_using_hdr_2d(RID p_viewport) const;
+	bool viewport_is_compositing_linear(RID p_viewport) const;
+	float viewport_get_display_paper_white(RID p_viewport) const;
+	void viewport_set_hdr_ui_calibration(RID p_viewport, float p_paper_white_nits, float p_scrim_nits);
 
 	void viewport_set_global_canvas_transform(RID p_viewport, const Transform2D &p_transform);
 	void viewport_set_canvas_stacking(RID p_viewport, RID p_canvas, int p_layer, int p_sublayer);

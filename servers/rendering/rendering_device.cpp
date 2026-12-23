@@ -536,7 +536,7 @@ Error RenderingDevice::_acceleration_structure_scratch_buffer_create(Acceleratio
 		ERR_FAIL_COND_V(!p_acceleration_structure->scratch_buffer, ERR_CANT_CREATE);
 
 		_THREAD_SAFE_LOCK_
-		buffer_memory += scratch_size;
+		buffer_memory += driver->buffer_get_allocation_size(p_acceleration_structure->scratch_buffer);
 		_THREAD_SAFE_UNLOCK_
 	}
 
@@ -801,7 +801,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		AccelerationStructure::InstanceBuffer instance_buffer;
 		instance_buffer.driver_id = instance_buffer_driver_id;
 		instance_buffer.frame_used = frames_drawn;
-		instance_buffer.used_size = 0;
+		instance_buffer.used_size = instance_buffer_used_size;
 		instance_buffer.data_ptr = data_ptr;
 
 		instance_buffer_index = tlas->instance_buffers.size();
@@ -826,7 +826,8 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		rdd_instance.flags = rd_instance.flags;
 
 		if (rd_instance.blas.is_valid()) {
-			ERR_FAIL_COND_V_MSG(!rd_instance.hit_sbt_range, ERR_INVALID_PARAMETER, "Instance " + itos(i) + " has an invalid hit shader binding table range.");
+			// Inline ray queries have no hit groups or shader binding table.
+			ERR_FAIL_COND_V_MSG(!rd_instance.hit_sbt_range && !has_feature(SUPPORTS_RAY_QUERY), ERR_INVALID_PARAMETER, "Instance " + itos(i) + " has an invalid hit shader binding table range.");
 
 			AccelerationStructure *blas = acceleration_structure_owner.get_or_null(rd_instance.blas);
 			ERR_FAIL_NULL_V(blas, ERR_INVALID_PARAMETER);
@@ -1124,6 +1125,24 @@ Error RenderingDevice::hit_sbt_range_update(RID p_hit_sbt, HitShaderBindingTable
 /**** BUFFER MANAGEMENT ****/
 /***************************/
 
+RDD::MemoryAllocationType RenderingDevice::_get_buffer_alloc_type(bool p_has_initial_data, Thread::ID p_thread_id) const {
+	bool gpu_mappable = false;
+
+	if (p_has_initial_data && driver->has_feature(SUPPORTS_GPU_MAPPABLE_BUFFER)) {
+		// Integrated GPUs have no cost when copying to GPU mappable buffers.
+		if (device.type == RenderingContextDriver::DEVICE_TYPE_INTEGRATED_GPU) {
+			gpu_mappable = true;
+		} else {
+			// Discrete GPUs can have extra cost when copying to GPU mappable buffers. Avoid that work on the render thread.
+			if (p_thread_id != render_thread_id) {
+				gpu_mappable = true;
+			}
+		}
+	}
+
+	return gpu_mappable ? RDD::MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE : RDD::MEMORY_ALLOCATION_TYPE_GPU;
+}
+
 RenderingDevice::Buffer *RenderingDevice::_get_buffer_from_owner(RID p_buffer) {
 	Buffer *buffer = nullptr;
 	if (storage_buffer_owner.owns(p_buffer)) {
@@ -1157,6 +1176,17 @@ RenderingDevice::Buffer *RenderingDevice::_production_output_storage_buffer(RID 
 }
 
 Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data, uint32_t p_required_align) {
+	if (p_buffer->alloc_type == RDD::MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE) {
+		// Copy directly to the buffer if available.
+		uint8_t *data_ptr = driver->buffer_map(p_buffer->driver_id);
+		ERR_FAIL_NULL_V(data_ptr, ERR_CANT_CREATE);
+
+		memcpy(data_ptr, p_data.ptr(), p_data.size());
+
+		driver->buffer_unmap(p_buffer->driver_id);
+		return OK;
+	}
+
 	// G3: When a particle qualification ticket is active on the current frame,
 	// route unrelated render-thread buffer creation uploads (e.g. RmlUi / PerfHud /
 	// scene meshes) through the render-thread staging pool instead of a shared
@@ -1190,6 +1220,7 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 		return OK;
 	}
 
+	// Otherwise, use a transfer worker.
 	uint32_t transfer_worker_offset;
 	TransferWorker *transfer_worker = _acquire_transfer_worker(p_data.size(), p_required_align, transfer_worker_offset);
 	ERR_FAIL_NULL_V(transfer_worker, ERR_BUSY);
@@ -1537,6 +1568,34 @@ Error RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p
 			DEV_ASSERT(false && "Unknown required action.");
 		} break;
 	}
+	return OK;
+}
+
+// Transfer a complete 3D base level from a compute-produced, row-aligned buffer.
+Error RenderingDevice::buffer_copy_to_texture(RID p_buffer, RID p_texture, uint32_t p_row_pitch) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	ERR_FAIL_COND_V(draw_list.active || compute_list.active || raytracing_list.active, ERR_BUSY);
+	Buffer *src = _get_buffer_from_owner(p_buffer);
+	Texture *dst = texture_owner.get_or_null(p_texture);
+	ERR_FAIL_NULL_V(src, ERR_INVALID_PARAMETER);
+	ERR_FAIL_NULL_V(dst, ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(dst->type != TEXTURE_TYPE_3D || !(dst->usage_flags & TEXTURE_USAGE_CAN_COPY_TO_BIT), ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(p_row_pitch < dst->width * get_image_format_pixel_size(dst->format) ||
+					uint64_t(p_row_pitch) * dst->height * dst->depth > src->size,
+			ERR_INVALID_PARAMETER);
+	_check_transfer_worker_buffer(src);
+	_check_transfer_worker_texture(dst);
+	if (_texture_make_mutable(dst, p_texture)) {
+		draw_graph.add_synchronization();
+	}
+	RDG::RecordedBufferToTextureCopy copy = {};
+	copy.from_buffer = src->driver_id;
+	copy.region.texture_subresource.aspect = RDD::TEXTURE_ASPECT_COLOR;
+	copy.region.texture_region_size = Vector3i(dst->width, dst->height, dst->depth);
+	copy.region.row_pitch = p_row_pitch;
+	// Track both ends: storage-write -> copy-read and copy-write -> subsequent sample.
+	draw_graph.add_texture_update(dst->driver_id, dst->draw_tracker, copy, src->draw_tracker);
+	_texture_update_shared_fallback(p_texture, dst, true);
 	return OK;
 }
 
@@ -2537,7 +2596,8 @@ RID RenderingDevice::_storage_buffer_create_internal(uint32_t p_size_bytes, Span
 		p_native_disposal->cell->rid = reserved_storage.get_id();
 		p_native_disposal->cell->serial = backing_serial;
 	}
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+	buffer.alloc_type = p_native_disposal ? RDD::MEMORY_ALLOCATION_TYPE_GPU : _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
 	if (!buffer.driver_id) {
 		if (reserved_storage.is_valid()) {
 			RDG::resource_tracker_free(buffer.draw_tracker);
@@ -2717,6 +2777,8 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 	}
 
 	ERR_FAIL_INDEX_V(format.samples, TEXTURE_SAMPLES_MAX, RID());
+	ERR_FAIL_COND_V_MSG(format.samples > TEXTURE_SAMPLES_1 && format.texture_type != TEXTURE_TYPE_2D && format.texture_type != TEXTURE_TYPE_2D_ARRAY, RID(),
+			"Multisample textures must be 2D or 2D array.");
 
 	ERR_FAIL_COND_V_MSG(format.usage_bits == 0, RID(), "No usage bits specified (at least one is needed)");
 
@@ -2834,6 +2896,7 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 
 	Texture texture;
 	format.usage_bits |= forced_usage_bits;
+	format.samples = driver->texture_get_nearest_supported_samples(format);
 	texture.driver_id = driver->texture_create(format, tv);
 	ERR_FAIL_COND_V(!texture.driver_id, RID());
 	texture.type = format.texture_type;
@@ -2959,6 +3022,95 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 	}
 
 	return id;
+}
+
+bool RenderingDevice::texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	RDD::TextureFormat format = p_format;
+	if (!p_format.shareable_formats.is_empty() && !p_format.shareable_formats.has(p_format.format)) {
+		format.shareable_formats.push_back(p_format.format);
+	}
+	return driver->texture_get_aliasing_requirements(format, r_size, r_alignment, r_memory_type_bits);
+}
+
+RID RenderingDevice::aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits) {
+	ERR_RENDER_THREAD_GUARD_V(RID());
+	RDD::AliasingPoolID driver_id = driver->aliasing_pool_create(p_size, p_memory_type_bits);
+	if (!driver_id) {
+		return RID();
+	}
+	AliasingPool pool;
+	pool.driver_id = driver_id;
+	pool.size = driver->aliasing_pool_get_size(driver_id);
+	texture_memory += pool.size;
+	return aliasing_pool_owner.make_rid(pool);
+}
+
+RID RenderingDevice::texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, RID p_pool, uint64_t p_offset) {
+	ERR_RENDER_THREAD_GUARD_V(RID());
+	AliasingPool *pool = aliasing_pool_owner.get_or_null(p_pool);
+	if (!pool) {
+		return RID();
+	}
+	RDD::TextureFormat format = p_format;
+	RDD::TextureView tv;
+	tv.format = (p_view.format_override == DATA_FORMAT_MAX) ? format.format : p_view.format_override;
+	tv.swizzle_r = p_view.swizzle_r;
+	tv.swizzle_g = p_view.swizzle_g;
+	tv.swizzle_b = p_view.swizzle_b;
+	tv.swizzle_a = p_view.swizzle_a;
+
+	Texture texture;
+	texture.driver_id = driver->texture_create_aliased(format, tv, pool->driver_id, p_offset);
+	if (!texture.driver_id) {
+		return RID();
+	}
+	texture.type = format.texture_type;
+	texture.format = format.format;
+	texture.width = format.width;
+	texture.height = format.height;
+	texture.depth = format.depth;
+	texture.layers = format.array_layers;
+	texture.mipmaps = format.mipmaps;
+	texture.base_mipmap = 0;
+	texture.base_layer = 0;
+	texture.is_resolve_buffer = format.is_resolve_buffer;
+	texture.is_discardable = format.is_discardable;
+	texture.is_subsampled = format.is_subsampled;
+	texture.usage_flags = format.usage_bits;
+	texture.samples = format.samples;
+	texture.allowed_shared_formats = format.shareable_formats;
+	texture.has_initial_data = false;
+
+	if ((format.usage_bits & (TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT))) {
+		texture.read_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_DEPTH_BIT);
+		texture.barrier_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_DEPTH_BIT);
+		if (format_has_stencil(format.format)) {
+			texture.barrier_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_STENCIL_BIT);
+		}
+	} else {
+		texture.read_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_COLOR_BIT);
+		texture.barrier_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_COLOR_BIT);
+	}
+	texture.bound = false;
+	_texture_make_mutable(&texture, RID());
+	// Backing memory is already accounted for by the aliasing pool itself.
+	RID id = texture_owner.make_rid(texture);
+	return id;
+}
+
+void RenderingDevice::texture_discard_aliased(Span<RID> p_textures) {
+	ERR_RENDER_THREAD_GUARD();
+	if (p_textures.is_empty()) {
+		return;
+	}
+	draw_graph.add_synchronization();
+	for (uint32_t i = 0; i < p_textures.size(); ++i) {
+		Texture *tex = texture_owner.get_or_null(p_textures[i]);
+		if (tex && tex->draw_tracker) {
+			draw_graph.discard_resource_tracker(tex->draw_tracker);
+		}
+	}
 }
 
 RID RenderingDevice::texture_create_shared(const TextureView &p_view, RID p_with_texture) {
@@ -3383,7 +3535,6 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 	get_compressed_image_format_block_dimensions(texture->format, block_w, block_h);
 
 	uint32_t pixel_size = get_image_format_pixel_size(texture->format);
-	uint32_t pixel_rshift = get_compressed_image_format_pixel_rshift(texture->format);
 	uint32_t block_size = get_compressed_image_format_block_byte_size(texture->format);
 
 	// The algorithm operates on two passes, one to figure out the total size the staging buffer will require to allocate and another one where the copy is actually performed.
@@ -3448,11 +3599,10 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 					}
 				}
 
-				uint32_t pitch = (width * pixel_size * block_w) >> pixel_rshift;
+				uint32_t pitch = get_compressed_image_format_pixels_shifted(texture->format, width * pixel_size * block_w);
 				uint32_t pitch_step = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP);
 				pitch = STEPIFY(pitch, pitch_step);
-				uint32_t to_allocate = pitch * height;
-				to_allocate >>= pixel_rshift;
+				uint32_t to_allocate = get_compressed_image_format_pixels_shifted(texture->format, pitch * height);
 
 				if (copy_pass) {
 					const uint8_t *read_ptr_mipmap_layer = read_ptr_mipmap + (tight_mip_size / depth) * z;
@@ -3576,7 +3726,6 @@ Error RenderingDevice::_texture_update_internal(RID p_texture, uint32_t p_layer,
 	get_compressed_image_format_block_dimensions(texture->format, block_w, block_h);
 
 	uint32_t pixel_size = get_image_format_pixel_size(texture->format);
-	uint32_t pixel_rshift = get_compressed_image_format_pixel_rshift(texture->format);
 	uint32_t block_size = get_compressed_image_format_block_byte_size(texture->format);
 
 	uint32_t region_size = texture_upload_region_size_px;
@@ -3611,7 +3760,7 @@ Error RenderingDevice::_texture_update_internal(RID p_texture, uint32_t p_layer,
 					uint32_t region_logic_w = MIN(region_size, logic_width - x);
 					uint32_t region_logic_h = MIN(region_size, logic_height - y);
 
-					uint32_t region_pitch = (region_w * pixel_size * block_w) >> pixel_rshift;
+					uint32_t region_pitch = get_compressed_image_format_pixels_shifted(texture->format, region_w * pixel_size * block_w);
 					uint32_t pitch_step = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP);
 					region_pitch = STEPIFY(region_pitch, pitch_step);
 					uint32_t to_allocate = region_pitch * region_h;
@@ -4317,10 +4466,8 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
 	uint32_t block_w, block_h;
 	get_compressed_image_format_block_dimensions(tex->format, block_w, block_h);
 
-	uint32_t pixel_size = get_image_format_pixel_size(tex->format);
-	uint32_t pixel_rshift = get_compressed_image_format_pixel_rshift(tex->format);
-
 	uint32_t w, h, d;
+	uint32_t pixel_size = get_image_format_pixel_size(tex->format);
 	uint32_t required_align = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT);
 	uint32_t pitch_step = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP);
 	uint32_t region_size = texture_download_region_size_px;
@@ -4345,7 +4492,7 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
 
 					uint32_t region_logic_w = MIN(region_size, logic_w - x);
 					uint32_t region_logic_h = MIN(region_size, logic_h - y);
-					uint32_t region_pitch = (region_w * pixel_size * block_w) >> pixel_rshift;
+					uint32_t region_pitch = get_compressed_image_format_pixels_shifted(tex->format, region_w * pixel_size * block_w);
 					region_pitch = STEPIFY(region_pitch, pitch_step);
 
 					uint32_t to_allocate = region_pitch * region_h;
@@ -4427,10 +4574,26 @@ bool RenderingDevice::texture_is_shared(RID p_texture) {
 	return tex->owner.is_valid();
 }
 
+bool RenderingDevice::texture_is_immutable(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	const Texture *tex = texture_owner.get_or_null(p_texture);
+	if (tex && tex->owner.is_valid()) {
+		tex = texture_owner.get_or_null(tex->owner);
+	}
+	// A writable usage or the first subsequent transfer creates a tracker.
+	return tex && tex->has_initial_data && !tex->draw_tracker && !tex->native_handle_exposed;
+}
+
 bool RenderingDevice::texture_is_valid(RID p_texture) {
 	ERR_RENDER_THREAD_GUARD_V(false);
 
 	return texture_owner.owns(p_texture);
+}
+
+RD::TextureSamples RenderingDevice::texture_get_nearest_supported_samples(const TextureFormat &p_format) {
+	ERR_RENDER_THREAD_GUARD_V(TEXTURE_SAMPLES_1);
+
+	return driver->texture_get_nearest_supported_samples(p_format);
 }
 
 RD::TextureFormat RenderingDevice::texture_get_format(RID p_texture) {
@@ -4679,6 +4842,15 @@ void RenderingDevice::texture_set_discardable(RID p_texture, bool p_discardable)
 	}
 }
 
+void RenderingDevice::texture_preserve_depth(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD();
+	Texture *texture = texture_owner.get_or_null(p_texture);
+	ERR_FAIL_NULL(texture);
+	ERR_FAIL_COND(!(texture->usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) || texture->owner.is_valid());
+	ERR_FAIL_NULL(texture->draw_tracker);
+	draw_graph.preserve_depth_attachment(texture->draw_tracker);
+}
+
 bool RenderingDevice::texture_is_discardable(RID p_texture) {
 	ERR_RENDER_THREAD_GUARD_V(false);
 
@@ -4865,9 +5037,11 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 			subpass.color_references.push_back(reference);
 		}
 
+		bool used_as_depth_input = false;
 		for (int j = 0; j < pass->input_attachments.size(); j++) {
 			int32_t attachment = pass->input_attachments[j];
 			RDD::AttachmentReference reference;
+			reference.aspect = RDD::TEXTURE_ASPECT_COLOR_BIT;
 			if (attachment == ATTACHMENT_UNUSED) {
 				reference.attachment = RDD::AttachmentReference::UNUSED;
 				reference.layout = RDD::TEXTURE_LAYOUT_UNDEFINED;
@@ -4876,10 +5050,19 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 				ERR_FAIL_COND_V_MSG(!(p_attachments[attachment].usage_flags & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT), RDD::RenderPassID(), "Invalid framebuffer format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it isn't marked as an input texture.");
 				ERR_FAIL_COND_V_MSG(attachment_last_pass[attachment] == i, RDD::RenderPassID(), "Invalid framebuffer format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it already was used for something else before in this pass.");
 				reference.attachment = attachment_remap[attachment];
-				reference.layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				const bool is_depth_stencil = (p_attachments[attachment].usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+				if (is_depth_stencil) {
+					ERR_FAIL_COND_V_MSG(!p_driver->has_feature(SUPPORTS_DEPTH_INPUT_ATTACHMENT), RDD::RenderPassID(), "The driver does not support depth input attachments.");
+					reference.layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+					reference.aspect = RDD::TEXTURE_ASPECT_DEPTH_BIT;
+					if (attachment == pass->depth_attachment) {
+						used_as_depth_input = true;
+					}
+				} else {
+					reference.layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				}
 				attachment_last_pass[attachment] = i;
 			}
-			reference.aspect = RDD::TEXTURE_ASPECT_COLOR_BIT;
 			subpass.input_references.push_back(reference);
 		}
 
@@ -4914,9 +5097,11 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 			int32_t attachment = pass->depth_attachment;
 			ERR_FAIL_INDEX_V_MSG(attachment, p_attachments.size(), RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), depth attachment.");
 			ERR_FAIL_COND_V_MSG(!(p_attachments[attachment].usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT), RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it's marked as depth, but it's not a depth attachment.");
-			ERR_FAIL_COND_V_MSG(attachment_last_pass[attachment] == i, RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it already was used for something else before in this pass.");
+			// The input and resolve loops already reject conflicts with color or resolve attachments.
+			ERR_FAIL_COND_V_MSG(used_as_depth_input && pass->depth_resolve_attachment != ATTACHMENT_UNUSED, RDD::RenderPassID(), "A read-only depth input attachment cannot be resolved.");
+			ERR_FAIL_COND_V_MSG(attachment_last_pass[attachment] == i && !used_as_depth_input, RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it already was used for something else before in this pass.");
 			subpass.depth_stencil_reference.attachment = attachment_remap[attachment];
-			subpass.depth_stencil_reference.layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+			subpass.depth_stencil_reference.layout = used_as_depth_input ? RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 			attachment_last_pass[attachment] = i;
 
 			if (is_multisample_first) {
@@ -4991,6 +5176,14 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 				dependency.dst_stages = (RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | RDD::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 				dependency.src_access = (RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 				dependency.dst_access = (RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_READ_BIT | RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_INPUT_ATTACHMENT_READ_BIT);
+				// Finish input reads before a subsequent subpass restores the writable depth layout.
+				for (const RDD::AttachmentReference &input : subpasses[p_src].input_references) {
+					if (input.layout == RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+						dependency.src_stages.set_flag(RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+						dependency.src_access.set_flag(RDD::BARRIER_ACCESS_INPUT_ATTACHMENT_READ_BIT);
+						break;
+					}
+				}
 				dependency.is_by_region = true;
 				subpass_dependencies.push_back(dependency);
 			};
@@ -5009,6 +5202,11 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 						if (prev_sp.depth_stencil_reference.attachment == p_remapped_att ||
 								prev_sp.depth_resolve_reference.attachment == p_remapped_att) {
 							return true;
+						}
+						for (const RDD::AttachmentReference &r : prev_sp.input_references) {
+							if (r.attachment == p_remapped_att && r.layout == RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+								return true;
+							}
 						}
 						for (const RDD::AttachmentReference &r : prev_sp.color_references) {
 							if (r.attachment == p_remapped_att) {
@@ -5599,7 +5797,10 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 	if (p_creation_bits.has_flag(BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT)) {
 		buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+
+	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Vertex buffers are assumed to be immutable unless they don't have initial data or they've been marked for storage explicitly.
@@ -5986,8 +6187,13 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	index_buffer.supports_restart_indices = p_use_restart_indices;
 	index_buffer.index_count = p_index_count;
 	uint32_t size_bytes = p_index_count * ((p_format == INDEX_BUFFER_FORMAT_UINT16) ? 2 : 4);
+	// BLAS validation also consumes max_index in release builds.
 #ifdef DEBUG_ENABLED
-	if (p_data.size()) {
+	const bool validate_indices = true;
+#else
+	const bool validate_indices = p_creation_bits.has_flag(BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+#endif
+	if (validate_indices && p_data.size()) {
 		index_buffer.max_index = 0;
 		ERR_FAIL_COND_V_MSG((uint32_t)p_data.size() != size_bytes, RID(),
 				"Default index buffer initializer array size (" + itos(p_data.size()) + ") does not match format required size (" + itos(size_bytes) + ").");
@@ -6012,9 +6218,6 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	} else {
 		index_buffer.max_index = 0xFFFFFFFF;
 	}
-#else
-	index_buffer.max_index = 0xFFFFFFFF;
-#endif
 	index_buffer.size = size_bytes;
 	index_buffer.usage = (RDD::BUFFER_USAGE_TRANSFER_FROM_BIT | RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_INDEX_BIT);
 	if (p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT)) {
@@ -6026,7 +6229,10 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	if (p_creation_bits.has_flag(BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT)) {
 		index_buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
-	index_buffer.driver_id = driver->buffer_create(index_buffer.size, index_buffer.usage, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+
+	index_buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+
+	index_buffer.driver_id = driver->buffer_create(index_buffer.size, index_buffer.usage, index_buffer.alloc_type, frames_drawn);
 	ERR_FAIL_COND_V(!index_buffer.driver_id, RID());
 
 	// Index buffers are assumed to be immutable unless they don't have initial data.
@@ -6407,6 +6613,10 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 	Buffer buffer;
 	buffer.size = p_size_bytes;
 	buffer.usage = (RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_UNIFORM_BIT);
+	if (p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT)) {
+		ERR_FAIL_COND_V(p_creation_bits.has_flag(BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT), RID());
+		buffer.usage.set_flag(RDD::BUFFER_USAGE_STORAGE_BIT);
+	}
 	if (p_creation_bits.has_flag(BUFFER_CREATION_DEVICE_ADDRESS_BIT)) {
 		buffer.usage.set_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT);
 	}
@@ -6419,11 +6629,14 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 		// stick to the known/intended use cases and scream if we deviate from it.
 		buffer.usage.clear_flag(RDD::BUFFER_USAGE_TRANSFER_TO_BIT);
 	}
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+
+	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Uniform buffers are assumed to be immutable unless they don't have initial data.
-	if (p_data.is_empty()) {
+	if (p_data.is_empty() || p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT)) {
 		buffer.draw_tracker = RDG::resource_tracker_create();
 		buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
 	}
@@ -6977,6 +7190,9 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 				RID buffer_id = uniform.get_id(0);
 				if (storage_buffer_owner.owns(buffer_id)) {
 					buffer = storage_buffer_owner.get_or_null(buffer_id);
+				} else if (uniform_buffer_owner.owns(buffer_id)) {
+					buffer = uniform_buffer_owner.get_or_null(buffer_id);
+					ERR_FAIL_COND_V_MSG(!buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT), RID(), "Uniform buffer was not created with storage usage.");
 				} else if (vertex_buffer_owner.owns(buffer_id)) {
 					buffer = vertex_buffer_owner.get_or_null(buffer_id);
 
@@ -7994,6 +8210,44 @@ RenderingDevice::FramebufferFormatID RenderingDevice::screen_get_framebuffer_for
 	Vector<AttachmentFormat> screen_attachment;
 	screen_attachment.push_back(attachment);
 	return const_cast<RenderingDevice *>(this)->framebuffer_format_create(screen_attachment);
+}
+
+// Refresh a changed presentation surface before building this frame's LUT and
+// Canvas state. Drawable acquisition still belongs to the final screen blit.
+Error RenderingDevice::screen_update_output(DisplayServerEnums::WindowID p_screen) {
+	_THREAD_SAFE_METHOD_
+	auto it = screen_swap_chains.find(p_screen);
+	if (it == screen_swap_chains.end()) {
+		return ERR_DOES_NOT_EXIST;
+	}
+	const auto surface = context->surface_get_from_window(p_screen);
+	if (context->surface_get_needs_resize(surface) || driver->swap_chain_get_format(it->value) == DATA_FORMAT_MAX) {
+		_flush_and_stall_for_all_frames();
+		return driver->swap_chain_resize(main_queue, it->value, _get_swap_chain_desired_count());
+	}
+	return OK;
+}
+
+RenderingDevice::ScreenOutput RenderingDevice::screen_get_output(DisplayServerEnums::WindowID p_screen) const {
+	_THREAD_SAFE_METHOD_
+	ScreenOutput out;
+	auto it = screen_swap_chains.find(p_screen);
+	if (it == screen_swap_chains.end()) {
+		return out;
+	}
+	out.format = driver->swap_chain_get_format(it->value);
+	if (out.format == DATA_FORMAT_MAX) {
+		return out;
+	}
+	out.color_space = driver->swap_chain_get_color_space(it->value);
+	if (out.extended()) {
+		out.paper_white = context->window_get_hdr_output_reference_luminance(p_screen);
+		out.peak = context->window_get_hdr_output_max_luminance(p_screen);
+		out.linear_unit_nits = out.color_space == COLOR_SPACE_REC2020_PQ ? out.paper_white : context->window_get_hdr_output_linear_luminance_scale(p_screen);
+		float native_headroom = context->window_get_edr_headroom(p_screen);
+		out.headroom = native_headroom > 0.f ? native_headroom : out.peak / MAX(out.linear_unit_nits, 1.f);
+	}
+	return out;
 }
 
 RenderingDevice::ColorSpace RenderingDevice::screen_get_color_space(DisplayServerEnums::WindowID p_screen) const {
@@ -10251,23 +10505,30 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 		const uint32_t *pformats = pipeline->set_formats.ptr(); // Pipeline set formats.
 
 		uint32_t first_invalid_set = UINT32_MAX; // All valid by default.
-		switch (driver_shader_change_invalidation) {
-			case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
-				first_invalid_set = 0;
-			} break;
-			case RDD::SHADER_CHANGE_INVALIDATION_INCOMPATIBLE_SETS_PLUS_CASCADE: {
-				for (uint32_t i = 0; i < pcount; i++) {
-					if (compute_list.state.sets[i].pipeline_expected_format != pformats[i]) {
-						first_invalid_set = i;
-						break;
-					}
-				}
-			} break;
-			case RDD::SHADER_CHANGE_INVALIDATION_ALL_OR_NONE_ACCORDING_TO_LAYOUT_HASH: {
-				if (compute_list.state.pipeline_shader_layout_hash != pipeline->shader_layout_hash) {
+		if (pipeline->push_constant_size != compute_list.state.pipeline_push_constant_size) {
+			// All sets must be invalidated as the pipeline layout is not compatible if the push constant range is different.
+			compute_list.state.pipeline_push_constant_size = pipeline->push_constant_size;
+			compute_list.state.push_constant_size = 0;
+			first_invalid_set = 0;
+		} else {
+			switch (driver_shader_change_invalidation) {
+				case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
 					first_invalid_set = 0;
-				}
-			} break;
+				} break;
+				case RDD::SHADER_CHANGE_INVALIDATION_INCOMPATIBLE_SETS_PLUS_CASCADE: {
+					for (uint32_t i = 0; i < pcount; i++) {
+						if (compute_list.state.sets[i].pipeline_expected_format != pformats[i]) {
+							first_invalid_set = i;
+							break;
+						}
+					}
+				} break;
+				case RDD::SHADER_CHANGE_INVALIDATION_ALL_OR_NONE_ACCORDING_TO_LAYOUT_HASH: {
+					if (compute_list.state.pipeline_shader_layout_hash != pipeline->shader_layout_hash) {
+						first_invalid_set = 0;
+					}
+				} break;
+			}
 		}
 
 		uint32_t expected_mask = 0;
@@ -16248,6 +16509,10 @@ void RenderingDevice::_free_internal(RID p_id, const MutexLock<Mutex> &p_lock) {
 		_production_disposal_enqueued(hit_sbt->production_disposal_uses);
 		frames[frame].buffers_to_dispose_of.push_back(*hit_sbt);
 		hit_sbt_owner.free(p_id);
+	} else if (aliasing_pool_owner.owns(p_id)) {
+		AliasingPool *pool = aliasing_pool_owner.get_or_null(p_id);
+		frames[frame].aliasing_pools_to_dispose_of.push_back(*pool);
+		aliasing_pool_owner.free(p_id);
 	} else {
 #ifdef DEV_ENABLED
 		ERR_PRINT("Attempted to free invalid ID: " + itos(p_id.get_id()) + " " + resource_name);
@@ -16350,6 +16615,16 @@ void RenderingDevice::draw_command_end_label() {
 	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_graph.end_label();
+}
+
+void RenderingDevice::preserve_attachment_depth(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD();
+
+	Texture *tex = texture_owner.get_or_null(p_texture);
+	if (!tex || !tex->draw_tracker) {
+		return;
+	}
+	draw_graph.preserve_attachment_depth(tex->draw_tracker);
 }
 
 String RenderingDevice::get_device_vendor_name() const {
@@ -17116,6 +17391,14 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
 #endif
 
 		frames[p_frame].textures_to_dispose_of.pop_front();
+	}
+
+	// Aliasing pools (freed strictly after all aliased textures bound to them).
+	while (frames[p_frame].aliasing_pools_to_dispose_of.front()) {
+		AliasingPool &pool = frames[p_frame].aliasing_pools_to_dispose_of.front()->get();
+		texture_memory -= pool.size;
+		driver->aliasing_pool_free(pool.driver_id);
+		frames[p_frame].aliasing_pools_to_dispose_of.pop_front();
 	}
 
 	// Buffers.
@@ -18884,17 +19167,33 @@ void RenderingDevice::_free_rids(T &p_owner, const char *p_type) {
 }
 
 void RenderingDevice::capture_timestamp(const String &p_name) {
+	_capture_timestamp(p_name, false);
+}
+
+void RenderingDevice::capture_draw_timestamp(const String &p_name) {
+	_capture_timestamp(p_name, true);
+}
+
+void RenderingDevice::_capture_timestamp(const String &p_name, bool p_draw_boundary) {
 	ERR_RENDER_THREAD_GUARD();
 	const Error rec_err = (qualification_recording || production_recording_request) ? _recording_error() : _ensure_recording_ready();
 	ERR_FAIL_COND_MSG(rec_err != OK, _recording_suspended_message(rec_err));
 
 	FLUSH_PENDING_ADOPTED_REPLAY();
-	ERR_FAIL_COND_MSG(draw_list.active && draw_list.state.draw_count > 0, "Capturing timestamps during draw list creation is not allowed. Offending timestamp was: " + p_name);
+	ERR_FAIL_COND(p_draw_boundary && (!draw_list.active || !driver->get_capabilities().draw_timestamps));
+	ERR_FAIL_COND_MSG(!p_draw_boundary && draw_list.active && draw_list.state.draw_count > 0, "Capturing timestamps during draw list creation is not allowed. Offending timestamp was: " + p_name);
 	ERR_FAIL_COND_MSG(compute_list.active && compute_list.state.dispatch_count > 0, "Capturing timestamps during compute list creation is not allowed. Offending timestamp was: " + p_name);
 	ERR_FAIL_COND_MSG(raytracing_list.active && raytracing_list.state.trace_count > 0, "Capturing timestamps during raytracing list creation is not allowed. Offending timestamp was: " + p_name);
 	ERR_FAIL_COND_MSG(frames[frame].timestamp_count >= max_timestamp_query_elements, vformat("Tried capturing more timestamps than the configured maximum (%d). You can increase this limit in the project settings under 'Debug/Settings' called 'Max Timestamp Query Elements'.", max_timestamp_query_elements));
 
-	_insert_recorded_timestamp(p_name);
+	if (p_draw_boundary) {
+		draw_graph.add_draw_list_timestamp(frames[frame].timestamp_pool, frames[frame].timestamp_count);
+		frames[frame].timestamp_names[frames[frame].timestamp_count] = p_name;
+		frames[frame].timestamp_cpu_values[frames[frame].timestamp_count] = OS::get_singleton()->get_ticks_usec();
+		frames[frame].timestamp_count++;
+	} else {
+		_insert_recorded_timestamp(p_name);
+	}
 }
 
 void RenderingDevice::_insert_recorded_timestamp(const String &p_name) {
@@ -18941,6 +19240,12 @@ uint64_t RenderingDevice::get_driver_resource(DriverResource p_resource, RID p_r
 			ERR_FAIL_NULL_V(tex, 0);
 			ERR_FAIL_COND_V(tex->qualification_return, 0);
 
+			if (p_resource != DRIVER_RESOURCE_TEXTURE_DATA_FORMAT) {
+				// Native writes bypass RD's resource trackers.
+				Texture *owner = tex->owner.is_valid() ? texture_owner.get_or_null(tex->owner) : tex;
+				ERR_FAIL_NULL_V(owner, 0);
+				owner->native_handle_exposed = true;
+			}
 			driver_id = tex->driver_id.id;
 		} break;
 		case DRIVER_RESOURCE_SAMPLER: {
@@ -19383,6 +19688,7 @@ void RenderingDevice::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("texture_resolve_multisample", "from_texture", "to_texture"), &RenderingDevice::texture_resolve_multisample);
 
 	ClassDB::bind_method(D_METHOD("texture_get_format", "texture"), &RenderingDevice::_texture_get_format);
+	ClassDB::bind_method(D_METHOD("texture_get_nearest_supported_samples", "format"), &RenderingDevice::_texture_get_nearest_supported_samples);
 #ifndef DISABLE_DEPRECATED
 	ClassDB::bind_method(D_METHOD("texture_get_native_handle", "texture"), &RenderingDevice::texture_get_native_handle);
 #endif
@@ -20233,6 +20539,11 @@ RID RenderingDevice::_texture_create_shared_from_slice(const Ref<RDTextureView> 
 	ERR_FAIL_COND_V(p_view.is_null(), RID());
 
 	return texture_create_shared_from_slice(p_view->base, p_with_texture, p_layer, p_mipmap, p_mipmaps, p_slice_type);
+}
+
+RD::TextureSamples RenderingDevice::_texture_get_nearest_supported_samples(const Ref<RDTextureFormat> &p_format) {
+	ERR_FAIL_COND_V(p_format.is_null(), TEXTURE_SAMPLES_1);
+	return texture_get_nearest_supported_samples(p_format->base);
 }
 
 Ref<RDTextureFormat> RenderingDevice::_texture_get_format(RID p_rd_texture) {

@@ -190,6 +190,16 @@ static void _android_maybe_purge_vendor_compiler_heap(uint64_t p_elapsed_usec) {
 #define RECORD_PIPELINE_STATISTICS_PATH "./pipelines.csv"
 #endif
 
+#define POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK \
+	if (powervr_rogue_shader_crash_workaround_mutex) { \
+		powervr_rogue_shader_crash_workaround_mutex->lock(); \
+	}
+
+#define POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK \
+	if (powervr_rogue_shader_crash_workaround_mutex) { \
+		powervr_rogue_shader_crash_workaround_mutex->unlock(); \
+	}
+
 /*****************/
 /**** GENERIC ****/
 /*****************/
@@ -675,6 +685,7 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	enabled_device_extension_names.clear();
 
 	_register_requested_device_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME, true);
+	_register_requested_device_extension(VK_EXT_HDR_METADATA_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_MULTIVIEW_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME, false);
@@ -700,6 +711,9 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	_register_requested_device_extension(VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, false);
+#if VULKAN_RAYTRACING_ENABLED
+	_register_requested_device_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME, false);
+#endif
 	_register_requested_device_extension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_NV_RAY_TRACING_VALIDATION_EXTENSION_NAME, false);
@@ -835,6 +849,18 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 			p_device_properties.driverVersion < VK_MAKE_VERSION(512, 503, 0) &&
 			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
 
+	// Workaround for Qualcomm Adreno 8xx (observed on Adreno 830, driver 512.800.73):
+	// When full-resolution raster passes (Main 3D + TSR + Publish) precede compute work
+	// and a subsequent full-resolution raster pass (TonemapMobile -> RGBA8 render target)
+	// in the same command buffer, Adreno 830 can corrupt an 8x4 macrotile band during GMEM
+	// store. Splitting the command buffer on compute->draw transitions isolates post-compute
+	// rasterization into a fresh command buffer synchronized via semaphore.
+	driver_workarounds.avoid_draw_after_compute =
+			p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
+			p_device_properties.deviceID >= 0x44000000 && // Adreno 8xx
+			p_device_properties.deviceID < 0x45000000 &&
+			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
+
 	// Don't print pipeline compilation errors on Adreno 660, as they are expected to happen on this device with ubershaders.
 	// Unhandled error cases will still pop up elsewhere in RD. (eg. when attempting to bind an invalid pipeline.)
 	driver_workarounds.dont_print_on_render_pipeline_creation_failure =
@@ -863,6 +889,27 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 				p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
 				strstr(p_driver_properties->driverInfo, "Compiler Version: EV031.32.02.") != nullptr;
 	}
+
+	// Workaround for a bug in NVIDIA drivers where submitting a render pass with no bound pipeline and an attachment using the "Don't Care" store operation causes a crash.
+	driver_workarounds.avoid_store_op_dont_care_in_draw_list_with_no_bound_pipeline = (p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_NVIDIA);
+
+	// Workaround for shader compilers ("libufwriter.so") in PowerVR Rogue GPUs (and some B-Series BXM-8-256) where creating shader modules or pipelines concurrently causes a crash.
+	if (p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_IMGTEC && (strstr(p_device_properties.deviceName, "Rogue") != nullptr || strstr(p_device_properties.deviceName, "BXM-8-256") != nullptr)) {
+		powervr_rogue_shader_crash_workaround_mutex = memnew(BinaryMutex); // Non-null mutex pointer enables the workaround.
+	}
+	// Workaround a shader compiler bug on Qualcomm Adreno 7xx/8xx GPUs (e.g. Adreno 730 QCC, Adreno 830 QCC)
+	// where re-spirv's eager function inlining and synthetic OpLoopMerge wrappers inflate fragment
+	// shader CFGs (2100+ basic blocks, 116+ loops in ange_unified tile lighting and forward passes),
+	// causing QCC to drop hardware synchronization barriers on Adreno 8xx (8x4/8x8 wavefront corruption)
+	// and suffer catastrophic DRAM register spilling + miscompilation on Adreno 7xx (100+ ms water pass).
+	// Passing raw SPIR-V with native VkSpecializationInfo avoids the bug, cuts instruction count by ~44%,
+	// and dramatically raises ALU occupancy across both Adreno 7xx and 8xx.
+	adreno_8xx_disable_respv_workaround =
+			p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
+			((p_device_properties.deviceID >= 0x43000000u && p_device_properties.deviceID < 0x45000000u) ||
+					strstr(p_device_properties.deviceName, "Adreno (TM) 7") != nullptr ||
+					strstr(p_device_properties.deviceName, "Adreno (TM) 8") != nullptr) &&
+			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
 
 	// Workaround for Qualcomm Adreno proprietary Vulkan/KGSL command-buffer barrier/dispatch cliff:
 	// Adreno 740 hits severe KGSL submission/CP stalls when a single VkCommandBuffer accumulates
@@ -1060,6 +1107,8 @@ static uint32_t _align_up(uint32_t size, uint32_t alignment) {
 Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 	// Fill device family and version.
 	device_capabilities.device_family = DEVICE_VULKAN;
+	device_capabilities.fragment_stores_and_atomics = requested_device_features.fragmentStoresAndAtomics;
+	device_capabilities.draw_timestamps = physical_device_properties.limits.timestampComputeAndGraphics;
 	device_capabilities.version_major = VK_API_VERSION_MAJOR(physical_device_properties.apiVersion);
 	device_capabilities.version_minor = VK_API_VERSION_MINOR(physical_device_properties.apiVersion);
 
@@ -1090,6 +1139,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDevice16BitStorageFeaturesKHR storage_feature = {};
 		VkPhysicalDeviceMultiviewFeatures multiview_features = {};
 		VkPhysicalDevicePipelineCreationCacheControlFeatures pipeline_cache_control_features = {};
+		VkPhysicalDeviceRayQueryFeaturesKHR ray_query_features = {};
 		VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control_features = {};
 		VkPhysicalDeviceMaintenance4Features maintenance_4_features = {};
 		VkPhysicalDeviceVulkanMemoryModelFeatures memory_model_features = {};
@@ -1155,6 +1205,12 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			pipeline_cache_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
 			pipeline_cache_control_features.pNext = next_features;
 			next_features = &pipeline_cache_control_features;
+		}
+
+		if (enabled_device_extension_names.has(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+			ray_query_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+			ray_query_features.pNext = next_features;
+			next_features = &ray_query_features;
 		}
 
 		// Godot creates VkInstance with app_info.apiVersion <= VK_API_VERSION_1_2, so query
@@ -1292,6 +1348,9 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 
 		if (enabled_device_extension_names.has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
 			acceleration_structure_capabilities.acceleration_structure_support = acceleration_structure_features.accelerationStructure;
+		}
+		if (enabled_device_extension_names.has(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+			ray_query_support = ray_query_features.rayQuery;
 		}
 
 		if (enabled_device_extension_names.has(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
@@ -1649,6 +1708,14 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		create_info_next = &acceleration_structure_features;
 	}
 
+	VkPhysicalDeviceRayQueryFeaturesKHR ray_query_features = {};
+	if (ray_query_support) {
+		ray_query_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+		ray_query_features.pNext = create_info_next;
+		ray_query_features.rayQuery = VK_TRUE;
+		create_info_next = &ray_query_features;
+	}
+
 	VkPhysicalDeviceRayTracingPipelineFeaturesKHR raytracing_pipeline_features = {};
 	if (raytracing_capabilities.raytracing_pipeline_support) {
 		raytracing_pipeline_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
@@ -1745,6 +1812,10 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 			device_functions.CreateRenderPass2KHR = PFN_vkCreateRenderPass2KHR(functions.GetDeviceProcAddr(vk_device, "vkCreateRenderPass2KHR"));
 			device_functions.EndRenderPass2KHR = PFN_vkCmdEndRenderPass2KHR(functions.GetDeviceProcAddr(vk_device, "vkCmdEndRenderPass2KHR"));
 		}
+		if (enable_1_2_features && !device_functions.CreateRenderPass2KHR) {
+			device_functions.CreateRenderPass2KHR = PFN_vkCreateRenderPass2KHR(functions.GetDeviceProcAddr(vk_device, "vkCreateRenderPass2"));
+			device_functions.EndRenderPass2KHR = PFN_vkCmdEndRenderPass2KHR(functions.GetDeviceProcAddr(vk_device, "vkCmdEndRenderPass2"));
+		}
 
 		// Debug marker extensions.
 		if (enabled_device_extension_names.has(VK_EXT_DEBUG_MARKER_EXTENSION_NAME)) {
@@ -1762,6 +1833,7 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		// Device raytracing extensions.
 		if (enabled_device_extension_names.has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
 			device_functions.CreateAccelerationStructureKHR = PFN_vkCreateAccelerationStructureKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateAccelerationStructureKHR"));
+			device_functions.GetAccelerationStructureDeviceAddressKHR = PFN_vkGetAccelerationStructureDeviceAddressKHR(functions.GetDeviceProcAddr(vk_device, "vkGetAccelerationStructureDeviceAddressKHR"));
 			device_functions.DestroyAccelerationStructureKHR = PFN_vkDestroyAccelerationStructureKHR(functions.GetDeviceProcAddr(vk_device, "vkDestroyAccelerationStructureKHR"));
 			device_functions.GetAccelerationStructureBuildSizesKHR = PFN_vkGetAccelerationStructureBuildSizesKHR(functions.GetDeviceProcAddr(vk_device, "vkGetAccelerationStructureBuildSizesKHR"));
 			device_functions.CmdBuildAccelerationStructuresKHR = PFN_vkCmdBuildAccelerationStructuresKHR(functions.GetDeviceProcAddr(vk_device, "vkCmdBuildAccelerationStructuresKHR"));
@@ -1789,6 +1861,10 @@ Error RenderingDeviceDriverVulkan::_initialize_allocator() {
 	if (buffer_device_address_support) {
 		allocator_info.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 	}
+	// See GH-125146 for context.
+	if (physical_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_AMD && physical_device_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+		allocator_info.flags |= VMA_ALLOCATOR_CREATE_IGNORE_MAX_MEMORY_ALLOCATION_COUNT_BIT;
+	}
 	if (enabled_device_extension_names.has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
 		allocator_info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
@@ -1804,6 +1880,24 @@ Error RenderingDeviceDriverVulkan::_initialize_allocator() {
 #endif
 	VkResult err = vmaCreateAllocator(&allocator_info, &allocator);
 	ERR_FAIL_COND_V_MSG(err, ERR_CANT_CREATE, vformat("Couldn't create Vulkan memory allocator (VkResult error %d).", err));
+
+	// Check for device local, host visible and host coherent memory support.
+	const VkPhysicalDeviceMemoryProperties *memory_properties = nullptr;
+	vmaGetMemoryProperties(allocator, &memory_properties);
+
+	const VkMemoryPropertyFlags device_local_host_visible_host_coherent_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+	for (uint32_t i = 0; i < memory_properties->memoryTypeCount; i++) {
+		const VkMemoryType &memory_type = memory_properties->memoryTypes[i];
+
+		if ((memory_type.propertyFlags & device_local_host_visible_host_coherent_flags) == device_local_host_visible_host_coherent_flags) {
+			// Above 256 MiB is a good indicator for ReBAR or cache-coherent UMA support.
+			if (memory_properties->memoryHeaps[memory_type.heapIndex].size > (256 * 1024 * 1024)) {
+				device_local_host_visible_host_coherent_memory_support = true;
+				break;
+			}
+		}
+	}
 
 	return OK;
 }
@@ -3781,7 +3875,7 @@ void RenderingDeviceDriverVulkan::_destroy_bda_transfer_pipelines() {
 static void _convert_subpass_attachments(const VkAttachmentReference2 *p_attachment_references_2, uint32_t p_attachment_references_count, TightLocalVector<VkAttachmentReference> &r_attachment_references) {
 	r_attachment_references.resize(p_attachment_references_count);
 	for (uint32_t i = 0; i < p_attachment_references_count; i++) {
-		// Ignore sType, pNext and aspectMask (which is currently unused).
+		// Legacy render passes cannot specify an input aspect mask.
 		r_attachment_references[i].attachment = p_attachment_references_2[i].attachment;
 		r_attachment_references[i].layout = p_attachment_references_2[i].layout;
 	}
@@ -4012,7 +4106,7 @@ void RenderingDeviceDriverVulkan::_set_object_name(VkObjectType p_object_type, u
 		// Debug marker extensions.
 		CharString obj_data = p_object_name.utf8();
 		VkDebugMarkerObjectNameInfoEXT name_info;
-		name_info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
+		name_info.sType = VK_STRUCTURE_TYPE_DEBUG_MARKER_OBJECT_NAME_INFO_EXT;
 		name_info.pNext = nullptr;
 		name_info.objectType = _convert_to_debug_report_objectType(p_object_type);
 		name_info.object = p_object_handle;
@@ -4255,8 +4349,13 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 			}
 		} break;
 		case MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE: {
-			// This driver does not report SUPPORTS_GPU_MAPPABLE_BUFFER.
-			ERR_FAIL_V_MSG(BufferID(), "GPU mappable buffers are unsupported on this device.");
+			if (device_local_host_visible_host_coherent_memory_support) {
+				vma_usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+				alloc_create_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+				alloc_create_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+			} else {
+				ERR_FAIL_V_MSG(BufferID(), "GPU mappable buffers are unsupported on this device.");
+			}
 		} break;
 	}
 
@@ -4560,6 +4659,10 @@ VkSampleCountFlagBits RenderingDeviceDriverVulkan::_ensure_supported_sample_coun
 	return VK_SAMPLE_COUNT_1_BIT;
 }
 
+RDD::TextureSamples RenderingDeviceDriverVulkan::texture_get_nearest_supported_samples(const TextureFormat &p_format) {
+	return TextureSamples(Math::get_shift_from_power_of_2((uint32_t)_ensure_supported_sample_count(p_format.samples)));
+}
+
 RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &p_format, const TextureView &p_view) {
 	ERR_FAIL_INDEX_V(p_view.format, DATA_FORMAT_MAX, TextureID());
 	ERR_FAIL_INDEX_V(p_view.swizzle_r, TEXTURE_SWIZZLE_MAX, TextureID());
@@ -4621,7 +4724,8 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 	create_info.mipLevels = p_format.mipmaps;
 	create_info.arrayLayers = p_format.array_layers;
 
-	create_info.samples = _ensure_supported_sample_count(p_format.samples);
+	ERR_FAIL_COND_V_MSG(texture_get_nearest_supported_samples(p_format) != p_format.samples, TextureID(), "Unsupported sample count.");
+	create_info.samples = RD_TO_VK_SAMPLE_COUNT[p_format.samples];
 	create_info.tiling = (p_format.usage_bits & TEXTURE_USAGE_CPU_READ_BIT) ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
 
 	// Usage.
@@ -4667,32 +4771,33 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 	VmaAllocationCreateInfo alloc_create_info = {};
 	alloc_create_info.flags = (p_format.usage_bits & TEXTURE_USAGE_CPU_READ_BIT) ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT : 0;
 
-	if (p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT) {
+	// Probe the actual transient image. Some devices expose lazy heaps which are
+	// incompatible with a particular format or sample count. Keep the original
+	// usage intact on fallback, including any sampling, transfer or storage bits.
+	constexpr VkImageUsageFlags attachments = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+	if ((p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT) && !(p_format.usage_bits & TEXTURE_USAGE_CPU_READ_BIT) &&
+			(create_info.usage & attachments) && !(create_info.usage & ~attachments)) {
+		VmaAllocationCreateInfo lazy = {};
+		lazy.usage = VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED;
+		lazy.requiredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+		create_info.usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 		uint32_t memory_type_index = 0;
-		VmaAllocationCreateInfo lazy_memory_requirements = alloc_create_info;
-		lazy_memory_requirements.usage = VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED;
-		VkResult result = vmaFindMemoryTypeIndex(allocator, UINT32_MAX, &lazy_memory_requirements, &memory_type_index);
-		if (VK_SUCCESS == result) {
-			alloc_create_info = lazy_memory_requirements;
-			create_info.usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
-			// VUID-VkImageCreateInfo-usage-00963 :
-			// If usage includes VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
-			// then bits other than VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-			// and VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT must not be set.
-			create_info.usage &= (VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+		if (vmaFindMemoryTypeIndexForImageInfo(allocator, &create_info, &lazy, &memory_type_index) == VK_SUCCESS) {
+			alloc_create_info = lazy;
 		} else {
-			alloc_create_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+			create_info.usage &= ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 		}
-	} else if (p_format.usage_bits & TEXTURE_USAGE_CPU_READ_BIT) {
-		alloc_create_info.preferredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-	} else {
-		alloc_create_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	}
 
-	if (image_size <= SMALL_ALLOCATION_MAX_SIZE) {
-		uint32_t mem_type_index = 0;
-		vmaFindMemoryTypeIndexForImageInfo(allocator, &create_info, &alloc_create_info, &mem_type_index);
-		alloc_create_info.pool = _find_or_create_small_allocs_pool(mem_type_index);
+	// Lazy allocations imply DEDICATED_MEMORY_BIT and cannot use our small pools.
+	if (alloc_create_info.usage != VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED) {
+		alloc_create_info.preferredFlags = (p_format.usage_bits & TEXTURE_USAGE_CPU_READ_BIT) ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		if (image_size <= SMALL_ALLOCATION_MAX_SIZE) {
+			uint32_t mem_type_index = 0;
+			if (vmaFindMemoryTypeIndexForImageInfo(allocator, &create_info, &alloc_create_info, &mem_type_index) == VK_SUCCESS) {
+				alloc_create_info.pool = _find_or_create_small_allocs_pool(mem_type_index);
+			}
+		}
 	}
 
 	// Create.
@@ -4811,7 +4916,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 	tex_info->allocation.handle = allocation;
 	tex_info->is_subsampled = (create_info.flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT) != 0;
 #ifdef DEBUG_ENABLED
-	tex_info->transient = (p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT) != 0;
+	tex_info->transient = (create_info.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0;
 #endif
 	vmaGetAllocationInfo(allocator, tex_info->allocation.handle, &tex_info->allocation.info);
 
@@ -4819,6 +4924,163 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 	print_line(vformat("vkCreateImageView: 0x%uX for 0x%uX", uint64_t(vk_image_view), uint64_t(vk_image)));
 #endif
 
+	return TextureID(tex_info);
+}
+
+void RenderingDeviceDriverVulkan::_fill_aliased_image_create_info(const TextureFormat &p_format, VkImageCreateInfo &r_create_info) {
+	r_create_info = {};
+	r_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	r_create_info.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+	if (p_format.texture_type == TEXTURE_TYPE_CUBE || p_format.texture_type == TEXTURE_TYPE_CUBE_ARRAY) {
+		r_create_info.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+	}
+	r_create_info.imageType = RD_TEX_TYPE_TO_VK_IMG_TYPE[p_format.texture_type];
+	r_create_info.format = RD_TO_VK_FORMAT[p_format.format];
+	r_create_info.extent.width = p_format.width;
+	r_create_info.extent.height = p_format.height;
+	r_create_info.extent.depth = p_format.depth;
+	r_create_info.mipLevels = p_format.mipmaps;
+	r_create_info.arrayLayers = p_format.array_layers;
+	r_create_info.samples = _ensure_supported_sample_count(p_format.samples);
+	r_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+	if (p_format.usage_bits & TEXTURE_USAGE_SAMPLING_BIT) {
+		r_create_info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) {
+		r_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_COLOR_ATTACHMENT_BIT) {
+		r_create_info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	}
+	if (p_format.usage_bits & (TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT)) {
+		r_create_info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT) {
+		r_create_info.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+	}
+	if (p_format.usage_bits & (TEXTURE_USAGE_CAN_UPDATE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT)) {
+		r_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_CAN_COPY_FROM_BIT) {
+		r_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	}
+	r_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	r_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+bool RenderingDeviceDriverVulkan::texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits) {
+	if (physical_device_properties.apiVersion < VK_API_VERSION_1_1) {
+		return false;
+	}
+	if (!p_format.shareable_formats.is_empty() || (p_format.usage_bits & (TEXTURE_USAGE_CPU_READ_BIT | TEXTURE_USAGE_TRANSIENT_BIT)) || p_format.is_subsampled) {
+		return false;
+	}
+	VkImageCreateInfo create_info;
+	_fill_aliased_image_create_info(p_format, create_info);
+	VkImage tmp_image = VK_NULL_HANDLE;
+	if (vkCreateImage(vk_device, &create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE), &tmp_image) != VK_SUCCESS) {
+		return false;
+	}
+	VkMemoryRequirements mem_req = {};
+	vkGetImageMemoryRequirements(vk_device, tmp_image, &mem_req);
+	vkDestroyImage(vk_device, tmp_image, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE));
+	if (mem_req.size == 0 || mem_req.memoryTypeBits == 0) {
+		return false;
+	}
+	r_size = mem_req.size;
+	r_alignment = MAX(uint64_t(mem_req.alignment), uint64_t(1));
+	r_memory_type_bits = mem_req.memoryTypeBits;
+	return true;
+}
+
+RDD::AliasingPoolID RenderingDeviceDriverVulkan::aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits) {
+	if (p_size == 0 || p_memory_type_bits == 0) {
+		return AliasingPoolID();
+	}
+	VkMemoryRequirements mem_req = {};
+	mem_req.size = p_size;
+	mem_req.alignment = 65536;
+	mem_req.memoryTypeBits = p_memory_type_bits;
+
+	VmaAllocationCreateInfo alloc_ci = {};
+	alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	alloc_ci.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+	VmaAllocation allocation = nullptr;
+	VmaAllocationInfo alloc_info = {};
+	VkResult err = vmaAllocateMemory(allocator, &mem_req, &alloc_ci, &allocation, &alloc_info);
+	if (err != VK_SUCCESS || allocation == nullptr) {
+		return AliasingPoolID();
+	}
+
+	AliasingPoolInfo *pool_info = memnew(AliasingPoolInfo);
+	pool_info->allocation = allocation;
+	pool_info->size = alloc_info.size;
+	return AliasingPoolID(pool_info);
+}
+
+void RenderingDeviceDriverVulkan::aliasing_pool_free(AliasingPoolID p_pool) {
+	AliasingPoolInfo *pool_info = (AliasingPoolInfo *)p_pool.id;
+	if (!pool_info) {
+		return;
+	}
+	if (pool_info->allocation) {
+		vmaFreeMemory(allocator, pool_info->allocation);
+	}
+	memdelete(pool_info);
+}
+
+uint64_t RenderingDeviceDriverVulkan::aliasing_pool_get_size(AliasingPoolID p_pool) {
+	const AliasingPoolInfo *pool_info = (const AliasingPoolInfo *)p_pool.id;
+	return pool_info ? pool_info->size : 0;
+}
+
+RDD::TextureID RenderingDeviceDriverVulkan::texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, AliasingPoolID p_pool, uint64_t p_offset) {
+	const AliasingPoolInfo *pool_info = (const AliasingPoolInfo *)p_pool.id;
+	if (!pool_info || !pool_info->allocation) {
+		return TextureID();
+	}
+	VkImageCreateInfo create_info;
+	_fill_aliased_image_create_info(p_format, create_info);
+
+	VkImage vk_image = VK_NULL_HANDLE;
+	VkResult err = vmaCreateAliasingImage2(allocator, pool_info->allocation, p_offset, &create_info, &vk_image);
+	if (err != VK_SUCCESS || vk_image == VK_NULL_HANDLE) {
+		return TextureID();
+	}
+
+	VkImageViewCreateInfo image_view_create_info = {};
+	image_view_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	image_view_create_info.image = vk_image;
+	image_view_create_info.viewType = (VkImageViewType)p_format.texture_type;
+	image_view_create_info.format = RD_TO_VK_FORMAT[p_view.format];
+	image_view_create_info.components.r = (VkComponentSwizzle)p_view.swizzle_r;
+	image_view_create_info.components.g = (VkComponentSwizzle)p_view.swizzle_g;
+	image_view_create_info.components.b = (VkComponentSwizzle)p_view.swizzle_b;
+	image_view_create_info.components.a = (VkComponentSwizzle)p_view.swizzle_a;
+	image_view_create_info.subresourceRange.levelCount = create_info.mipLevels;
+	image_view_create_info.subresourceRange.layerCount = create_info.arrayLayers;
+	if ((p_format.usage_bits & (TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT))) {
+		image_view_create_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	} else {
+		image_view_create_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	}
+
+	VkImageView vk_image_view = VK_NULL_HANDLE;
+	err = vkCreateImageView(vk_device, &image_view_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE_VIEW), &vk_image_view);
+	if (err != VK_SUCCESS) {
+		vkDestroyImage(vk_device, vk_image, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE));
+		return TextureID();
+	}
+
+	TextureInfo *tex_info = VersatileResource::allocate<TextureInfo>(resources_allocator);
+	tex_info->vk_image = vk_image;
+	tex_info->vk_view = vk_image_view;
+	tex_info->rd_format = p_format.format;
+	tex_info->vk_create_info = create_info;
+	tex_info->vk_view_create_info = image_view_create_info;
+	tex_info->allocation = {};
+	tex_info->is_aliased = true;
 	return TextureID(tex_info);
 }
 
@@ -4869,7 +5131,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared(TextureID p_or
 	const TextureInfo *owner_tex_info = (const TextureInfo *)p_original_texture.id;
 	ERR_FAIL_NULL_V(owner_tex_info, TextureID());
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_COND_V(!owner_tex_info->allocation.handle && !owner_tex_info->created_from_extension, TextureID());
+	ERR_FAIL_COND_V(!owner_tex_info->allocation.handle && !owner_tex_info->created_from_extension && !owner_tex_info->is_aliased, TextureID());
 #endif
 	VkImageViewCreateInfo image_view_create_info = owner_tex_info->vk_view_create_info;
 	image_view_create_info.format = RD_TO_VK_FORMAT[p_view.format];
@@ -4915,6 +5177,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared(TextureID p_or
 	tex_info->vk_view = new_vk_image_view;
 	tex_info->vk_view_create_info = image_view_create_info;
 	tex_info->allocation = {};
+	tex_info->is_aliased = false;
 
 #if PRINT_NATIVE_COMMANDS
 	print_line(vformat("vkCreateImageView: 0x%uX for 0x%uX", uint64_t(new_vk_image_view), uint64_t(owner_tex_info->vk_view_create_info.image)));
@@ -4932,7 +5195,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared_from_slice(Tex
 	const TextureInfo *owner_tex_info = (const TextureInfo *)p_original_texture.id;
 	ERR_FAIL_NULL_V(owner_tex_info, TextureID());
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_COND_V(!owner_tex_info->allocation.handle && !owner_tex_info->created_from_extension, TextureID());
+	ERR_FAIL_COND_V(!owner_tex_info->allocation.handle && !owner_tex_info->created_from_extension && !owner_tex_info->is_aliased, TextureID());
 #endif
 
 	VkImageViewCreateInfo image_view_create_info = owner_tex_info->vk_view_create_info;
@@ -4974,6 +5237,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared_from_slice(Tex
 	tex_info->vk_view = new_vk_image_view;
 	tex_info->vk_view_create_info = image_view_create_info;
 	tex_info->allocation = {};
+	tex_info->is_aliased = false;
 
 #if PRINT_NATIVE_COMMANDS
 	print_line(vformat("vkCreateImageView: 0x%uX for 0x%uX (%d %d %d %d)", uint64_t(new_vk_image_view), uint64_t(owner_tex_info->vk_view_create_info.image), p_mipmap, p_mipmaps, p_layer, p_layers));
@@ -4986,7 +5250,11 @@ void RenderingDeviceDriverVulkan::texture_free(TextureID p_texture) {
 	TextureInfo *tex_info = (TextureInfo *)p_texture.id;
 	ERR_FAIL_NULL(tex_info);
 	vkDestroyImageView(vk_device, tex_info->vk_view, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE_VIEW));
-	if (tex_info->allocation.handle) {
+	if (tex_info->is_aliased) {
+		if (tex_info->vk_image != VK_NULL_HANDLE) {
+			vkDestroyImage(vk_device, tex_info->vk_image, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE));
+		}
+	} else if (tex_info->allocation.handle) {
 		if (!Engine::get_singleton()->is_extra_gpu_memory_tracking_enabled()) {
 			vmaDestroyImage(allocator, tex_info->vk_view_create_info.image, tex_info->allocation.handle);
 		} else {
@@ -5337,7 +5605,15 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		ERR_FAIL_INDEX(p_texture_barriers[i].next_layout, TEXTURE_LAYOUT_MAX);
 	}
 
-	VkMemoryBarrier *vk_memory_barriers = ALLOCA_ARRAY(VkMemoryBarrier, p_memory_barriers.size());
+	// ange_vk_barrier_heap_fallback_v1
+	TightLocalVector<VkMemoryBarrier> heap_memory_barriers;
+	VkMemoryBarrier *vk_memory_barriers = nullptr;
+	if (p_memory_barriers.size() > 64) {
+		heap_memory_barriers.resize(p_memory_barriers.size());
+		vk_memory_barriers = heap_memory_barriers.ptr();
+	} else {
+		vk_memory_barriers = ALLOCA_ARRAY(VkMemoryBarrier, p_memory_barriers.size());
+	}
 	for (uint32_t i = 0; i < p_memory_barriers.size(); i++) {
 		vk_memory_barriers[i] = {};
 		vk_memory_barriers[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -5345,7 +5621,14 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		vk_memory_barriers[i].dstAccessMask = _rd_to_vk_access_flags(p_memory_barriers[i].dst_access) & ~VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 	}
 
-	VkBufferMemoryBarrier *vk_buffer_barriers = ALLOCA_ARRAY(VkBufferMemoryBarrier, p_buffer_barriers.size());
+	TightLocalVector<VkBufferMemoryBarrier> heap_buffer_barriers;
+	VkBufferMemoryBarrier *vk_buffer_barriers = nullptr;
+	if (p_buffer_barriers.size() > 64) {
+		heap_buffer_barriers.resize(p_buffer_barriers.size());
+		vk_buffer_barriers = heap_buffer_barriers.ptr();
+	} else {
+		vk_buffer_barriers = ALLOCA_ARRAY(VkBufferMemoryBarrier, p_buffer_barriers.size());
+	}
 	for (uint32_t i = 0; i < p_buffer_barriers.size(); i++) {
 		vk_buffer_barriers[i] = {};
 		vk_buffer_barriers[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -5358,7 +5641,14 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		vk_buffer_barriers[i].size = p_buffer_barriers[i].size;
 	}
 
-	VkImageMemoryBarrier *vk_image_barriers = ALLOCA_ARRAY(VkImageMemoryBarrier, p_texture_barriers.size());
+	TightLocalVector<VkImageMemoryBarrier> heap_image_barriers;
+	VkImageMemoryBarrier *vk_image_barriers = nullptr;
+	if (p_texture_barriers.size() > 64) {
+		heap_image_barriers.resize(p_texture_barriers.size());
+		vk_image_barriers = heap_image_barriers.ptr();
+	} else {
+		vk_image_barriers = ALLOCA_ARRAY(VkImageMemoryBarrier, p_texture_barriers.size());
+	}
 	for (uint32_t i = 0; i < p_texture_barriers.size(); i++) {
 		const TextureInfo *tex_info = (const TextureInfo *)p_texture_barriers[i].texture.id;
 		vk_image_barriers[i] = {};
@@ -6280,9 +6570,8 @@ RDD::CommandQueueID RenderingDeviceDriverVulkan::command_queue_create(CommandQue
 
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 	if (swappy_frame_pacer_enable) {
-		VkQueue selected_queue;
-		vkGetDeviceQueue(vk_device, family_index, picked_queue_index, &selected_queue);
-		SwappyVk_setQueueFamilyIndex(vk_device, selected_queue, family_index);
+		// Reuse the stored VkQueue handle; the Android Emulator's gfxstream driver returns a different one from each vkGetDeviceQueue() call.
+		SwappyVk_setQueueFamilyIndex(vk_device, queue_family[picked_queue_index].queue, family_index);
 	}
 #endif
 
@@ -6882,7 +7171,36 @@ struct FormatCandidate {
 	RDD::ColorSpace rdd_colorspace;
 };
 
-bool RenderingDeviceDriverVulkan::_determine_swap_chain_format(RenderingContextDriver::SurfaceID p_surface, VkFormat &r_format, VkColorSpaceKHR &r_color_space, RDD::ColorSpace &r_rdd_color_space) {
+void RenderingDeviceDriverVulkan::_apply_swap_chain_hdr_metadata(SwapChain *p_swap_chain) {
+	if (p_swap_chain->rdd_color_space != COLOR_SPACE_REC2020_PQ || !enabled_device_extension_names.has(VK_EXT_HDR_METADATA_EXTENSION_NAME)) {
+		return;
+	}
+	const float peak_nits = MAX(context_driver->surface_get_hdr_output_max_luminance(p_swap_chain->surface), 100.0f);
+	const float paper_white = MAX(context_driver->surface_get_hdr_output_reference_luminance(p_swap_chain->surface), 80.0f);
+	if (Math::is_equal_approx(peak_nits, p_swap_chain->hdr_meta_peak_nits) && Math::is_equal_approx(paper_white, p_swap_chain->hdr_meta_paper_white_nits)) {
+		return;
+	}
+	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
+	auto set_metadata = PFN_vkSetHdrMetadataEXT(functions.GetDeviceProcAddr(vk_device, "vkSetHdrMetadataEXT"));
+	if (!set_metadata) {
+		return;
+	}
+	VkHdrMetadataEXT hdr_metadata{};
+	hdr_metadata.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
+	hdr_metadata.displayPrimaryRed = { 0.708f, 0.292f };
+	hdr_metadata.displayPrimaryGreen = { 0.170f, 0.797f };
+	hdr_metadata.displayPrimaryBlue = { 0.131f, 0.046f };
+	hdr_metadata.whitePoint = { 0.3127f, 0.3290f };
+	hdr_metadata.maxLuminance = peak_nits;
+	hdr_metadata.minLuminance = 0.005f;
+	hdr_metadata.maxContentLightLevel = peak_nits;
+	hdr_metadata.maxFrameAverageLightLevel = CLAMP(paper_white * 2.0f, 80.0f, peak_nits);
+	set_metadata(vk_device, 1, &p_swap_chain->vk_swapchain, &hdr_metadata);
+	p_swap_chain->hdr_meta_peak_nits = peak_nits;
+	p_swap_chain->hdr_meta_paper_white_nits = paper_white;
+}
+
+bool RenderingDeviceDriverVulkan::_determine_swap_chain_format(RenderingContextDriver::SurfaceID p_surface, VkFormat &r_format, VkColorSpaceKHR &r_color_space, RDD::ColorSpace &r_rdd_color_space, bool p_force_sdr) {
 	DEV_ASSERT(p_surface != 0);
 
 	RenderingContextDriverVulkan::Surface *surface = (RenderingContextDriverVulkan::Surface *)(p_surface);
@@ -6910,14 +7228,15 @@ bool RenderingDeviceDriverVulkan::_determine_swap_chain_format(RenderingContextD
 	if (format_count == 1 && formats[0].format == VK_FORMAT_UNDEFINED) {
 		r_format = VK_FORMAT_B8G8R8A8_UNORM;
 		r_color_space = formats[0].colorSpace;
-		return true;
+		r_rdd_color_space = COLOR_SPACE_REC709_NONLINEAR_SRGB;
+		return r_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 	}
 
 	bool colorspace_supported = context_driver->is_colorspace_supported();
-	bool hdr_output_requested = context_driver->surface_get_hdr_output_enabled(p_surface);
+	bool hdr_output_requested = !p_force_sdr && context_driver->surface_get_hdr_output_enabled(p_surface);
 
 	// Determine which formats to prefer based on the requested capabilities.
-	FixedVector<FormatCandidate, 6> preferred_formats;
+	FixedVector<FormatCandidate, 10> preferred_formats;
 	if (hdr_output_requested) {
 		// Our preferred HDR format is 16-bit float + extended linear.
 		if (context_driver->is_colorspace_externally_managed()) {
@@ -6928,7 +7247,11 @@ bool RenderingDeviceDriverVulkan::_determine_swap_chain_format(RenderingContextD
 			// SRGB_NONLINEAR_KHR is required for some NVIDIA drivers that support HDR output but do not support PASS_THROUGH_EXT.
 			preferred_formats.push_back({ VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, COLOR_SPACE_REC709_LINEAR });
 		} else if (colorspace_supported) {
+#ifndef ANDROID_ENABLED
 			preferred_formats.push_back({ VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT, COLOR_SPACE_REC709_LINEAR });
+#endif
+			preferred_formats.push_back({ VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT, COLOR_SPACE_REC2020_PQ });
+			preferred_formats.push_back({ VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT, COLOR_SPACE_REC2020_PQ });
 		}
 	}
 
@@ -6939,6 +7262,9 @@ bool RenderingDeviceDriverVulkan::_determine_swap_chain_format(RenderingContextD
 		preferred_formats.push_back({ VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_PASS_THROUGH_EXT, COLOR_SPACE_REC709_NONLINEAR_SRGB });
 	}
 
+	if (!p_force_sdr && colorspace_supported && !hdr_output_requested) {
+		preferred_formats.push_back({ VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT, COLOR_SPACE_DISPLAY_P3_SRGB });
+	}
 	// These formats are always considered for SDR.
 	preferred_formats.push_back({ VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, COLOR_SPACE_REC709_NONLINEAR_SRGB });
 	preferred_formats.push_back({ VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, COLOR_SPACE_REC709_NONLINEAR_SRGB });
@@ -6984,6 +7310,9 @@ void RenderingDeviceDriverVulkan::_swap_chain_release(SwapChain *swap_chain) {
 		vkDestroyImageView(vk_device, view, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE_VIEW));
 	}
 
+	swap_chain->format = VK_FORMAT_UNDEFINED;
+	swap_chain->color_space = VK_COLOR_SPACE_MAX_ENUM_KHR;
+	swap_chain->rdd_color_space = COLOR_SPACE_MAX;
 	swap_chain->image_index = UINT_MAX;
 	swap_chain->images.clear();
 	swap_chain->image_views.clear();
@@ -7067,7 +7396,8 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 		}
 	} old_swapchain_guard{ vk_device, device_functions.DestroySwapchainKHR, &old_vk_swapchain };
 
-	// Release all current contents of the swap chain.
+	// Leave failed or partial recreations pending until all attachments are ready.
+	context_driver->surface_set_needs_resize(swap_chain->surface, true);
 	_swap_chain_release(swap_chain);
 
 	// Validate if the command queue being used supports creating the swap chain for this surface.
@@ -7149,6 +7479,15 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 			break;
 	}
 
+#ifdef ANDROID_ENABLED
+	// Reno13 Pro repeatedly invalidates the FIFO swapchain on buffer acquisition.
+	// Use the newest complete frame when immediate presentation was requested.
+	if (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR && !present_modes.has(present_mode) &&
+			present_modes.has(VK_PRESENT_MODE_MAILBOX_KHR) && OS::get_singleton()->get_model_name() == "PKK110") {
+		present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+		surface->vsync_mode = DisplayServerEnums::VSYNC_MAILBOX;
+	}
+#endif
 	bool present_mode_available = present_modes.has(present_mode);
 	if (!present_mode_available) {
 		// Present mode is not available, fall back to FIFO which is guaranteed to be supported.
@@ -7192,18 +7531,14 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	RDD::ColorSpace rdd_color_space = COLOR_SPACE_REC709_NONLINEAR_SRGB;
 	if (!_determine_swap_chain_format(swap_chain->surface, format, color_space, rdd_color_space)) {
 		ERR_FAIL_V_MSG(ERR_CANT_CREATE, "Vulkan surface did not return any valid formats.");
-	} else {
-		swap_chain->format = format;
-		swap_chain->color_space = color_space;
-		swap_chain->rdd_color_space = rdd_color_space;
 	}
 
 	VkSwapchainCreateInfoKHR swap_create_info = {};
 	swap_create_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
 	swap_create_info.surface = surface->vk_surface;
 	swap_create_info.minImageCount = desired_swapchain_images;
-	swap_create_info.imageFormat = swap_chain->format;
-	swap_create_info.imageColorSpace = swap_chain->color_space;
+	swap_create_info.imageFormat = format;
+	swap_create_info.imageColorSpace = color_space;
 	swap_create_info.imageExtent = extent;
 	swap_create_info.imageArrayLayers = 1;
 	swap_create_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -7232,6 +7567,12 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	swap_create_info.clipped = true;
 	swap_create_info.oldSwapchain = old_vk_swapchain;
 	err = device_functions.CreateSwapchainKHR(vk_device, &swap_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SWAPCHAIN_KHR), &swap_chain->vk_swapchain);
+	if (err == VK_ERROR_FORMAT_NOT_SUPPORTED && rdd_color_space != COLOR_SPACE_REC709_NONLINEAR_SRGB &&
+			_determine_swap_chain_format(swap_chain->surface, format, color_space, rdd_color_space, true)) {
+		swap_create_info.imageFormat = format;
+		swap_create_info.imageColorSpace = color_space;
+		err = device_functions.CreateSwapchainKHR(vk_device, &swap_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SWAPCHAIN_KHR), &swap_chain->vk_swapchain);
+	}
 	if (old_vk_swapchain != VK_NULL_HANDLE) {
 		device_functions.DestroySwapchainKHR(vk_device, old_vk_swapchain, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SWAPCHAIN_KHR));
 		old_vk_swapchain = VK_NULL_HANDLE;
@@ -7240,6 +7581,11 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 		return ERR_SKIP;
 	}
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't create Vulkan swapchain (VkResult error %d).", err));
+	swap_chain->rdd_color_space = rdd_color_space;
+	// Metadata belongs to the new VkSwapchainKHR even if luminance is unchanged.
+	swap_chain->hdr_meta_peak_nits = 0.0f;
+	swap_chain->hdr_meta_paper_white_nits = 0.0f;
+	_apply_swap_chain_hdr_metadata(swap_chain);
 
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 	if (swappy_frame_pacer_enable) {
@@ -7282,7 +7628,7 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	VkImageViewCreateInfo view_create_info = {};
 	view_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 	view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	view_create_info.format = swap_chain->format;
+	view_create_info.format = format;
 	view_create_info.components.r = VK_COMPONENT_SWIZZLE_R;
 	view_create_info.components.g = VK_COMPONENT_SWIZZLE_G;
 	view_create_info.components.b = VK_COMPONENT_SWIZZLE_B;
@@ -7386,6 +7732,9 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 		swap_chain->present_semaphores.push_back(vk_semaphore);
 	}
 
+	swap_chain->format = format;
+	swap_chain->color_space = color_space;
+
 	// Once everything's been created correctly, indicate the surface no longer needs to be resized.
 	context_driver->surface_set_needs_resize(swap_chain->surface, false);
 
@@ -7403,6 +7752,8 @@ RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(C
 		r_resize_required = true;
 		return FramebufferID();
 	}
+
+	_apply_swap_chain_hdr_metadata(swap_chain);
 
 	VkResult err;
 	VkSemaphore semaphore = VK_NULL_HANDLE;
@@ -7503,6 +7854,12 @@ RDD::DataFormat RenderingDeviceDriverVulkan::swap_chain_get_format(SwapChainID p
 
 	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
 	switch (swap_chain->format) {
+		case VK_FORMAT_UNDEFINED:
+			return DATA_FORMAT_MAX;
+		case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+			return DATA_FORMAT_A2B10G10R10_UNORM_PACK32;
+		case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+			return DATA_FORMAT_A2R10G10B10_UNORM_PACK32;
 		case VK_FORMAT_B8G8R8A8_UNORM:
 			return DATA_FORMAT_B8G8R8A8_UNORM;
 		case VK_FORMAT_R8G8B8A8_UNORM:
@@ -7556,7 +7913,7 @@ bool RenderingDeviceDriverVulkan::swap_chain_get_hdr_output_supported(SwapChainI
 
 	// Determine which formats to prefer based on the requested capabilities.
 	// Our preferred HDR format is 16-bit float + extended linear.
-	FixedVector<FormatCandidate, 2> hdr_formats;
+	FixedVector<FormatCandidate, 4> hdr_formats;
 	if (context_driver->is_colorspace_externally_managed()) {
 		// When the colorspace is managed externally to the driver we need to disable its color management.
 		// The colorspace which disables color management is VK_COLOR_SPACE_PASS_THROUGH_EXT.
@@ -7565,7 +7922,11 @@ bool RenderingDeviceDriverVulkan::swap_chain_get_hdr_output_supported(SwapChainI
 		// SRGB_NONLINEAR_KHR is required for some NVIDIA drivers that support HDR output but do not support PASS_THROUGH_EXT.
 		hdr_formats.push_back({ VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, COLOR_SPACE_REC709_LINEAR });
 	} else if (colorspace_supported) {
+#ifndef ANDROID_ENABLED
 		hdr_formats.push_back({ VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT, COLOR_SPACE_REC709_LINEAR });
+#endif
+		hdr_formats.push_back({ VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT, COLOR_SPACE_REC2020_PQ });
+		hdr_formats.push_back({ VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT, COLOR_SPACE_REC2020_PQ });
 	} else {
 		return false;
 	}
@@ -7985,7 +8346,7 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 	Vector<uint8_t> decompressed_code;
 	VkShaderModule vk_module;
 	PackedByteArray decoded_spirv;
-	const bool use_respv = (RESPV_ENABLED == 1) && !shader_container_format.get_debug_info_enabled();
+	const bool use_respv = (RESPV_ENABLED == 1) && !adreno_8xx_disable_respv_workaround && !shader_container_format.get_debug_info_enabled();
 	const bool store_respv = use_respv && !shader_refl.specialization_constants.is_empty();
 	const int64_t stage_count = shader_refl.stages_vector.size();
 	shader_info.vk_stages_create_info.reserve(stage_count);
@@ -8072,7 +8433,10 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 		shader_module_create_info.codeSize = decoded_spirv.size();
 		shader_module_create_info.pCode = (const uint32_t *)(decoded_spirv.ptr());
 
+		POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
 		res = vkCreateShaderModule(vk_device, &shader_module_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE), &vk_module);
+		POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
+
 		if (res != VK_SUCCESS) {
 			error_text = vformat("Error (%d) creating module for shader stage %s.", res, String(SHADER_STAGE_NAMES[shader_refl.stages_vector[i]]));
 			break;
@@ -8863,9 +9227,11 @@ RDD::UniformSetID RenderingDeviceDriverVulkan::uniform_set_create(VectorView<Bou
 				VkDescriptorImageInfo *vk_img_infos = ALLOCA_ARRAY(VkDescriptorImageInfo, num_descriptors);
 
 				for (uint32_t j = 0; j < uniform.ids.size(); j++) {
+					const TextureInfo *tex_info = (const TextureInfo *)uniform.ids[j].id;
 					vk_img_infos[j] = {};
-					vk_img_infos[j].imageView = ((const TextureInfo *)uniform.ids[j].id)->vk_view;
-					vk_img_infos[j].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+					vk_img_infos[j].imageView = tex_info->vk_view;
+					const bool is_depth_stencil = (tex_info->vk_view_create_info.subresourceRange.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+					vk_img_infos[j].imageLayout = is_depth_stencil ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 				}
 
 				vk_writes[writes_amount].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
@@ -9545,9 +9911,14 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 
 	thread_local LocalVector<BdaCopyDesc> tls_descs;
 	thread_local LocalVector<WaveRange> tls_waves;
-	thread_local WriteTrackEntry tls_write_track[TRACK_TABLE_SIZE];
-	thread_local ReadTrackEntry tls_read_track[TRACK_TABLE_SIZE];
+	thread_local LocalVector<WriteTrackEntry> tls_write_track;
+	thread_local LocalVector<ReadTrackEntry> tls_read_track;
 	thread_local uint32_t tls_track_epoch = 0u;
+
+	if (unlikely(tls_write_track.size() != TRACK_TABLE_SIZE)) {
+		tls_write_track.resize(TRACK_TABLE_SIZE);
+		tls_read_track.resize(TRACK_TABLE_SIZE);
+	}
 
 	tls_descs.clear();
 	tls_waves.clear();
@@ -11143,7 +11514,13 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 #if RESPV_DONT_REMOVE_DEAD_CODE
 				respv_options.removeDeadCode = false;
 #endif
-				if (respv::Optimizer::run(shader_info->respv_stage_shaders[i], respv_spec_constants.ptr(), respv_spec_constants.size(), respv_optimized_data, respv_options)) {
+				// Inlining PCSS, local fog, or ubershader branches can make a specialized module
+				// larger than the Adreno 730 compiler accepts. Keep the compact module and
+				// Vulkan specialization constants when inlining exceeds its budget.
+				if (respv::Optimizer::run(shader_info->respv_stage_shaders[i], respv_spec_constants.ptr(), respv_spec_constants.size(), respv_optimized_data, respv_options) &&
+						(respv_optimized_data.size() < 255 * 1024 ||
+								(!shader_info->name.begins_with("TileLightingPassShaderRD:") &&
+										physical_device_properties.vendorID != RenderingContextDriver::Vendor::VENDOR_QUALCOMM))) {
 #if RESPV_VERBOSE
 					String spec_constants;
 					for (uint32_t j = 0; j < p_specialization_constants.size(); j++) {
@@ -11162,7 +11539,11 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 					shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 					shader_module_create_info.pCode = (const uint32_t *)(respv_optimized_data.data());
 					shader_module_create_info.codeSize = respv_optimized_data.size();
+
+					POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
 					VkResult err = vkCreateShaderModule(vk_device, &shader_module_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE), &shader_module);
+					POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
+
 					if (err == VK_SUCCESS) {
 						// Replace the module used in the creation info.
 						vk_pipeline_stages[i].module = shader_module;
@@ -11329,6 +11710,12 @@ static_assert(ENUM_MEMBERS_EQUAL(RDD::ACCELERATION_STRUCTURE_LOW_MEMORY_BIT, VK_
 static_assert(ENUM_MEMBERS_EQUAL(RDD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT, VK_GEOMETRY_OPAQUE_BIT_KHR));
 static_assert(ENUM_MEMBERS_EQUAL(RDD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT, VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR));
 
+bool RenderingDeviceDriverVulkan::blas_format_supported(DataFormat p_format) const {
+	VkFormatProperties properties = {};
+	vkGetPhysicalDeviceFormatProperties(physical_device, RD_TO_VK_FORMAT[p_format], &properties);
+	return (properties.bufferFeatures & VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR) != 0;
+}
+
 RDD::AccelerationStructureID RenderingDeviceDriverVulkan::blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) {
 	ERR_FAIL_COND_V(p_geometries.size() > 0 && !p_geometries.ptr(), AccelerationStructureID());
 	for (uint32_t i = 0; i < p_geometries.size(); i++) {
@@ -11390,7 +11777,14 @@ RDD::AccelerationStructureID RenderingDeviceDriverVulkan::blas_create(VectorView
 	size_info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
 
 	device_functions.GetAccelerationStructureBuildSizesKHR(vk_device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &accel_info->build_info, max_primitive_counts.ptr(), &size_info);
-	_acceleration_structure_create(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, size_info, accel_info);
+	if (!_acceleration_structure_create(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, size_info, accel_info)) {
+		acceleration_structure_free(AccelerationStructureID(accel_info));
+		return AccelerationStructureID();
+	}
+	VkAccelerationStructureDeviceAddressInfoKHR address_info = {};
+	address_info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+	address_info.accelerationStructure = accel_info->vk_acceleration_structure;
+	accel_info->device_address = device_functions.GetAccelerationStructureDeviceAddressKHR(vk_device, &address_info);
 
 	return AccelerationStructureID(accel_info);
 #else
@@ -11438,7 +11832,10 @@ RDD::AccelerationStructureID RenderingDeviceDriverVulkan::tlas_create(uint32_t p
 
 	accel_info->range_infos.resize_initialized(1);
 
-	_acceleration_structure_create(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, size_info, accel_info);
+	if (!_acceleration_structure_create(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, size_info, accel_info)) {
+		acceleration_structure_free(AccelerationStructureID(accel_info));
+		return AccelerationStructureID();
+	}
 	return AccelerationStructureID(accel_info);
 #else
 	return AccelerationStructureID();
@@ -11456,7 +11853,7 @@ void RenderingDeviceDriverVulkan::acceleration_structure_instance_write(uint8_t 
 
 	if (p_instance.blas) {
 		const AccelerationStructureInfo *blas_info = (const AccelerationStructureInfo *)p_instance.blas.id;
-		vk_instance->accelerationStructureReference = buffer_get_device_address(blas_info->buffer);
+		vk_instance->accelerationStructureReference = blas_info->device_address;
 	} else {
 		vk_instance->accelerationStructureReference = 0;
 	}
@@ -11469,10 +11866,13 @@ static VkDeviceAddress _align_up_address(VkDeviceAddress address, VkDeviceAddres
 }
 #endif
 
-void RenderingDeviceDriverVulkan::_acceleration_structure_create(VkAccelerationStructureTypeKHR p_type, VkAccelerationStructureBuildSizesInfoKHR p_size_info, AccelerationStructureInfo *r_accel_info) {
+bool RenderingDeviceDriverVulkan::_acceleration_structure_create(VkAccelerationStructureTypeKHR p_type, VkAccelerationStructureBuildSizesInfoKHR p_size_info, AccelerationStructureInfo *r_accel_info) {
 #if VULKAN_RAYTRACING_ENABLED
 	RDD::BufferID buffer = buffer_create(p_size_info.accelerationStructureSize, RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT | RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, UINT64_MAX);
 	r_accel_info->buffer = buffer;
+	if (!buffer) {
+		return false;
+	}
 
 	// Scratch address must be a multiple of minAccelerationStructureScratchOffsetAlignment.
 	r_accel_info->scratch_alignment = acceleration_structure_capabilities.min_acceleration_structure_scratch_offset_alignment;
@@ -11484,8 +11884,14 @@ void RenderingDeviceDriverVulkan::_acceleration_structure_create(VkAccelerationS
 	accel_create_info.size = p_size_info.accelerationStructureSize;
 	accel_create_info.buffer = ((const BufferInfo *)buffer.id)->vk_buffer;
 	VkResult err = device_functions.CreateAccelerationStructureKHR(vk_device, &accel_create_info, nullptr, &r_accel_info->vk_acceleration_structure);
-	ERR_FAIL_COND_MSG(err, vformat("Couldn't create Vulkan raytracing acceleration structure (VkResult error %d).", err));
+	if (err != VK_SUCCESS) {
+		r_accel_info->vk_acceleration_structure = VK_NULL_HANDLE;
+		ERR_FAIL_V_MSG(false, vformat("Couldn't create Vulkan raytracing acceleration structure (VkResult error %d).", err));
+	}
 	r_accel_info->build_info.dstAccelerationStructure = r_accel_info->vk_acceleration_structure;
+	return true;
+#else
+	return false;
 #endif
 }
 
@@ -11493,11 +11899,11 @@ void RenderingDeviceDriverVulkan::acceleration_structure_free(AccelerationStruct
 #if VULKAN_RAYTRACING_ENABLED
 	AccelerationStructureInfo *accel_info = (AccelerationStructureInfo *)p_acceleration_structure.id;
 	ERR_FAIL_NULL_MSG(accel_info, "Vulkan raytracing acceleration structure input parameter is not valid.");
-	if (accel_info->buffer) {
-		buffer_free(accel_info->buffer);
-	}
 	if (accel_info->vk_acceleration_structure) {
 		device_functions.DestroyAccelerationStructureKHR(vk_device, accel_info->vk_acceleration_structure, nullptr);
+	}
+	if (accel_info->buffer) {
+		buffer_free(accel_info->buffer);
 	}
 	VersatileResource::free(resources_allocator, accel_info);
 #endif
@@ -12649,7 +13055,11 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 		case SUPPORTS_POINT_SIZE:
 			return true;
 		case SUPPORTS_RAY_QUERY:
-			return acceleration_structure_capabilities.acceleration_structure_support && ray_query_support;
+#if VULKAN_RAYTRACING_ENABLED
+			return acceleration_structure_capabilities.acceleration_structure_support && ray_query_support && buffer_device_address_support;
+#else
+			return false;
+#endif
 		case SUPPORTS_RAYTRACING_PIPELINE:
 			return acceleration_structure_capabilities.acceleration_structure_support && raytracing_capabilities.raytracing_pipeline_support;
 		case SUPPORTS_HDR_OUTPUT:
@@ -12664,6 +13074,12 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 #else
 			return context_driver->is_colorspace_supported();
 #endif // defined(WINDOWS_ENABLED)
+		case SUPPORTS_GPU_MAPPABLE_BUFFER:
+			return device_local_host_visible_host_coherent_memory_support;
+		case SUPPORTS_DEPTH_INPUT_ATTACHMENT:
+			return device_functions.CreateRenderPass2KHR != nullptr;
+		case SUPPORTS_DUAL_SRC_BLEND:
+			return physical_device_features.dualSrcBlend != VK_FALSE;
 		default:
 			return false;
 	}
@@ -12756,6 +13172,10 @@ RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
 	}
 #endif
 	_destroy_bda_transfer_pipelines();
+
+	if (powervr_rogue_shader_crash_workaround_mutex) {
+		memdelete(powervr_rogue_shader_crash_workaround_mutex);
+	}
 
 	while (small_allocs_pools.size()) {
 		HashMap<uint32_t, VmaPool>::Iterator E = small_allocs_pools.begin();

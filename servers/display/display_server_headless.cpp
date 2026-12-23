@@ -68,7 +68,7 @@ public:
 		}
 		layer = CA::MetalLayer::layer()->retain();
 		layer->setDrawableSize(CGSizeMake(viewport_size.x, viewport_size.y));
-		RenderingContextDriverMetal::WindowPlatformData surface{ layer };
+		RenderingContextDriverMetal::WindowPlatformData surface{ layer, false };
 		if (context->window_create(DisplayServerEnums::MAIN_WINDOW_ID, &surface) != OK) {
 			return;
 		}

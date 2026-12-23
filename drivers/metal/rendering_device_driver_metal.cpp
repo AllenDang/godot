@@ -690,30 +690,23 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 	// desc->setCompressionType(MTL::TextureCompressionTypeLossy);
 
 	if (p_format.samples > TEXTURE_SAMPLES_1) {
-		SampleCount supported = (*device_properties).find_nearest_supported_sample_count(p_format.samples);
+		ERR_FAIL_COND_V_MSG(texture_get_nearest_supported_samples(p_format) != p_format.samples, TextureID(), "Unsupported sample count.");
 
-		if (supported > SampleCount1) {
-			bool ok = p_format.texture_type == TEXTURE_TYPE_2D || p_format.texture_type == TEXTURE_TYPE_2D_ARRAY;
-			if (ok) {
-				switch (p_format.texture_type) {
-					case TEXTURE_TYPE_2D:
-						desc->setTextureType(MTL::TextureType2DMultisample);
-						break;
-					case TEXTURE_TYPE_2D_ARRAY:
-						desc->setTextureType(MTL::TextureType2DMultisampleArray);
-						break;
-					default:
-						break;
-				}
-				desc->setSampleCount((NS::UInteger)supported);
-				if (p_format.mipmaps > 1) {
-					// For a buffer-backed or multi-sample texture, the value must be 1.
-					WARN_PRINT("mipmaps == 1 for multi-sample textures");
-					desc->setMipmapLevelCount(1);
-				}
-			} else {
-				WARN_PRINT("Unsupported multi-sample texture type; disabling multi-sample");
-			}
+		switch (p_format.texture_type) {
+			case TEXTURE_TYPE_2D:
+				desc->setTextureType(MTL::TextureType2DMultisample);
+				break;
+			case TEXTURE_TYPE_2D_ARRAY:
+				desc->setTextureType(MTL::TextureType2DMultisampleArray);
+				break;
+			default:
+				ERR_FAIL_V_MSG(TextureID(), "Multisample textures must be 2D or 2D array.");
+		}
+		desc->setSampleCount(TEXTURE_SAMPLES_COUNT[p_format.samples]);
+		if (p_format.mipmaps > 1) {
+			// For a buffer-backed or multi-sample texture, the value must be 1.
+			WARN_PRINT("mipmaps == 1 for multi-sample textures");
+			desc->setMipmapLevelCount(1);
 		}
 	}
 
@@ -862,6 +855,125 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 	}
 
 	return TextureID(tex_info);
+}
+
+NS::SharedPtr<MTL::TextureDescriptor> RenderingDeviceDriverMetal::_build_aliased_texture_descriptor(const TextureFormat &p_format, const TextureView &p_view) const {
+	if (!p_format.shareable_formats.is_empty() || (p_format.usage_bits & (TEXTURE_USAGE_CPU_READ_BIT | TEXTURE_USAGE_TRANSIENT_BIT | TEXTURE_USAGE_VRS_ATTACHMENT_BIT))) {
+		return NS::SharedPtr<MTL::TextureDescriptor>();
+	}
+	NS::SharedPtr<MTL::TextureDescriptor> desc = NS::TransferPtr(MTL::TextureDescriptor::alloc()->init());
+	desc->setTextureType(TEXTURE_TYPE[p_format.texture_type]);
+	PixelFormats &formats = *pixel_formats;
+	desc->setPixelFormat((MTL::PixelFormat)formats.getMTLPixelFormat(p_format.format));
+	MTLFmtCaps format_caps = formats.getCapabilities(desc->pixelFormat());
+	desc->setWidth(p_format.width);
+	desc->setHeight(p_format.height);
+	desc->setDepth(p_format.depth);
+	desc->setMipmapLevelCount(p_format.mipmaps);
+	if (p_format.texture_type == TEXTURE_TYPE_1D_ARRAY || p_format.texture_type == TEXTURE_TYPE_2D_ARRAY) {
+		desc->setArrayLength(p_format.array_layers);
+	} else if (p_format.texture_type == TEXTURE_TYPE_CUBE_ARRAY) {
+		desc->setArrayLength(p_format.array_layers / 6);
+	}
+	if (p_format.samples > TEXTURE_SAMPLES_1) {
+		return NS::SharedPtr<MTL::TextureDescriptor>();
+	}
+	MTL::ResourceOptions options = base_hazard_tracking | MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModePrivate;
+	desc->setResourceOptions(options);
+
+	MTL::TextureUsage usage = MTL::TextureUsageUnknown;
+	if (p_format.usage_bits & TEXTURE_USAGE_SAMPLING_BIT) {
+		usage |= MTL::TextureUsageShaderRead;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) {
+		usage |= MTL::TextureUsageShaderWrite;
+	}
+	bool can_be_attachment = flags::any(format_caps, (kMTLFmtCapsColorAtt | kMTLFmtCapsDSAtt));
+	if (flags::any(p_format.usage_bits, TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT) && can_be_attachment) {
+		usage |= MTL::TextureUsageRenderTarget;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT) {
+		usage |= MTL::TextureUsageShaderRead;
+	}
+	desc->setUsage(usage);
+	return desc;
+}
+
+bool RenderingDeviceDriverMetal::texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits) {
+	NS::SharedPtr<MTL::TextureDescriptor> desc = _build_aliased_texture_descriptor(p_format, TextureView());
+	if (!desc) {
+		return false;
+	}
+	MTL::SizeAndAlign sa = device->heapTextureSizeAndAlign(desc.get());
+	if (sa.size == 0) {
+		return false;
+	}
+	r_size = uint64_t(sa.size);
+	r_alignment = MAX(uint64_t(sa.align), uint64_t(1));
+	r_memory_type_bits = 1u;
+	return true;
+}
+
+RDD::AliasingPoolID RenderingDeviceDriverMetal::aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits) {
+	if (p_size == 0) {
+		return AliasingPoolID();
+	}
+	MTL::Heap *heap = allocator->create_aliasing_heap(p_size, sync_mode == HazardTracking);
+	if (!heap) {
+		return AliasingPoolID();
+	}
+	if (main_residency_set) {
+		main_residency_set->addAllocation(heap);
+		main_residency_set->commit();
+	}
+	AliasingPoolInfo *pool_info = memnew(AliasingPoolInfo);
+	pool_info->heap = heap;
+	pool_info->size = uint64_t(heap->size());
+	return AliasingPoolID(pool_info);
+}
+
+void RenderingDeviceDriverMetal::aliasing_pool_free(AliasingPoolID p_pool) {
+	AliasingPoolInfo *pool_info = (AliasingPoolInfo *)p_pool.id;
+	if (!pool_info) {
+		return;
+	}
+	if (pool_info->heap) {
+		if (main_residency_set) {
+			main_residency_set->removeAllocation(pool_info->heap);
+			main_residency_set->commit();
+		}
+		allocator->free_aliasing_heap(pool_info->heap);
+	}
+	memdelete(pool_info);
+}
+
+uint64_t RenderingDeviceDriverMetal::aliasing_pool_get_size(AliasingPoolID p_pool) {
+	const AliasingPoolInfo *pool_info = (const AliasingPoolInfo *)p_pool.id;
+	return pool_info ? pool_info->size : 0;
+}
+
+RDD::TextureID RenderingDeviceDriverMetal::texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, AliasingPoolID p_pool, uint64_t p_offset) {
+	const AliasingPoolInfo *pool_info = (const AliasingPoolInfo *)p_pool.id;
+	if (!pool_info || !pool_info->heap) {
+		return TextureID();
+	}
+	NS::SharedPtr<MTL::TextureDescriptor> desc = _build_aliased_texture_descriptor(p_format, p_view);
+	if (!desc) {
+		return TextureID();
+	}
+	MTL::Texture *mtl_tex = pool_info->heap->newTexture(desc.get(), p_offset);
+	if (!mtl_tex) {
+		return TextureID();
+	}
+	TextureInfo *tex_info = VersatileResource::allocate<TextureInfo>(resources_allocator);
+	tex_info->texture = NS::TransferPtr(mtl_tex);
+	tex_info->is_aliased = true;
+	return TextureID(tex_info);
+}
+
+RDD::TextureSamples RenderingDeviceDriverMetal::texture_get_nearest_supported_samples(const TextureFormat &p_format) {
+	SampleCount supported = (*device_properties).find_nearest_supported_sample_count(p_format.samples);
+	return TextureSamples(Math::get_shift_from_power_of_2((uint32_t)supported));
 }
 
 RDD::TextureID RenderingDeviceDriverMetal::texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) {
@@ -1023,14 +1135,18 @@ void RenderingDeviceDriverMetal::texture_free(TextureID p_texture) {
 			main_residency_set->commit();
 		}
 	}
-	allocator->free_texture(*tex_info);
-	allocator->free_buffer(tex_info->linear_backing);
+	if (tex_info->is_aliased) {
+		tex_info->texture.reset();
+	} else {
+		allocator->free_texture(*tex_info);
+		allocator->free_buffer(tex_info->linear_backing);
+	}
 	VersatileResource::free(resources_allocator, tex_info);
 }
 
 uint64_t RenderingDeviceDriverMetal::texture_get_allocation_size(TextureID p_texture) {
 	TextureInfo *tex_info = (TextureInfo *)p_texture.id;
-	if (tex_info->rasterization_rate_map) {
+	if (tex_info->rasterization_rate_map || tex_info->is_aliased || tex_info->imported || tex_info->texture.get()->parentTexture() != nullptr) {
 		return 0;
 	}
 	return tex_info->texture.get()->allocatedSize();
@@ -2368,6 +2484,7 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 			++iter;
 			update_uniform_info(bind, ui);
 			ui.binding = uniform.binding;
+			set.active_stages.set_flag(ui.active_stages);
 
 			if (ui.arg_buffer.texture == UINT32_MAX && ui.arg_buffer.buffer == UINT32_MAX && ui.arg_buffer.sampler == UINT32_MAX) {
 				// No bindings.
@@ -2437,9 +2554,8 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 	}
 
 	shader->uses_framebuffer_fetch = mtl_reflection_data.uses_framebuffer_fetch();
-	shader->push_constants.stages = refl.push_constant_stages;
+	shader->push_constants.stage_binding = mtl_reflection_data.push_constant_binding;
 	shader->push_constants.size = refl.push_constant_size;
-	shader->push_constants.binding = mtl_reflection_data.push_constant_binding;
 	shader->dynamic_offset_layout = dynamic_offset_layout;
 
 	return RDD::ShaderID(shader);
@@ -2659,6 +2775,10 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 				case UNIFORM_TYPE_IMAGE_BUFFER: {
 					CRASH_NOW_MSG("not implemented: UNIFORM_TYPE_IMAGE_BUFFER");
 				} break;
+				case UNIFORM_TYPE_ACCELERATION_STRUCTURE: {
+					auto *as = (MDAccelerationStructure *)uniform.ids[0].id;
+					*(MTL::ResourceID *)(ptr + idx.buffer) = as->resource->gpuResourceID();
+				} break;
 				case UNIFORM_TYPE_STORAGE_BUFFER:
 				case UNIFORM_TYPE_UNIFORM_BUFFER: {
 					const BufferInfo *buffer = (const BufferInfo *)uniform.ids[0].id;
@@ -2779,6 +2899,9 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 	bound_uniforms.resize(p_uniforms.size());
 	for (uint32_t i = 0; i < p_uniforms.size(); i += 1) {
 		bound_uniforms.write[i] = p_uniforms[i];
+		if (p_uniforms[i].type == UNIFORM_TYPE_ACCELERATION_STRUCTURE) {
+			set->acceleration_structures.push_back((MDAccelerationStructure *)p_uniforms[i].ids[0].id);
+		}
 	}
 	set->uniforms = bound_uniforms;
 
@@ -6999,6 +7122,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		// TODO(sgc): FB13671991 raised as Apple docs state calling setDepthStencilState:nil is valid, but currently generates an exception
 		pipeline->depth_stencil = NS::RetainPtr(get_resource_cache().get_depth_stencil_state(false, false));
 	}
+	pipeline->raster_state.depth_stencil = pipeline->depth_stencil.get();
 
 	// Blend state.
 	uint32_t enabled_color_attachment_slots = 0;
@@ -7695,24 +7819,87 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 
 // ----- ACCELERATION STRUCTURE -----
 
+// RD suballocates several builds in a single mapped buffer. Metal requires
+// every build offset to be 64-byte aligned. The tail is CPU-only build data.
+struct alignas(64) MDInstanceRecord {
+	MTL::AccelerationStructureUserIDInstanceDescriptor instance;
+	MDAccelerationStructure *blas = nullptr;
+};
+static_assert(sizeof(MDInstanceRecord) == 128);
+
+static RDD::AccelerationStructureID create_metal_as(MTL::Device *p_device, MTL::AccelerationStructureDescriptor *p_desc, BitField<RDD::AccelerationStructureFlagBits> p_flags) {
+	if (p_flags.has_flag(RDD::ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT)) {
+		p_desc->setUsage(MTL::AccelerationStructureUsagePreferFastBuild);
+	}
+	const auto sizes = p_device->accelerationStructureSizes(p_desc);
+	ERR_FAIL_COND_V(!sizes.accelerationStructureSize || sizes.buildScratchBufferSize > UINT32_MAX, RDD::AccelerationStructureID());
+	auto *resource = p_device->newAccelerationStructure(sizes.accelerationStructureSize);
+	ERR_FAIL_NULL_V(resource, RDD::AccelerationStructureID());
+	auto *as = memnew(MDAccelerationStructure);
+	as->resource = NS::TransferPtr(resource);
+	as->descriptor = NS::RetainPtr(p_desc);
+	as->scratch_size = MAX(256u, uint32_t(sizes.buildScratchBufferSize));
+	return RDD::AccelerationStructureID(as);
+}
+
+bool RenderingDeviceDriverMetal::blas_format_supported(DataFormat p_format) const {
+	return device_properties->features.supports_ray_query && (p_format == DATA_FORMAT_R32G32B32_SFLOAT || p_format == DATA_FORMAT_R16G16B16A16_UNORM);
+}
+
 RDD::AccelerationStructureID RenderingDeviceDriverMetal::blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) {
-	ERR_FAIL_V_MSG(AccelerationStructureID(), "Ray tracing is not currently supported by the Metal driver.");
+	LocalVector<NS::Object *> triangles;
+	for (uint32_t i = 0; i < p_geometries.size(); ++i) {
+		const auto &g = p_geometries[i];
+		ERR_FAIL_COND_V(!blas_format_supported(g.vertex_format), AccelerationStructureID());
+		auto *tri = MTL::AccelerationStructureTriangleGeometryDescriptor::descriptor();
+		tri->setVertexBuffer(((BufferInfo *)g.vertex_buffer.id)->buffer.get());
+		tri->setVertexBufferOffset(g.vertex_offset);
+		tri->setVertexStride(g.vertex_stride);
+		tri->setVertexFormat(g.vertex_format == DATA_FORMAT_R32G32B32_SFLOAT ? MTL::AttributeFormatFloat3 : MTL::AttributeFormatUShort4Normalized);
+		tri->setOpaque(g.flags.has_flag(ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT));
+		if (g.index_buffer) {
+			tri->setIndexBuffer(((BufferInfo *)g.index_buffer.id)->buffer.get());
+			tri->setIndexBufferOffset(g.index_offset);
+			tri->setIndexType(g.index_format == INDEX_BUFFER_FORMAT_UINT16 ? MTL::IndexTypeUInt16 : MTL::IndexTypeUInt32);
+		}
+		tri->setTriangleCount((g.index_buffer ? g.index_count : g.vertex_count) / 3);
+		triangles.push_back(tri);
+	}
+	auto *desc = MTL::PrimitiveAccelerationStructureDescriptor::descriptor();
+	desc->setGeometryDescriptors(NS::Array::array(triangles.ptr(), triangles.size()));
+	return create_metal_as(device, desc, p_flags);
 }
 
 RDD::AccelerationStructureID RenderingDeviceDriverMetal::tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags) {
-	ERR_FAIL_V_MSG(AccelerationStructureID(), "Ray tracing is not currently supported by the Metal driver.");
+	auto *desc = MTL::InstanceAccelerationStructureDescriptor::descriptor();
+	desc->setInstanceDescriptorType(MTL::AccelerationStructureInstanceDescriptorTypeUserID);
+	desc->setInstanceDescriptorStride(sizeof(MDInstanceRecord));
+	desc->setInstanceCount(p_max_instance_count);
+	return create_metal_as(device, desc, p_flags);
 }
 
 void RenderingDeviceDriverMetal::acceleration_structure_instance_write(uint8_t *r_driver_instance, const AccelerationStructureInstance &p_instance) {
-	ERR_FAIL_MSG("Ray tracing is not currently supported by the Metal driver.");
+	MDInstanceRecord record{};
+	auto &out = record.instance;
+	for (int c = 0; c < 4; ++c) {
+		const Vector3 v = c == 3 ? p_instance.transform.origin : p_instance.transform.basis.get_column(c);
+		out.transformationMatrix[c] = MTL::PackedFloat3(v.x, v.y, v.z);
+	}
+	// Metal and RD assign the same four bits to culling, winding and opacity.
+	out.options = MTL::AccelerationStructureInstanceOptions(uint64_t(p_instance.flags));
+	out.mask = p_instance.mask;
+	out.intersectionFunctionTableOffset = 0;
+	out.userID = p_instance.id;
+	record.blas = (MDAccelerationStructure *)p_instance.blas.id;
+	memcpy(r_driver_instance, &record, sizeof(record));
 }
 
 void RenderingDeviceDriverMetal::acceleration_structure_free(RDD::AccelerationStructureID p_acceleration_structure) {
-	ERR_FAIL_MSG("Ray tracing is not currently supported by the Metal driver.");
+	memdelete((MDAccelerationStructure *)p_acceleration_structure.id);
 }
 
 uint32_t RenderingDeviceDriverMetal::acceleration_structure_get_scratch_size_bytes(AccelerationStructureID p_acceleration_structure) {
-	ERR_FAIL_V_MSG(0, "Ray tracing is not currently supported by the Metal driver.");
+	return ((MDAccelerationStructure *)p_acceleration_structure.id)->scratch_size;
 }
 
 // ----- PIPELINE -----
@@ -7732,11 +7919,36 @@ bool RenderingDeviceDriverMetal::raytracing_pipeline_get_shader_group_handles(Ra
 // ----- COMMANDS -----
 
 void RenderingDeviceDriverMetal::command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer) {
-	ERR_FAIL_MSG("Ray tracing is not currently supported by the Metal driver.");
+	auto *cmd = (MDCommandBufferBase *)p_cmd_buffer.id;
+	cmd->build_acceleration_structure((MDAccelerationStructure *)p_acceleration_structure.id, ((BufferInfo *)p_scratch_buffer.id)->buffer.get());
 }
 
 void RenderingDeviceDriverMetal::command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) {
-	ERR_FAIL_MSG("Ray tracing is not currently supported by the Metal driver.");
+	auto *as = (MDAccelerationStructure *)p_acceleration_structure.id;
+	auto *desc = static_cast<MTL::InstanceAccelerationStructureDescriptor *>(as->descriptor.get());
+	MTL::Buffer *buffer = ((BufferInfo *)p_instance_buffer.id)->buffer.get();
+	auto *records = (MDInstanceRecord *)((uint8_t *)buffer->contents() + p_instance_offset);
+	as->children.clear();
+	HashMap<MDAccelerationStructure *, uint32_t> indices;
+	for (uint32_t i = 0; i < p_instance_count; ++i) {
+		auto &record = records[i];
+		if (!record.blas) {
+			record.instance.mask = 0;
+			record.instance.accelerationStructureIndex = 0;
+			continue;
+		}
+		const uint32_t *index = indices.getptr(record.blas);
+		if (!index) {
+			index = &indices.insert(record.blas, as->children.size())->value;
+			as->children.push_back(record.blas->resource.get());
+		}
+		record.instance.accelerationStructureIndex = *index;
+	}
+	desc->setInstancedAccelerationStructures(NS::Array::array((NS::Object *const *)as->children.ptr(), as->children.size()));
+	desc->setInstanceDescriptorBuffer(buffer);
+	desc->setInstanceDescriptorBufferOffset(p_instance_offset);
+	desc->setInstanceCount(p_instance_count);
+	command_build_blas(p_cmd_buffer, p_acceleration_structure, p_scratch_buffer);
 }
 
 void RenderingDeviceDriverMetal::command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) {
@@ -8270,6 +8482,8 @@ uint64_t RenderingDeviceDriverMetal::limit_get(Limit p_limit) {
 
 uint64_t RenderingDeviceDriverMetal::api_trait_get(ApiTrait p_trait) {
 	switch (p_trait) {
+		case API_TRAIT_ACCELERATION_STRUCTURE_INSTANCE_SIZE:
+			return sizeof(MDInstanceRecord);
 		case API_TRAIT_HONORS_PIPELINE_BARRIERS:
 			return sync_mode == Barriers;
 		case API_TRAIT_BUFFER_CLEARS_WITH_COPY_ENGINE:
@@ -8293,6 +8507,8 @@ bool RenderingDeviceDriverMetal::has_feature(Features p_feature) {
 			return true;
 		case SUPPORTS_FRAGMENT_SHADER_WITH_ONLY_SIDE_EFFECTS:
 			return true;
+		case SUPPORTS_RAY_QUERY:
+			return device_properties->features.supports_ray_query;
 		case SUPPORTS_BUFFER_DEVICE_ADDRESS:
 			return device_properties->features.supports_gpu_address;
 		case SUPPORTS_METALFX_SPATIAL:
@@ -8318,6 +8534,8 @@ bool RenderingDeviceDriverMetal::has_feature(Features p_feature) {
 			return is_supported;
 		}
 		case SUPPORTS_GPU_MAPPABLE_BUFFER:
+			return true;
+		case SUPPORTS_DUAL_SRC_BLEND:
 			return true;
 		default:
 			return false;
@@ -8808,6 +9026,7 @@ kernel void status_gather_reduce(
 
 void RenderingDeviceDriverMetal::_check_capabilities() {
 	capabilities.device_family = DEVICE_METAL;
+	capabilities.fragment_stores_and_atomics = true;
 	parse_msl_version(device_properties->features.msl_target_version, capabilities.version_major, capabilities.version_minor);
 }
 

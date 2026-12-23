@@ -654,6 +654,14 @@ bool RenderingShaderContainerMetal::_set_code_from_spirv(const ReflectShader &p_
 						found->get_indexes(UniformData::IndexType::ARG).texture = next_arg_index(binding_stride);
 						rb.basetype = SPIRType::BaseType::Image;
 					} break;
+					case RDC::UNIFORM_TYPE_ACCELERATION_STRUCTURE: {
+						found->data_type = MTL::DataTypeInstanceAccelerationStructure;
+						found->get_indexes(UniformData::IndexType::SLOT).buffer = next_index(Buffer, binding_stride);
+						found->get_indexes(UniformData::IndexType::ARG).buffer = next_arg_index(binding_stride);
+						// Padding uses the buffer index namespace. The SPIR-V type
+						// itself emits raytracing::instance_acceleration_structure.
+						rb.basetype = SPIRType::BaseType::Void;
+					} break;
 					case RDC::UNIFORM_TYPE_IMAGE_BUFFER:
 						CRASH_NOW_MSG("Unimplemented!"); // TODO.
 						break;
@@ -772,7 +780,6 @@ bool RenderingShaderContainerMetal::_set_code_from_spirv(const ReflectShader &p_
 			} else {
 				push_constant_resource_binding.msl_buffer = next_index(Buffer, 1);
 			}
-			mtl_reflection_data.push_constant_binding = push_constant_resource_binding.msl_buffer;
 		}
 	}
 
@@ -845,6 +852,11 @@ bool RenderingShaderContainerMetal::_set_code_from_spirv(const ReflectShader &p_
 					stage_data.vertex_input_binding_mask |= 1 << binding;
 				}
 			}
+		}
+
+		if (push_constant_resource_binding.desc_set == ResourceBindingPushConstantDescriptorSet &&
+				compiler.is_msl_resource_binding_used(execution_model, ResourceBindingPushConstantDescriptorSet, ResourceBindingPushConstantBinding)) {
+			mtl_reflection_data.push_constant_binding.set(stage, push_constant_resource_binding.msl_buffer);
 		}
 
 		if (stage == RDC::SHADER_STAGE_FRAGMENT) {

@@ -34,6 +34,9 @@
 #include "core/config/project_settings.h"
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
+#ifdef RD_ENABLED
+#include "servers/rendering/renderer_rd/environment/physical_atmosphere_lut.h"
+#endif
 #include "servers/audio/audio_effect.h"
 #include "servers/audio/audio_server.h"
 #include "servers/audio/audio_stream.h"
@@ -240,6 +243,9 @@ void register_server_types() {
 	}
 
 	GDREGISTER_ABSTRACT_CLASS(RenderingDevice);
+#ifdef RD_ENABLED
+	GDREGISTER_CLASS(PhysicalAtmosphereLut);
+#endif
 	GDREGISTER_CLASS(ShaderIncludeDB);
 	GDREGISTER_CLASS(RDTextureFormat);
 	GDREGISTER_CLASS(RDTextureView);

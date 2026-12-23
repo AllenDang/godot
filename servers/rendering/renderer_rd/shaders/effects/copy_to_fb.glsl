@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  copy_to_fb.glsl                                                       */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #[vertex]
 
 #version 450
@@ -32,6 +62,9 @@ layout(push_constant, std430) uniform Params {
 	uint flags;
 
 	vec4 color;
+	uint frame_index;
+	uint dither_levels;
+	uvec2 pad;
 }
 params;
 
@@ -79,6 +112,9 @@ layout(push_constant, std430) uniform Params {
 	uint flags;
 
 	vec4 color;
+	uint frame_index;
+	uint dither_levels;
+	uvec2 pad;
 }
 params;
 
@@ -107,6 +143,14 @@ layout(set = 0, binding = 2) uniform sampler2D source_full_depth;
 #endif /* USE_MULTIVIEW */
 #endif /* !SET_COLOR */
 
+#include "animated_dither_inc.glsl"
+layout(constant_id = 0) const bool final_dither = false;
+
+#ifdef MODE_DEPTH_PAIR
+layout(set = 0, binding = 1) uniform sampler2D nearest_depth;
+layout(location = 1) out float opaque_depth;
+#endif
+
 #ifndef MODE_COPY_DEPTH
 layout(location = 0) out vec4 frag_color;
 #endif
@@ -123,6 +167,9 @@ vec3 srgb_to_linear(vec3 color) {
 void main() {
 #ifdef MODE_SET_COLOR
 	frag_color = params.color;
+#elif defined(MODE_DEPTH_PAIR)
+	frag_color = textureLod(source_color, uv_interp, 0.0);
+	opaque_depth = textureLod(nearest_depth, uv_interp, 0.0).r;
 #else
 
 #ifdef USE_MULTIVIEW
@@ -284,6 +331,9 @@ void main() {
 	}
 
 	frag_color = color / params.luminance_multiplier;
+	if (final_dither) {
+		frag_color.rgb += animated_ign_tpdf(gl_FragCoord.xy, params.frame_index) / float(params.dither_levels);
+	}
 #endif // MODE_COPY_DEPTH
 #endif // MODE_SET_COLOR
 }

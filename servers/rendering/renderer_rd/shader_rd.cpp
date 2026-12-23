@@ -776,9 +776,14 @@ void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) 
 	}
 
 	RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_data.version->variant_data[variant], p_data.version->variants[variant], immutable_samplers);
-	p_data.version->variants.write[variant] = shader;
-	if (variant < (uint32_t)p_data.version->variant_compiled.size()) {
-		p_data.version->variant_compiled.write[variant] = shader.is_valid() ? 1 : 0;
+	if (shader.is_null()) {
+		p_data.version->group_loaded_from_cache.write[p_data.group] = false;
+		_compile_variant(p_variant, p_data);
+	} else {
+		p_data.version->variants.write[variant] = shader;
+		if (variant < (uint32_t)p_data.version->variant_compiled.size()) {
+			p_data.version->variant_compiled.write[variant] = 1;
+		}
 	}
 }
 
@@ -838,9 +843,11 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 	compile_data.version = p_version;
 	compile_data.group = p_group;
 
+	// Set before spawning the group task. If a cached shader fails to load, this will be set to `false`, allowing the recompiled shader to be resaved to the cache.
+	p_version->group_loaded_from_cache.write[p_group] = true;
+
 	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &ShaderRD::_load_variant_from_cache, compile_data, variant_count, -1, true, "LoadVariantFromCache");
 	p_version->group_compilation_tasks.write[p_group] = group_task;
-	p_version->group_loaded_from_cache.write[p_group] = true;
 
 	return true;
 }

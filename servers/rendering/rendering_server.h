@@ -186,6 +186,9 @@ public:
 
 	virtual void material_set_next_pass(RID p_material, RID p_next_material) = 0;
 
+	virtual void material_set_postfx_hints(RID p_material, int p_translucency_stage, float p_reactive, bool p_motion_vectors) = 0;
+	virtual Dictionary material_get_postfx_hints(RID p_material) const = 0;
+
 	virtual void material_set_use_debanding(bool p_enable) = 0;
 
 	/* MESH API */
@@ -240,6 +243,11 @@ public:
 
 	virtual void mesh_surface_remove(RID p_mesh, int p_surface) = 0;
 	virtual void mesh_clear(RID p_mesh) = 0;
+
+	virtual RID mesh_surface_get_vertex_buffer_rd_rid(RID p_mesh, int p_surface) const = 0;
+	virtual RID mesh_surface_get_attribute_buffer_rd_rid(RID p_mesh, int p_surface) const = 0;
+	virtual RID mesh_surface_get_skin_buffer_rd_rid(RID p_mesh, int p_surface) const = 0;
+	virtual RID mesh_surface_get_index_buffer_rd_rid(RID p_mesh, int p_surface) const = 0;
 
 	virtual void mesh_debug_usage(List<RenderingServerTypes::MeshInfo> *r_info) = 0;
 
@@ -515,6 +523,7 @@ public:
 
 	virtual void fog_volume_set_shape(RID p_fog_volume, RSE::FogVolumeShape p_shape) = 0;
 	virtual void fog_volume_set_size(RID p_fog_volume, const Vector3 &p_size) = 0;
+	virtual void fog_volume_set_local_fog(RID p_volume, float p_density, float p_falloff, const Color &p_color, float p_softness, bool p_follow_terrain, Vector4 p_noise_phase) = 0;
 	virtual void fog_volume_set_material(RID p_fog_volume, RID p_material) = 0;
 
 	/* VISIBILITY NOTIFIER API */
@@ -535,6 +544,7 @@ public:
 	virtual void camera_set_orthogonal(RID p_camera, float p_size, float p_z_near, float p_z_far) = 0;
 	virtual void camera_set_frustum(RID p_camera, float p_size, Vector2 p_offset, float p_z_near, float p_z_far) = 0;
 	virtual void camera_set_transform(RID p_camera, const Transform3D &p_transform) = 0;
+	virtual void camera_notify_cut(RID p_camera) = 0;
 	virtual void camera_set_cull_mask(RID p_camera, uint32_t p_layers) = 0;
 	virtual void camera_set_environment(RID p_camera, RID p_env) = 0;
 	virtual void camera_set_camera_attributes(RID p_camera, RID p_camera_attributes) = 0;
@@ -554,12 +564,19 @@ public:
 	virtual void viewport_set_parent_viewport(RID p_viewport, RID p_parent_viewport) = 0;
 	virtual void viewport_set_canvas_cull_mask(RID p_viewport, uint32_t p_canvas_cull_mask) = 0;
 
+	virtual void viewport_set_use_parent_output(RID p_viewport, bool p_enable) = 0;
 	virtual void viewport_attach_to_screen(RID p_viewport, const Rect2 &p_rect = Rect2(), DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) = 0;
 	virtual void viewport_set_render_direct_to_screen(RID p_viewport, bool p_enable) = 0;
 
 	virtual void viewport_set_scaling_3d_mode(RID p_viewport, RSE::ViewportScaling3DMode p_scaling_3d_mode) = 0;
 	virtual void viewport_set_scaling_3d_scale(RID p_viewport, float p_scaling_3d_scale) = 0;
 	virtual void viewport_set_fsr_sharpness(RID p_viewport, float p_fsr_sharpness) = 0;
+	virtual Dictionary viewport_get_postfx(RID p_viewport) const = 0;
+	virtual void viewport_set_postfx(RID p_viewport, int p_profile, int p_upscaler, float p_mip_lod_bias_offset, float p_sharpness) = 0;
+	virtual void viewport_set_postfx_tier(RID p_viewport, int p_tier) = 0;
+	virtual Dictionary viewport_get_postfx_tier(RID p_viewport) const = 0;
+	virtual void viewport_set_drs(RID p_viewport, bool p_enabled, float p_target_fps, float p_min_scale, float p_max_scale) = 0;
+	virtual Dictionary viewport_get_drs_info(RID p_viewport) const = 0;
 	virtual void viewport_set_texture_mipmap_bias(RID p_viewport, float p_texture_mipmap_bias) = 0;
 	virtual void viewport_set_anisotropic_filtering_level(RID p_viewport, RSE::ViewportAnisotropicFiltering p_anisotropic_filtering_level) = 0;
 
@@ -583,6 +600,9 @@ public:
 	virtual void viewport_set_transparent_background(RID p_viewport, bool p_enabled) = 0;
 	virtual void viewport_set_use_hdr_2d(RID p_viewport, bool p_use_hdr) = 0;
 	virtual bool viewport_is_using_hdr_2d(RID p_viewport) const = 0;
+	virtual bool viewport_is_compositing_linear(RID p_viewport) const = 0;
+	virtual float viewport_get_display_paper_white(RID p_viewport) const = 0;
+	virtual void viewport_set_hdr_ui_calibration(RID p_viewport, float p_paper_white_nits, float p_scrim_nits) = 0;
 	virtual void viewport_set_snap_2d_transforms_to_pixel(RID p_viewport, bool p_enabled) = 0;
 	virtual void viewport_set_snap_2d_vertices_to_pixel(RID p_viewport, bool p_enabled) = 0;
 
@@ -687,6 +707,12 @@ public:
 	virtual void environment_set_ssr_roughness_quality(RSE::EnvironmentSSRRoughnessQuality p_quality) = 0;
 
 	virtual Dictionary environment_get_unified_lighting_state(RID p_env) const = 0;
+	virtual void environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px) = 0;
+	virtual Dictionary environment_get_motion_blur(RID p_env) const = 0;
+	virtual void environment_set_postfx_state(RID p_env, const Dictionary &p_state) = 0;
+	virtual Dictionary environment_get_postfx_state(RID p_env) const = 0;
+	Dictionary get_postfx_capabilities() const;
+	Dictionary get_postfx_display_info(int p_window = 0) const;
 	virtual void environment_set_unified_lighting(RID p_env, const Dictionary &p_options) = 0;
 	virtual void environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect) = 0;
 
@@ -704,6 +730,10 @@ public:
 
 	virtual void environment_set_sdfgi_frames_to_update_light(RSE::EnvironmentSDFGIFramesToUpdateLight p_update) = 0;
 
+	virtual void environment_set_sky_artistic_grading(RID p_env, Vector3 p_zenith_tint, Vector3 p_horizon_tint, Vector3 p_sun_azimuth_tint, float p_horizon_power) = 0;
+	virtual void environment_set_weather(RID p_env, Vector4 p_weather, Vector4 p_wind) = 0;
+	virtual void environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_weather_or_plate_tex, Vector4 p_shape_params, Vector4 p_wind_and_shadow_params, Vector2 p_deck, Vector3 p_ground_albedo) = 0;
+	virtual void environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight, Vector3 p_extinction_phase_quality) = 0;
 	virtual void environment_set_height_fog_state(RID p_env, const Dictionary &p_state) = 0;
 	virtual Dictionary environment_get_height_fog_state(RID p_env) const = 0;
 	virtual Dictionary environment_get_height_fog_status(RID p_env) const = 0;
@@ -736,6 +766,10 @@ public:
 
 	virtual void camera_attributes_set_dof_blur_bokeh_shape(RSE::DOFBokehShape p_shape) = 0;
 
+	virtual void camera_attributes_set_dof_diaphragm(RID p_camera_attributes, bool p_dof_physical_mode, float p_focal_length_mm, float p_aperture_fstop, float p_focus_distance_m, int p_aperture_blades, float p_blade_curvature, float p_blade_rotation_rad, float p_cats_eye_vignetting, float p_max_coc_px) = 0;
+	virtual Dictionary camera_attributes_get_dof_diaphragm(RID p_camera_attributes) const = 0;
+	virtual void camera_attributes_set_dof_optics(RID p_camera_attributes, const Dictionary &p_optics) = 0;
+	virtual Dictionary camera_attributes_get_dof_optics(RID p_camera_attributes) const = 0;
 	virtual void camera_attributes_set_dof_blur(RID p_camera_attributes, bool p_far_enable, float p_far_distance, float p_far_transition, bool p_near_enable, float p_near_distance, float p_near_transition, float p_amount) = 0;
 	virtual void camera_attributes_set_exposure(RID p_camera_attributes, float p_multiplier, float p_exposure_normalization) = 0;
 	virtual void camera_attributes_set_auto_exposure(RID p_camera_attributes, bool p_enable, float p_min_sensitivity, float p_max_sensitivity, float p_speed, float p_scale) = 0;

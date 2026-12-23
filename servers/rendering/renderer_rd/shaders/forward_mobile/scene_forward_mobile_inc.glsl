@@ -346,12 +346,18 @@ layout(set = 0, binding = 13, std430) restrict readonly buffer GlobalShaderUnifo
 global_shader_uniforms;
 
 layout(set = 0, binding = 14) uniform sampler DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP;
+layout(set = 1, binding = 43) uniform texture2DArray scene_pre_exposure;
+float view_pre_exposure(int eye) {
+	int layers = textureSize(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), 0).z;
+	return texelFetch(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ivec3(0, 0, min(eye, layers - 1)), 0).r;
+}
 
 layout(set = 0, binding = 15) uniform texture2D ltc_lut1;
 
 layout(set = 0, binding = 16) uniform texture2D ltc_lut2;
 
 layout(set = 0, binding = 17) uniform texture2D area_light_atlas;
+layout(set = 0, binding = 18) uniform texture2D kulla_conty_lut;
 
 /* Set 1: Render Pass (changes per render pass) */
 
@@ -379,7 +385,8 @@ struct InstanceData {
 	uvec2 spot_lights;
 	uvec2 area_lights;
 	uvec2 decals;
-	uvec2 padding;
+	float material_reactive;
+	uint padding;
 #ifdef USE_DOUBLE_PRECISION
 	vec4 model_precision;
 	vec4 prev_model_precision;
@@ -472,6 +479,16 @@ layout(set = 1, binding = 26) uniform texture2D radiance_octmap_next;
 #endif
 
 layout(set = 1, binding = 27) uniform texture3D aerial_perspective_volume;
+layout(set = 1, binding = 47) uniform texture2D unified_cloud_plate;
+#define CLOUD_CONTROL scene_data_block.data.air.cloud_shadow_params
+#define CLOUD_ORIGIN scene_data_block.data.air.cloud_shadow_origin_and_rect
+#define CLOUD_SAMPLE(uv) textureLod(sampler2D(unified_cloud_plate, SAMPLER_LINEAR_REPEAT), uv, 0.0)
+#define CLOUD_SIZE textureSize(sampler2D(unified_cloud_plate, SAMPLER_LINEAR_REPEAT), 0)
+#include "../directional_cloud_shadow_inc.glsl"
+#undef CLOUD_CONTROL
+#undef CLOUD_ORIGIN
+#undef CLOUD_SIZE
+#undef CLOUD_SAMPLE
 #ifdef USE_MULTIVIEW
 layout(set = 1, binding = 28) uniform texture3D aerial_perspective_volume_eye1;
 #endif

@@ -35,6 +35,7 @@ TEST_FORCE_LINK(test_worker_thread_pool)
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
+#include "core/os/semaphore.h"
 
 namespace TestWorkerThreadPool {
 
@@ -76,6 +77,45 @@ TEST_CASE("[WorkerThreadPool] completed pump tasks release their worker capacity
 		}
 		CHECK(counter[0].get() == i + 1);
 	}
+}
+
+struct LowPriorityExitData {
+	Semaphore started;
+	SafeNumeric<int> completed;
+};
+
+static void static_slow_low_priority(void *p_arg) {
+	LowPriorityExitData *data = static_cast<LowPriorityExitData *>(p_arg);
+	data->started.post();
+	OS::get_singleton()->delay_usec(10000);
+	data->completed.increment();
+}
+
+static void static_queued_low_priority(void *p_arg) {
+	LowPriorityExitData *data = static_cast<LowPriorityExitData *>(p_arg);
+	data->completed.increment();
+}
+
+TEST_CASE("[WorkerThreadPool] exit_languages_threads wakes idle threads after low-priority queue drains") {
+	WorkerThreadPool pool(false);
+	pool.init(4, 0.25f);
+
+	LowPriorityExitData data;
+	LocalVector<WorkerThreadPool::TaskID> task_ids;
+	task_ids.push_back(pool.add_native_task(static_slow_low_priority, &data, false));
+	for (int i = 0; i < 4; i++) {
+		task_ids.push_back(pool.add_native_task(static_queued_low_priority, &data, false));
+	}
+
+	// Ensure task 0 is running while tasks 1..4 remain in low_priority_task_queue
+	// and the other 3 worker threads are idle when exit_languages_threads() runs.
+	data.started.wait();
+	pool.exit_languages_threads();
+
+	for (WorkerThreadPool::TaskID tid : task_ids) {
+		CHECK(pool.wait_for_task_completion(tid) == OK);
+	}
+	CHECK(data.completed.get() == 5);
 }
 #endif
 

@@ -167,7 +167,8 @@ private:
 		float specular_amount;
 		float shadow_opacity;
 
-		float pad[2];
+		uint32_t shadow_orthonormal;
+		float pad;
 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
 		float shadow_matrix[16];
 		float shadow_bias;
@@ -180,6 +181,7 @@ private:
 		uint32_t bake_mode;
 		float projector_rect[4];
 	};
+	static_assert(sizeof(LightData) == 224);
 
 	struct LightInstanceDepthSort {
 		float depth;
@@ -438,6 +440,8 @@ private:
 				uint64_t version = 0;
 				uint64_t fog_version = 0; // used for fog
 				uint64_t alloc_tick = 0;
+				uint64_t static_version = 0;
+				float static_lod_mult = 0.0f;
 
 				Shadow() {}
 			};
@@ -454,6 +458,7 @@ private:
 		bool use_16_bits = true;
 
 		RID depth;
+		RID static_depth; // Lazily allocated static-caster depth cache for lights with animated casters.
 		RID fb; //for copying
 
 		HashMap<RID, uint32_t> shadow_owners;
@@ -470,13 +475,33 @@ private:
 	/* DIRECTIONAL SHADOW */
 
 	struct DirectionalShadow {
+		static constexpr int MAX_STATIC_CASCADES = 8;
+		struct StaticCascadeCache {
+			RID light_instance;
+			int cascade_index = -1;
+			Rect2i rect;
+			Projection projection;
+			Transform3D transform;
+			float zfar = 0.0f;
+			float lod_distance_multiplier = 0.0f;
+			float screen_mesh_lod_threshold = 0.0f;
+			uint64_t static_hash = 0;
+			uint32_t static_count = 0;
+			uint64_t shadow_epoch = 0;
+			bool valid = false;
+		};
+
 		RID depth;
+		RID static_depth;
 		RID fb; //when renderign direct
 
 		int light_count = 0;
 		int size = 0;
 		bool use_16_bits = true;
 		int current_light = 0;
+		bool exposed = false;
+		uint32_t atlas_matches_static_mask = 0;
+		StaticCascadeCache static_cascades[MAX_STATIC_CASCADES];
 	} directional_shadow;
 
 	/* SHADOW CUBEMAPS */
@@ -609,6 +634,7 @@ public:
 		return light->distance_fade_length;
 	}
 
+	virtual bool light_has_zero_emission(RID p_light) const override;
 	virtual bool light_has_shadow(RID p_light) const override {
 		const Light *light = light_owner.get_or_null(p_light);
 		ERR_FAIL_NULL_V(light, RSE::LIGHT_DIRECTIONAL);
@@ -859,9 +885,37 @@ public:
 
 	void free_light_data();
 	void set_max_lights(const uint32_t p_max_lights);
+	// CPU mirrors of the current view's light buffers, indexed by mapped light ID.
+	const LightData *get_omni_light_data() const { return omni_lights; }
+	const LightData *get_spot_light_data() const { return spot_lights; }
+	const LightData *get_area_light_data() const { return area_lights; }
+	const DirectionalLightData *get_directional_light_data() const { return directional_lights; }
+
+	// Use the exact RGB uploaded by update_light_buffers, including physical units,
+	// distance fade, exposure and area normalization. Negative lights still emit.
+	bool is_local_light_zero_emission(RSE::LightType p_type, uint32_t p_index) const {
+		const LightData *data;
+		if (p_type == RSE::LIGHT_OMNI) {
+			ERR_FAIL_UNSIGNED_INDEX_V(p_index, omni_light_count, true);
+			data = &omni_lights[p_index];
+		} else if (p_type == RSE::LIGHT_SPOT) {
+			ERR_FAIL_UNSIGNED_INDEX_V(p_index, spot_light_count, true);
+			data = &spot_lights[p_index];
+		} else {
+			ERR_FAIL_COND_V(p_type != RSE::LIGHT_AREA, true);
+			ERR_FAIL_UNSIGNED_INDEX_V(p_index, area_light_count, true);
+			data = &area_lights[p_index];
+		}
+		return data->color[0] == 0.0f && data->color[1] == 0.0f && data->color[2] == 0.0f;
+	}
+
 	RID get_omni_light_buffer() { return omni_light_buffer; }
 	RID get_spot_light_buffer() { return spot_light_buffer; }
 	RID get_area_light_buffer() { return area_light_buffer; }
+	float get_first_directional_split() const {
+		const DirectionalLightData &sun = directional_lights[0];
+		return sun.shadow_opacity > 0.0f ? MIN(sun.shadow_split_offsets[0], sun.shadow_split_offsets[3]) : 0.0f;
+	}
 	RID get_directional_light_buffer() { return directional_light_buffer; }
 	uint32_t get_directional_light_buffer_size() const { return max_directional_lights * sizeof(DirectionalLightData); }
 	uint32_t get_max_directional_lights() { return max_directional_lights; }
@@ -982,6 +1036,7 @@ public:
 
 	/* REFLECTION PROBE INSTANCE */
 
+	bool has_reflection_probe_instances() const { return reflection_probe_instance_owner.get_rid_count() > 0; }
 	bool owns_reflection_probe_instance(RID p_rid) { return reflection_probe_instance_owner.owns(p_rid); }
 
 	virtual RID reflection_probe_instance_create(RID p_probe) override;
@@ -1214,11 +1269,18 @@ public:
 		return atlas->fb;
 	}
 
+	RID shadow_atlas_ensure_static_depth(RID p_atlas);
+	bool shadow_atlas_static_cache_matches(RID p_atlas, RID p_light_instance, uint64_t p_static_version, float p_lod_mult);
+	void shadow_atlas_static_cache_store(RID p_atlas, RID p_light_instance, uint64_t p_static_version, float p_lod_mult);
+
 	virtual void shadow_atlas_update(RID p_atlas) override;
 	static RD::DataFormat get_shadow_atlas_depth_format(bool p_16_bits);
 	static uint32_t get_shadow_atlas_depth_usage_bits();
 
 	/* DIRECTIONAL SHADOW */
+
+	static constexpr int MAX_DIRECTIONAL_STATIC_CASCADES = DirectionalShadow::MAX_STATIC_CASCADES;
+	static_assert(MAX_DIRECTIONAL_STATIC_CASCADES <= 32);
 
 	virtual void directional_shadow_atlas_set_size(int p_size, bool p_16_bits = true) override;
 	virtual int get_directional_light_shadow_size(RID p_light_instance) override;
@@ -1227,9 +1289,32 @@ public:
 
 	Rect2i get_directional_shadow_rect();
 	void update_directional_shadow_atlas();
+	RID directional_shadow_ensure_static_depth();
+	void directional_shadow_invalidate_static_cache(uint32_t p_first_slot = 0);
+	const DirectionalShadow::StaticCascadeCache *directional_shadow_static_cache_get(int p_slot) const;
+	bool directional_shadow_static_cache_matches(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count) const;
+	void directional_shadow_static_cache_store(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count, uint64_t p_shadow_epoch = 0);
+
+	_FORCE_INLINE_ uint32_t directional_shadow_atlas_matches_static_mask() const {
+		return directional_shadow.atlas_matches_static_mask;
+	}
+
+	_FORCE_INLINE_ void set_directional_shadow_atlas_matches_static_mask(uint32_t p_mask) {
+		directional_shadow.atlas_matches_static_mask = p_mask;
+	}
 
 	_FORCE_INLINE_ RID directional_shadow_get_texture() {
 		return directional_shadow.depth;
+	}
+
+	_FORCE_INLINE_ RID directional_shadow_export_texture() {
+		// Plugins can retain this RID and attach it to a framebuffer in later frames.
+		directional_shadow.exposed = directional_shadow.depth.is_valid();
+		return directional_shadow.depth;
+	}
+
+	_FORCE_INLINE_ bool directional_shadow_is_exposed() const {
+		return directional_shadow.exposed;
 	}
 
 	_FORCE_INLINE_ int directional_shadow_get_size() {

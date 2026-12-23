@@ -747,6 +747,9 @@ void finalize_physics() {
 }
 
 void finalize_display() {
+	if (display_server) {
+		display_server->cursor_clear_custom_image_cache();
+	}
 	rendering_server->finish();
 	memdelete(rendering_server);
 

@@ -1242,6 +1242,8 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 					// sampler2D and sampler2D array and vec2 UV and vec3 UV.
 					bool multiview_uv_needed = false;
 					bool is_normal_roughness_texture = false;
+					const bool gather = is_texture_func && vnode->name == SNAME("textureGather");
+					String gather_component;
 
 					for (int i = 1; i < onode->arguments.size(); i++) {
 						if (i > 1) {
@@ -1286,6 +1288,9 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 						}
 
 						String node_code = _dump_node_code(onode->arguments[i], p_level, r_gen_code, p_actions, p_default_actions, p_assigning);
+						if (gather && is_screen_texture && i == 3) {
+							gather_component = node_code;
+						}
 						if (is_texture_func && i == 1) {
 							// If we're doing a texture lookup we need to check our texture argument
 							StringName texture_uniform;
@@ -1374,7 +1379,11 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 									data_type_name = ShaderLanguage::get_datatype_name(onode->arguments[i]->get_datatype());
 								}
 
-								code += data_type_name + "(" + node_code + ", " + sampler_name + ")";
+								if (gather && is_normal_roughness_texture) {
+									code = "normal_roughness_gather(" + node_code + ", " + sampler_name;
+								} else {
+									code += data_type_name + "(" + node_code + ", " + sampler_name + ")";
+								}
 							} else if (correct_texture_uniform && RS::get_singleton()->is_low_end()) {
 								// Texture function on low end hardware (i.e. OpenGL).
 
@@ -1416,15 +1425,28 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 							code += node_code;
 						}
 					}
+					if (gather && is_normal_roughness_texture && onode->arguments.size() == 3) {
+						code += ", 0";
+					}
 					code += ")";
 					if (is_screen_texture && !texture_func_returns_data && actions.apply_luminance_multiplier) {
 						if (RS::get_singleton()->is_low_end()) {
 							code = "(" + code + " / vec4(vec3(scene_data_block.data.luminance_multiplier), 1.0))";
 						} else {
-							code = "(" + code + " * vec4(vec3(sc_luminance_multiplier()), 1.0))";
+							const String scale = "(float(sc_luminance_multiplier()) / max(view_pre_exposure(int(ViewIndex)), 1e-6))";
+							// Screen color is stored pre-exposed. Alpha is coverage, including
+							// all four lanes of an explicit alpha gather.
+							String factor = "vec4(vec3(" + scale + "), 1.0)";
+							if (gather) {
+								factor = gather_component.is_empty() ? scale : "((" + gather_component + " == 3) ? 1.0 : " + scale + ")";
+							}
+							code = "(" + code + " * " + factor + ")";
 						}
 					}
-					if (is_normal_roughness_texture && !texture_func_returns_data) {
+					if (is_screen_texture && !texture_func_returns_data && actions.canvas_display_linear) {
+						code = "canvas_from_display(" + code + ")";
+					}
+					if (is_normal_roughness_texture && !texture_func_returns_data && !gather) {
 						code = "normal_roughness_compatibility(" + code + ")";
 					}
 				} break;

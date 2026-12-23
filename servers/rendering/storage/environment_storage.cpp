@@ -38,6 +38,7 @@
 #include <cfloat>
 #ifdef RD_ENABLED
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #endif
 
 // Storage
@@ -64,10 +65,14 @@ void RendererEnvironmentStorage::environment_initialize(RID p_rid) {
 
 void RendererEnvironmentStorage::environment_free(RID p_rid) {
 #ifdef RD_ENABLED
+	HemioctCloudCache::release(p_rid);
 	if (RendererRD::AerialPerspective::get_singleton()) {
 		RendererRD::AerialPerspective::get_singleton()->free_environment(p_rid);
 	}
 #endif
+	if (motion_blur_count && environment_get_motion_blur_settings(p_rid).enabled) {
+		--motion_blur_count;
+	}
 	environment_owner.free(p_rid);
 }
 
@@ -78,7 +83,7 @@ void RendererEnvironmentStorage::environment_set_background(RID p_env, RSE::Envi
 	ERR_FAIL_NULL(env);
 	if (env->background != p_bg) {
 		env->background = p_bg;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -87,7 +92,7 @@ void RendererEnvironmentStorage::environment_set_sky(RID p_env, RID p_sky) {
 	ERR_FAIL_NULL(env);
 	if (env->sky != p_sky) {
 		env->sky = p_sky;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -102,7 +107,7 @@ void RendererEnvironmentStorage::environment_set_sky_orientation(RID p_env, cons
 	ERR_FAIL_NULL(env);
 	if (env->sky_orientation != p_orientation) {
 		env->sky_orientation = p_orientation;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -111,7 +116,7 @@ void RendererEnvironmentStorage::environment_set_bg_color(RID p_env, const Color
 	ERR_FAIL_NULL(env);
 	if (env->bg_color != p_color) {
 		env->bg_color = p_color;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -121,7 +126,7 @@ void RendererEnvironmentStorage::environment_set_bg_energy(RID p_env, float p_mu
 	if (env->bg_energy_multiplier != p_multiplier || env->bg_intensity != p_intensity) {
 		env->bg_energy_multiplier = p_multiplier;
 		env->bg_intensity = p_intensity;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -140,7 +145,7 @@ void RendererEnvironmentStorage::environment_set_ambient_light(RID p_env, const 
 		env->ambient_light_energy = p_energy;
 		env->ambient_sky_contribution = p_sky_contribution;
 		env->reflection_source = p_reflection_source;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -411,6 +416,60 @@ void RendererEnvironmentStorage::environment_fail_height_fog(RID p_env, const St
 	env->height_fog_error = p_reason;
 }
 
+void RendererEnvironmentStorage::environment_set_sky_artistic_grading(RID p_env, Vector3 p_zenith_tint, Vector3 p_horizon_tint, Vector3 p_sun_azimuth_tint, float p_horizon_power) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->sky_art = { p_zenith_tint, p_horizon_tint, p_sun_azimuth_tint, p_horizon_power };
+}
+
+RendererEnvironmentStorage::SkyArt RendererEnvironmentStorage::environment_get_sky_art(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->sky_art : SkyArt();
+}
+
+void RendererEnvironmentStorage::environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight, Vector3 p_extinction_phase_quality) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	ERR_FAIL_UNSIGNED_INDEX(uint32_t(p_mode), 3);
+	env->volumetric_light = { p_mode, MAX(p_intensity, 0.0f), CLAMP(p_temporal_weight, 0.0f, 1.0f),
+		CLAMP(float(p_extinction_phase_quality.x), 0.f, 16.f),
+		// Four-argument callers use the height layer's directional exponent.
+		p_extinction_phase_quality.z < 0 ? -1.0f : CLAMP(float(p_extinction_phase_quality.y), -0.9f, 0.95f),
+		p_extinction_phase_quality.z < 0 ? p_mode : CLAMP(int(p_extinction_phase_quality.z), 0, 3) };
+}
+
+RendererEnvironmentStorage::VolumetricLight RendererEnvironmentStorage::environment_get_volumetric_light(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->volumetric_light : VolumetricLight();
+}
+
+void RendererEnvironmentStorage::environment_set_weather(RID p_env, Vector4 p_weather, Vector4 p_wind) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->weather = { p_weather, p_wind };
+}
+
+RendererEnvironmentStorage::Weather RendererEnvironmentStorage::environment_get_weather(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->weather : Weather();
+}
+
+void RendererEnvironmentStorage::environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_texture, Vector4 p_shape, Vector4 p_wind, Vector2 p_deck, Vector3 p_ground_albedo) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+#ifdef RD_ENABLED
+	if (env->cloud_plate.mode == 2 && p_mode != 2) {
+		HemioctCloudCache::release(p_env);
+	}
+#endif
+	env->cloud_plate = { p_mode, p_texture, p_shape, p_wind, p_deck, p_ground_albedo };
+}
+
+RendererEnvironmentStorage::CloudPlate RendererEnvironmentStorage::environment_get_cloud_plate(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->cloud_plate : CloudPlate();
+}
+
 void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, const Dictionary &p_state) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
@@ -421,7 +480,7 @@ void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, con
 		env->height_fog_error = String();
 		return;
 	}
-	const String allowed[] = { "version", "generation", "enabled", "beta0_per_m", "falloff_per_m", "height_m", "start_distance_m", "max_opacity", "base_source", "directional_start_distance_m", "directional_exponent", "directional_sources", "sky_capture_strength", "sky_capture_roughness", "debug_view" };
+	const String allowed[] = { "version", "generation", "enabled", "secondary_beta0_per_m", "secondary_falloff_per_m", "secondary_height_m", "beta0_per_m", "falloff_per_m", "height_m", "start_distance_m", "max_opacity", "base_source", "directional_start_distance_m", "directional_exponent", "directional_sources", "sky_capture_strength", "sky_capture_roughness", "debug_view" };
 	for (const Variant *key = p_state.next(nullptr); key; key = p_state.next(key)) {
 		bool known = false;
 		if (key->get_type() == Variant::STRING || key->get_type() == Variant::STRING_NAME) {
@@ -445,7 +504,10 @@ void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, con
 	data.options[2] = 1.0f;
 	bool requested = enabled;
 	if (requested || p_state.size() > 3) {
-		bool valid = height_fog_number(p_state, "beta0_per_m", 0, FLT_MAX, data.density[0]) &&
+		bool valid = (!p_state.has("secondary_beta0_per_m") || height_fog_number(p_state, "secondary_beta0_per_m", 0, FLT_MAX, data.secondary[0])) &&
+				(!p_state.has("secondary_falloff_per_m") || height_fog_number(p_state, "secondary_falloff_per_m", 0, FLT_MAX, data.secondary[1])) &&
+				(!p_state.has("secondary_height_m") || height_fog_number(p_state, "secondary_height_m", -FLT_MAX, FLT_MAX, data.secondary[2])) &&
+				height_fog_number(p_state, "beta0_per_m", 0, FLT_MAX, data.density[0]) &&
 				height_fog_number(p_state, "falloff_per_m", 0, FLT_MAX, data.density[1]) &&
 				height_fog_number(p_state, "height_m", -FLT_MAX, FLT_MAX, data.density[2]) &&
 				height_fog_number(p_state, "start_distance_m", 0, FLT_MAX, data.density[3]) &&
@@ -462,6 +524,7 @@ void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, con
 			return;
 		}
 		data.options[1] = int64_t(debug);
+		data.options[3] = CLAMP(1.0f - 2.0f / Math::sqrt(data.control[2] + 4.0f), 0.0f, 0.92f);
 		Variant sources_value = p_state.get("directional_sources", Variant());
 		if (sources_value.get_type() != Variant::ARRAY) {
 			environment_fail_height_fog(p_env, "invalid_directional_sources");
@@ -495,7 +558,7 @@ void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, con
 				direction[j] = direction_vector[j];
 			}
 		}
-		data.control[3] = requested && data.density[0] > 0 && data.control[0] > 0 ? 1.0f : 0.0f;
+		data.control[3] = requested && (data.density[0] > 0 || data.secondary[0] > 0) && data.control[0] > 0 ? 1.0f : 0.0f;
 	}
 	env->height_fog_state = p_state.duplicate(true);
 	env->height_fog_data = data;
@@ -933,7 +996,12 @@ Dictionary RendererEnvironmentStorage::environment_get_unified_lighting_state(RI
 	state[SNAME("world_rays")] = String::num_int64(settings.world_rays ? settings.world_rays : int(GLOBAL_GET("rendering/global_illumination/ange_unified/world_probe_ray_count")));
 	state[SNAME("world_refresh_frames")] = String::num_int64(settings.world_refresh_frames);
 	const char *tiers[] = { "low", "medium", "high" };
+	state[SNAME("water_budget_target_ms")] = settings.water_budget_target_ms;
+	state[SNAME("water_budget_frame_ms")] = settings.water_budget_frame_ms;
 	state[SNAME("screen_quality")] = tiers[settings.screen_quality];
+	state[SNAME("water_tier")] = settings.water_tier;
+	state[SNAME("water_ray_query")] = settings.water_ray_query;
+	state[SNAME("water_reflection_scale")] = settings.water_reflection_scale;
 	int distribution = settings.cascade_distribution;
 	if (distribution < 0) {
 		distribution = bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first")) ? (bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm")) ? 2 : 1) : 0;
@@ -943,9 +1011,59 @@ Dictionary RendererEnvironmentStorage::environment_get_unified_lighting_state(RI
 	return state;
 }
 
+double RendererEnvironmentStorage::UnifiedLighting::default_water_budget_target_ms() {
+	// Mobile GPUs (High/Ultra targets at 720p+ internal resolution) need wider
+	// water-pass budgets than desktop 60 FPS (2.0 ms) so quality does not
+	// silently step down on healthy 25-60 FPS frames while severe overload
+	// (<20 FPS with >10 ms water) still throttles cleanly.
+	const bool is_mobile = OS::get_singleton() && OS::get_singleton()->has_feature("mobile");
+	return is_mobile ? 10.0 : 2.0;
+}
+
+double RendererEnvironmentStorage::UnifiedLighting::default_water_budget_frame_ms() {
+	const bool is_mobile = OS::get_singleton() && OS::get_singleton()->has_feature("mobile");
+	return is_mobile ? 50.0 : 16.67;
+}
+
 RendererEnvironmentStorage::UnifiedLighting RendererEnvironmentStorage::environment_get_unified_lighting(RID p_env) const {
 	const Environment *env = environment_owner.get_or_null(p_env);
 	return env ? env->unified_lighting : UnifiedLighting();
+}
+
+void RendererEnvironmentStorage::environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	ERR_FAIL_COND(!(p_shutter_angle >= 0 && p_shutter_angle <= 360 && p_max_radius_px >= 4 && p_max_radius_px <= 48));
+	if (env->motion_blur.enabled != p_enabled) {
+		motion_blur_count += p_enabled ? 1 : -1;
+	}
+	env->motion_blur = { p_enabled, p_shutter_angle, p_max_radius_px };
+}
+
+RendererEnvironmentStorage::MotionBlurSettings RendererEnvironmentStorage::environment_get_motion_blur_settings(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->motion_blur : MotionBlurSettings();
+}
+
+Dictionary RendererEnvironmentStorage::environment_get_motion_blur(RID p_env) const {
+	const MotionBlurSettings blur = environment_get_motion_blur_settings(p_env);
+	Dictionary state;
+	state[SNAME("enabled")] = blur.enabled;
+	state[SNAME("shutter_angle")] = blur.shutter_angle;
+	state[SNAME("max_radius_px")] = blur.max_radius_px;
+	return state;
+}
+
+const Dictionary &RendererEnvironmentStorage::environment_get_postfx_state(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	static const Dictionary empty;
+	return env ? env->postfx_state : empty;
+}
+
+void RendererEnvironmentStorage::environment_set_postfx_state(RID p_env, const Dictionary &p_state) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->postfx_state = p_state.duplicate(true);
 }
 
 void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, const Dictionary &p_options) {
@@ -970,7 +1088,13 @@ void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, con
 	if (p_options.has(SNAME("world_reflections"))) {
 		next.world_reflections = bool(p_options[SNAME("world_reflections")]);
 	}
+	next.water_budget_target_ms = p_options.get(SNAME("water_budget_target_ms"), next.water_budget_target_ms);
+	next.water_budget_frame_ms = p_options.get(SNAME("water_budget_frame_ms"), next.water_budget_frame_ms);
+	ERR_FAIL_COND(!(next.water_budget_target_ms > 0 && next.water_budget_frame_ms > 0));
 	next.screen_quality = CLAMP(int(p_options.get(SNAME("screen_quality"), 1)), 0, 2);
+	next.water_tier = CLAMP(int(p_options.get(SNAME("water_tier"), -1)), -1, 3);
+	next.water_ray_query = p_options.get(SNAME("water_ray_query"), true);
+	next.water_reflection_scale = CLAMP(float(p_options.get(SNAME("water_reflection_scale"), 0.5f)), 0.25f, 0.5f);
 	next.world_rays = int(p_options.get(SNAME("world_rays"), 0));
 	ERR_FAIL_COND(next.world_rays != 0 && next.world_rays != 32 && next.world_rays != 64);
 	next.world_refresh_frames = CLAMP(int(p_options.get(SNAME("world_refresh_frames"), 8)), 1, 64);
@@ -985,7 +1109,13 @@ void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, con
 			prev.contact_shadows != next.contact_shadows || prev.far_leaf_cutout != next.far_leaf_cutout ||
 			prev.capsule_shadows != next.capsule_shadows || prev.world_reflections != next.world_reflections ||
 			prev.screen_quality != next.screen_quality || prev.world_rays != next.world_rays ||
+			prev.water_tier != next.water_tier || prev.water_ray_query != next.water_ray_query ||
+			prev.water_reflection_scale != next.water_reflection_scale ||
+			prev.water_budget_frame_ms != next.water_budget_frame_ms || prev.water_budget_target_ms != next.water_budget_target_ms ||
 			prev.world_refresh_frames != next.world_refresh_frames || prev.cascade_distribution != next.cascade_distribution) {
+		if (prev.directional_shadows != next.directional_shadows || prev.cascade_distribution != next.cascade_distribution || prev.far_leaf_cutout != next.far_leaf_cutout) {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 		env->unified_lighting = next;
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}

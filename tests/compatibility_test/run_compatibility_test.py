@@ -100,27 +100,36 @@ def has_compatibility_test_failed(errors: str) -> bool:
     return any(compatibility_error in errors for compatibility_error in compatibility_errors)
 
 
-def process_compatibility_test(proc: subprocess.Popen[bytes], timeout: int = 5) -> str | None:
+def process_compatibility_test(proc: subprocess.Popen[bytes], timeout: int = 5) -> tuple[str | None, str | None, bool]:
     """
-    Returns the stderr output as a string, if any.
+    Returns (stdout, stderr, timed_out) from the compatibility test process.
 
-    Terminates test if nothing has been written to stdout/stderr for specified time.
+    Terminates the test if it is still running after the specified timeout.
     """
+    stdout = bytearray()
     errors = bytearray()
+    timed_out = False
 
-    while True:
-        try:
-            _out, err = proc.communicate(timeout=timeout)
-            if err:
-                errors.extend(err)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            _out, err = proc.communicate()
-            if err:
-                errors.extend(err)
-            break
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        if out:
+            stdout.extend(out)
+        if err:
+            errors.extend(err)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        out, err = proc.communicate()
+        if out:
+            stdout.extend(out)
+        if err:
+            errors.extend(err)
 
-    return errors.decode("utf-8") if errors else None
+    return (
+        stdout.decode("utf-8", errors="replace") if stdout else None,
+        errors.decode("utf-8", errors="replace") if errors else None,
+        timed_out,
+    )
 
 
 def compatibility_check(godot4_bin: str) -> bool:
@@ -135,8 +144,16 @@ def compatibility_check(godot4_bin: str) -> bool:
         stderr=subprocess.PIPE,
     )
 
-    if (errors := process_compatibility_test(proc)) and has_compatibility_test_failed(errors):
+    stdout, errors, timed_out = process_compatibility_test(proc)
+    if errors and has_compatibility_test_failed(errors):
         print(f"Compatibility test failed. Errors:\n {errors}")
+        return False
+    if not timed_out and proc.returncode not in (0, None):
+        print(f"Compatibility test exited unexpectedly with code {proc.returncode}.")
+        if stdout:
+            print(f"Stdout:\n{stdout}")
+        if errors:
+            print(f"Stderr:\n{errors}")
         return False
     return True
 

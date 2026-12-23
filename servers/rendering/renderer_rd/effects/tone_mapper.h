@@ -87,18 +87,24 @@ private:
 		TONEMAP_MOBILE_FLAG_USE_10_BIT_DEBANDING = (1 << 6),
 		TONEMAP_MOBILE_FLAG_CONVERT_TO_SRGB = (1 << 7),
 
-		TONEMAP_MOBILE_FLAG_TONEMAPPER_LINEAR = (1 << 8),
-		TONEMAP_MOBILE_FLAG_TONEMAPPER_REINHARD = (1 << 9),
-		TONEMAP_MOBILE_FLAG_TONEMAPPER_FILMIC = (1 << 10),
-		TONEMAP_MOBILE_FLAG_TONEMAPPER_ACES = (1 << 11),
-		TONEMAP_MOBILE_FLAG_TONEMAPPER_AGX = (1 << 12),
-
-		TONEMAP_MOBILE_FLAG_GLOW_MODE_ADD = (1 << 13),
-		TONEMAP_MOBILE_FLAG_GLOW_MODE_SCREEN = (1 << 14),
-		TONEMAP_MOBILE_FLAG_GLOW_MODE_SOFTLIGHT = (1 << 15),
-		TONEMAP_MOBILE_FLAG_GLOW_MODE_REPLACE = (1 << 16),
-		TONEMAP_MOBILE_FLAG_GLOW_MODE_MIX = (1 << 17),
-		TONEMAP_MOBILE_ADRENO_BUG = (1 << 18), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
+		// Bits 8..10 and 11..13 encode the tone mapper and glow mode.
+		TONEMAP_MOBILE_FLAG_USE_SPECTRAL_CA = (1 << 14),
+		TONEMAP_MOBILE_FLAG_USE_ANAMORPHIC = (1 << 15),
+		TONEMAP_MOBILE_FLAG_USE_HALATION = (1 << 16),
+		TONEMAP_MOBILE_FLAG_USE_LENS_FLARE = (1 << 17),
+		TONEMAP_MOBILE_FLAG_USE_COMBINED_LUT = (1 << 18),
+		TONEMAP_MOBILE_FLAG_USE_TETRAHEDRAL_LUT = (1 << 19),
+		TONEMAP_MOBILE_FLAG_USE_RCAS = (1 << 20),
+		TONEMAP_MOBILE_FLAG_USE_PHYSICAL_GLOW = (1 << 21),
+		TONEMAP_MOBILE_FLAG_USE_LOCAL_EXPOSURE = (1 << 22),
+		TONEMAP_MOBILE_FLAG_USE_LENS_EFFECTS = (1 << 23),
+		TONEMAP_MOBILE_FLAG_USE_EVEN_GLOW_EXTENT = (1 << 24),
+		TONEMAP_MOBILE_FLAG_USE_PHYS_VIGNETTE = (1 << 25),
+		TONEMAP_MOBILE_FLAG_USE_SEP_TRANS = (1 << 26),
+		TONEMAP_MOBILE_FLAG_USE_SEP_TRANS_UPSCALED = (1 << 27),
+		TONEMAP_MOBILE_FLAG_USE_FILM_GRAIN = (1 << 28),
+		TONEMAP_MOBILE_FLAG_USE_LENS_DISTORTION = (1 << 29),
+		TONEMAP_MOBILE_ADRENO_BUG = (1 << 30), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
 	};
 
 	struct TonemapPushConstant {
@@ -122,6 +128,8 @@ private:
 		float luminance_multiplier; //  4 - 96
 
 		float tonemapper_params[4]; //  16 - 112
+		uint32_t frame_index; //  4 - 116
+		uint32_t stbn_pad[3]; // 12 - 128
 	};
 
 	struct TonemapPushConstantMobile {
@@ -138,7 +146,13 @@ private:
 
 		float tonemapper_params[4]; //  16 - 64
 		float output_max_value; //  4 - 68
-		float pad[3]; //  12 - 80
+		uint32_t frame_index;
+		float vignette;
+		uint32_t lut_interpolation;
+		float ray_scale[2];
+		float sharpen, viewport_origin_x, threshold, knee, cap;
+		uint32_t optics; // 112
+		float local_highlight_contrast, local_shadow_contrast, local_detail_strength, viewport_origin_y; // 128
 	};
 
 	/* tonemap actually writes to a framebuffer, which is
@@ -151,6 +165,20 @@ private:
 		RID shader_version;
 		PipelineCacheRD pipelines[TONEMAP_MODE_MAX];
 	} tonemap;
+
+	struct CinemaOpticsUBOData {
+		float anamorphic_tint_ratio[4];
+		float halation_flare[4];
+		float lens_optics[4];
+		float film_grain[4];
+		float sep_trans_params[4]; // xy = internal_size, z = near_z, w = far_z
+		int32_t sep_trans_rect[4];
+		float glow_size_inv[4];
+	};
+	static_assert(sizeof(CinemaOpticsUBOData) == 112);
+	CinemaOpticsUBOData cached_cinema_ubo{};
+	bool cinema_ubo_valid = false;
+	RID cinema_ubo;
 
 	struct TonemapMobile {
 		TonemapPushConstantMobile push_constant;
@@ -190,6 +218,60 @@ public:
 		float contrast = 1.0;
 		float saturation = 1.0;
 
+		float vignette = 0;
+		float sharpen = 0, halation = 0, threshold = 0, knee = 0, cap = 0;
+		bool lens_dirt = false;
+		float anamorphic_ratio = 0;
+		Vector3 anamorphic_tint = Vector3(0.45f, 0.72f, 1.0f);
+		float halation_threshold = 2;
+		float lens_flare_intensity = 0, lens_flare_threshold = 4, ghost_dispersion = 0.5f, halo_radius = 0.55f;
+		float lens_flare_starburst_intensity = 0.0f;
+		bool lens_flare_occlusion_enabled = false;
+		int aperture_blades = 7;
+		float blade_rotation_rad = 0.0f;
+		bool vignette_physical = false;
+		float vignette_tan_half_fov = 0.0f;
+		float vignette_cats_eye = 0.0f;
+		float chromatic_aberration = 0, lens_distortion = 0;
+		float film_grain_intensity = 0, film_grain_size_px = 1.25f, film_grain_color_amount = 0.35f;
+		RID halation_tex, anamorphic_tex, lens_flare_tex;
+		bool anamorphic_premultiplied = false;
+		bool anamorphic_folded_into_flare = false;
+		RID dof_coc_tex;
+		bool force_opaque_alpha = false;
+		bool sanitize_source = false;
+		bool use_sep_trans = false;
+		bool sep_trans_ortho = false;
+		bool sep_trans_upscaled = false;
+		Vector2i sep_trans_internal_size;
+		Rect2i sep_trans_rect;
+		float sep_trans_near_z = 0.05f;
+		float sep_trans_far_z = 4000.0f;
+		RID sep_trans_color, sep_trans_modulate, sep_trans_depth;
+		bool needs_optical_textures() const {
+			return halation > 0 || anamorphic_ratio > 0 || lens_flare_intensity > 0 || anamorphic_premultiplied || anamorphic_folded_into_flare;
+		}
+		RID mean, narrow, wide, local_grid[2];
+		float local_highlight_contrast = 0.60f;
+		float local_shadow_contrast = 0.60f;
+		float local_detail_strength = 1.00f;
+		Vector2 ray_scale;
+		RID combined_lut;
+		uint32_t lut_size = 0;
+		bool lut_all_graded = false;
+		uint32_t display_space = RD::COLOR_SPACE_REC709_NONLINEAR_SRGB;
+		bool intermediate = false;
+		bool encoded_lut = false;
+		bool tetrahedral = false;
+		uint32_t get_lut_flags() const {
+			uint32_t flags = (display_space << 3) | (intermediate ? 0x100u : 0u);
+			if (combined_lut.is_valid()) {
+				flags |= (tetrahedral ? 2u : 1u) | (encoded_lut ? 4u : 0u);
+				flags |= (lut_all_graded ? 0x200u : 0u) | ((lut_size & 0xffu) << 10);
+			}
+			return flags;
+		}
+		RID histogram_exposure;
 		bool use_color_correction = false;
 		bool use_1d_color_correction = false;
 		RID color_correction_texture;
@@ -197,21 +279,26 @@ public:
 		bool use_fxaa = false;
 		enum DebandingMode {
 			DEBANDING_MODE_DISABLED,
-			DEBANDING_MODE_8_BIT,
-			DEBANDING_MODE_10_BIT,
+			DEBANDING_MODE_8_BIT = 255,
+			DEBANDING_MODE_10_BIT = 1023,
 		};
 		DebandingMode debanding_mode = DEBANDING_MODE_DISABLED;
 		Vector2i texture_size;
 		Vector2i dest_texture_size;
+		Vector2i viewport_origin; // Subpasses inherit the scene render region.
 		uint32_t view_count = 1;
 		bool bilinear_filtering = true;
 
 		bool convert_to_srgb = false;
+		bool working_acescg = false;
 	};
 
 	void tonemapper(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
 	void tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
 	void tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_source_color, RD::FramebufferFormatID p_dst_format_id, const TonemapSettings &p_settings);
+
+private:
+	static uint32_t _mobile_specialization(const TonemapSettings &p_settings);
 };
 
 } // namespace RendererRD

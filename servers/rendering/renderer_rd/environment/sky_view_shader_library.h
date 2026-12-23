@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  sky_view_shader_library.h                                             */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #pragma once
 
 // Canonical SkyView compute source. Native probe captures and the main-view
@@ -17,11 +47,11 @@ layout(rgba16f, set = 0, binding = 2) uniform writeonly image2D sky_view_lut;
 // floats. A ninth term needs a UBO, not another component.
 layout(push_constant, std430) uniform SkyViewParams {
     vec4 planet;              // radius, atmosphere height, moon elongation, rayleigh scale
-    vec4 rayleigh;            // normalised RGB coefficient, density height
-    vec4 mie_scattering;      // scale, normalised RGB coefficient
-    vec4 mie_absorption;      // scale, normalised RGB coefficient
+    vec4 rayleigh;            // normalized RGB coefficient, density height
+    vec4 mie_scattering;      // scale, normalized RGB coefficient
+    vec4 mie_absorption;      // scale, normalized RGB coefficient
     vec4 mie_shape_absorption; // density height, anisotropy, absorption tip altitude/value
-    vec4 absorption;          // one-side width, scale, normalised coefficient R/G
+    vec4 absorption;          // one-side width, scale, normalized coefficient R/G
     vec4 art_absorption;      // coefficient B, multiscatter, view altitude, samples
     vec4 sun;                 // arc yaw/pitch, illuminance, moon illuminance
 } params;
@@ -29,14 +59,14 @@ layout(push_constant, std430) uniform SkyViewParams {
 )GLSL";
 
 inline constexpr const char *SKY_VIEW_SHADER_BODY = R"GLSL(
-// UE's FromSubUvsToUnit (SkyAtmosphereCommon.ush:39). Applied before parsing
+// Unreal Engine's FromSubUvsToUnit (SkyAtmosphereCommon.ush:39). Applied before parsing
 // the canonical [0,1] mapping so bake and sample agree at the zenith / seam.
 vec2 sky_view_sub_to_unit(vec2 uv_sub) {
-    vec2 W = vec2(192.0, 104.0);
+    vec2 W = vec2(imageSize(sky_view_lut));
     return (uv_sub - 0.5 / W) * W / (W - 1.0);
 }
 
-// UE UvToSkyViewLutParams (SkyAtmosphereCommon.ush:207-230). The split sits on
+// Unreal Engine UvToSkyViewLutParams (SkyAtmosphereCommon.ush:207-230). The split sits on
 // the GEOMETRIC horizon, which is pi/2 only at view_altitude 0 — see the mirror
 // comment on sky_view_uv() in sky_atmosphere.gdshader.
 vec3 view_dir_from_uv(vec2 coord) {
@@ -68,13 +98,13 @@ vec3 atmosphere_radiance(vec3 view_d) {
     float ph_m = phase_mie(cos_theta, params.mie_shape_absorption.y);
     // The second light's phase terms, hoisted out of the march exactly as the
     // sun's are — they depend on the view/light angle, which the march does not
-    // change (UE hoists both the same way, SkyAtmosphere.usf:586-590).
+    // change (Unreal Engine hoists both the same way, SkyAtmosphere.usf:586-590).
     vec3 moon_d = moon_direction();
     float cos_theta_m = dot(view_d, moon_d);
     float ph_r_m = phase_rayleigh(cos_theta_m);
     float ph_m_m = phase_mie(cos_theta_m, params.mie_shape_absorption.y);
     float t_max = ray_length(r0, mu);
-    // UE's adaptive sample count (SkyAtmosphere.usf:568-575). params.art_absorption.w
+    // Unreal Engine's adaptive sample count (SkyAtmosphere.usf:568-575). params.art_absorption.w
     // is MaxSampleCount, not a fixed step count. kMinSampleCount = 4, kDistanceToSampleMax
     // = 150 km — see sky_atmosphere.h for the CPU-side constants.
     const int kMinSampleCount = 4;
@@ -113,9 +143,13 @@ vec3 atmosphere_radiance(vec3 view_d) {
 
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (pixel.x >= 192 || pixel.y >= 104) return;
-    vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(192.0, 104.0);
+    if (any(greaterThanEqual(pixel, imageSize(sky_view_lut)))) return;
+    vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(imageSize(sky_view_lut));
     vec3 view_d = view_dir_from_uv(uv);
-    imageStore(sky_view_lut, pixel, vec4(atmosphere_radiance(view_d), 1.0));
+    vec3 radiance = atmosphere_radiance(view_d);
+#ifdef NATIVE_PROBE_GRADING
+    radiance *= sky_art_multiplier(view_d, sun_direction());
+#endif
+    imageStore(sky_view_lut, pixel, vec4(radiance, 1.0));
 }
 )GLSL";

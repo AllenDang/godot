@@ -43,7 +43,7 @@ public:
 	~FSR();
 
 	virtual const Span<char> get_label() const final { return "FSR 1.0 Upscale"; }
-	virtual void ensure_context(Ref<RenderSceneBuffersRD> p_render_buffers) final {}
+	virtual void ensure_context(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_destination) final {}
 	virtual void process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_rd_texture, RID p_destination_texture) final;
 
 private:

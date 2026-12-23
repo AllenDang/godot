@@ -131,6 +131,7 @@ void MetalDeviceProperties::init_features(MTL::Device *p_device) {
 
 	if (__builtin_available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
 		features.supports_gpu_address = true;
+		features.supports_ray_query = features.msl_target_version >= MSL_VERSION_24 && p_device->supportsRaytracing();
 	}
 
 	features.hostMemoryPageSize = sysconf(_SC_PAGESIZE);
@@ -182,7 +183,9 @@ void MetalDeviceProperties::init_features(MTL::Device *p_device) {
 	if (__builtin_available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
 		features.metal_fx_spatial = MTLFX::SpatialScalerDescriptor::supportsDevice(p_device);
 #ifdef METAL_MFXTEMPORAL_ENABLED
-		features.metal_fx_temporal = MTLFX::TemporalScalerDescriptor::supportsDevice(p_device);
+		features.metal_fx_temporal = MTLFX::TemporalScalerDescriptor::supportsDevice(p_device) &&
+				class_respondsToSelector(objc_getClass("MTLFXTemporalScalerDescriptor"), sel_registerName("setReactiveMaskTextureEnabled:")) &&
+				class_respondsToSelector(objc_getClass("MTLFXTemporalScalerDescriptor"), sel_registerName("setReactiveMaskTextureFormat:"));
 #else
 		features.metal_fx_temporal = false;
 #endif

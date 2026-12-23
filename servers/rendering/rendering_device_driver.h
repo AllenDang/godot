@@ -139,6 +139,7 @@ public:
 	// Id types declared before anything else to prevent cyclic dependencies between the different concerns.
 	DEFINE_ID(Buffer);
 	DEFINE_ID(Texture);
+	DEFINE_ID(AliasingPool);
 	DEFINE_ID(Sampler);
 	DEFINE_ID(VertexFormat);
 	DEFINE_ID(CommandQueue);
@@ -433,6 +434,12 @@ public:
 		return ERR_UNAVAILABLE;
 	}
 	virtual TextureID texture_create(const TextureFormat &p_format, const TextureView &p_view) = 0;
+	virtual bool texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits) { return false; }
+	virtual AliasingPoolID aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits) { return AliasingPoolID(); }
+	virtual void aliasing_pool_free(AliasingPoolID p_pool) {}
+	virtual uint64_t aliasing_pool_get_size(AliasingPoolID p_pool) { return 0; }
+	virtual TextureID texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, AliasingPoolID p_pool, uint64_t p_offset) { return TextureID(); }
+	virtual TextureSamples texture_get_nearest_supported_samples(const TextureFormat &p_format) = 0;
 	virtual TextureID texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) = 0;
 	// texture_create_shared_*() can only use original, non-view textures as original. RenderingDevice is responsible for ensuring that.
 	virtual TextureID texture_create_shared(TextureID p_original_texture, const TextureView &p_view) = 0;
@@ -1106,6 +1113,7 @@ public:
 	};
 
 	virtual AccelerationStructureID blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) = 0;
+	virtual bool blas_format_supported(DataFormat p_format) const { return false; }
 
 	struct AccelerationStructureInstance {
 		Transform3D transform;
@@ -1292,6 +1300,8 @@ public:
 
 	struct Capabilities {
 		DeviceFamily device_family = DEVICE_UNKNOWN;
+		bool draw_timestamps = false;
+		bool fragment_stores_and_atomics = false;
 		uint32_t version_major = 1;
 		uint32_t version_minor = 0;
 	};

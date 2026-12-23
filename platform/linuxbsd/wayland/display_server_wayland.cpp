@@ -1611,8 +1611,10 @@ bool DisplayServerWayland::window_is_hdr_output_requested(DisplayServerEnums::Wi
 bool DisplayServerWayland::window_is_hdr_output_enabled(DisplayServerEnums::WindowID p_window_id) const {
 	ERR_FAIL_COND_V(!windows.has(p_window_id), false);
 #if defined(RD_ENABLED)
-	if (rendering_context) {
-		return rendering_context->window_get_hdr_output_enabled(p_window_id);
+	// Report the negotiated swapchain color space, not the requested state, since the
+	// driver can fall back to SDR when the requested HDR format is unavailable.
+	if (rendering_device) {
+		return rendering_device->screen_get_output(p_window_id).extended();
 	}
 #endif
 	return false;
@@ -1737,6 +1739,12 @@ void DisplayServerWayland::cursor_set_custom_image(const Ref<Resource> &p_cursor
 			custom_cursors.erase(p_shape);
 		}
 	}
+}
+
+void DisplayServerWayland::cursor_clear_custom_image_cache() {
+	MutexLock mutex_lock(wayland_thread.mutex);
+
+	custom_cursors.clear();
 }
 
 bool DisplayServerWayland::get_swap_cancel_ok() {

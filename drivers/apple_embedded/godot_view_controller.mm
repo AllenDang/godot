@@ -220,9 +220,29 @@
 #endif
 }
 
+static void _emit_orientation_changed(UIInterfaceOrientation p_orientation) {
+	DisplayServer *display_server = DisplayServer::get_singleton();
+	if (display_server) {
+		int out = 0;
+		if (UIInterfaceOrientationIsPortrait(p_orientation)) {
+			out = 1;
+		} else if (UIInterfaceOrientationIsLandscape(p_orientation)) {
+			out = 2;
+		}
+		display_server->emit_signal(SNAME("orientation_changed"), out);
+	}
+}
+
 - (BOOL)godotViewFinishedSetup:(GDTView *)view {
 	[self.godotLoadingOverlay removeFromSuperview];
 	self.godotLoadingOverlay = nil;
+
+#if defined(VISIONOS_ENABLED)
+	UIInterfaceOrientation orientation = self.view.window.windowScene.effectiveGeometry.interfaceOrientation;
+#else
+	UIInterfaceOrientation orientation = self.view.window.windowScene.interfaceOrientation;
+#endif
+	_emit_orientation_changed(orientation);
 
 	return YES;
 }
@@ -288,16 +308,7 @@
 										 camera_server->handle_display_rotation_change((int)orientation);
 									 }
 
-									 DisplayServer *display_server = DisplayServer::get_singleton();
-									 if (display_server) {
-										 int out = 0;
-										 if (UIInterfaceOrientationIsPortrait(orientation)) {
-											 out = 1;
-										 } else if (UIInterfaceOrientationIsLandscape(orientation)) {
-											 out = 2;
-										 }
-										 display_server->emit_signal("orientation_changed", out);
-									 }
+									 _emit_orientation_changed(orientation);
 								 }];
 }
 #endif

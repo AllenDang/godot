@@ -5,6 +5,7 @@ layout(set = 0, binding = 4, std140) uniform ScreenGiParams {
 	mat4 camera_to_world;
 	mat4 view_to_history_clip;
 	vec4 history_depth_row;
+	vec4 history_uv; // inv_size.xy, delta_jitter_uv.xy
 	float radius;
 	float feedback_gain;
 	float luminance_multiplier;
@@ -15,7 +16,7 @@ layout(set = 0, binding = 4, std140) uniform ScreenGiParams {
 	int step_count;
 	int use_bent;
 	int use_spatial_filter;
-	int padding;
+	int camera_stationary;
 	vec4 uv_to_view_sb;
 	vec4 mip_sb[5];
 	ivec4 mip_size_hi[5];
@@ -37,8 +38,8 @@ vec3 view_position_mip(ivec2 texel, int lod, float depth) {
 }
 
 vec3 depth_normal(sampler2D depths, ivec2 p, int lod, vec3 center) {
-	ivec2 size = textureSize(depths, lod);
-	ivec2 hi = size - 1;
+	ivec2 size = params.mip_size_hi[lod].xy;
+	ivec2 hi = params.mip_size_hi[lod].zw;
 	ivec2 l = max(p - ivec2(1, 0), ivec2(0)), r = min(p + ivec2(1, 0), hi);
 	ivec2 u_c = max(p - ivec2(0, 1), ivec2(0)), d_c = min(p + ivec2(0, 1), hi);
 	float dl = texelFetch(depths, l, lod).r, dr = texelFetch(depths, r, lod).r;
@@ -66,4 +67,24 @@ vec3 depth_normal(sampler2D depths, ivec2 p, int lod, vec3 center) {
 		return n * ((facing < 0.0 ? -1.0 : 1.0) * inversesqrt(len2));
 	}
 	return p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
+}
+
+uint pack_guide_normal(vec3 n) {
+	return packSnorm4x8(vec4(n, 0.0));
+}
+
+vec3 unpack_guide_normal(uint packed) {
+	return unpackSnorm4x8(packed).xyz;
+}
+
+#ifdef HALF_INC_H
+hvec3 unpack_guide_normal_h(uint packed) {
+	return hvec3(unpackSnorm4x8(packed).xyz);
+}
+#endif
+// Shared pyramids store scene-linear HDR. Bound the GI estimator at consumption.
+vec3 gi_compress_highlights(vec3 color) {
+	float y = dot(color, vec3(0.2126, 0.7152, 0.0722));
+	float excess = max(y - 8.0, 0.0);
+	return color * ((min(y, 8.0) + 8.0 * excess / (8.0 + excess)) / max(y, 1e-8));
 }

@@ -48,6 +48,8 @@ public:
 	RID get_native_scene_instance() const { return native_scene_instance; }
 
 	virtual void _mark_dirty() = 0;
+	virtual bool may_contribute_to_rsm() const { return true; }
+	virtual bool may_contribute_to_voxel() const { return true; }
 
 	virtual void set_skeleton(RID p_skeleton) = 0;
 	virtual void set_material_override(RID p_override) = 0;
@@ -73,6 +75,8 @@ public:
 	virtual Transform3D get_transform() = 0;
 	virtual AABB get_aabb() = 0;
 
+	// Custom light functions and shadow-to-opacity can observe attenuation even with black RGB.
+	virtual bool can_ignore_zero_emission_lights() const { return false; }
 	virtual void clear_light_instances() = 0;
 	virtual void pair_light_instance(const RID p_light_instance, RSE::LightType light_type, uint32_t placement_idx) = 0;
 	virtual void pair_reflection_probe_instances(const RID *p_reflection_probe_instances, uint32_t p_reflection_probe_instance_count) = 0;

@@ -1,276 +1,153 @@
-/* clang-format off */
 #[vertex]
-
 #version 450
-
 #VERSION_DEFINES
-
-#include "bokeh_dof_inc.glsl"
-
-layout(location = 0) out vec2 uv_interp;
-/* clang-format on */
-
 void main() {
-	// old code, ARM driver bug on Mali-GXXx GPUs and Vulkan API 1.3.xxx
-	// https://github.com/godotengine/godot/pull/92817#issuecomment-2168625982
-	//vec2 base_arr[3] = vec2[](vec2(-1.0, -1.0), vec2(-1.0, 3.0), vec2(3.0, -1.0));
-	//gl_Position = vec4(base_arr[gl_VertexIndex], 0.0, 1.0);
-	//uv_interp = clamp(gl_Position.xy, vec2(0.0, 0.0), vec2(1.0, 1.0)) * 2.0; // saturate(x) * 2.0
-
-	vec2 vertex_base;
-	if (gl_VertexIndex == 0) {
-		vertex_base = vec2(-1.0, -1.0);
-	} else if (gl_VertexIndex == 1) {
-		vertex_base = vec2(-1.0, 3.0);
-	} else {
-		vertex_base = vec2(3.0, -1.0);
-	}
-	gl_Position = vec4(vertex_base, 0.0, 1.0);
-	uv_interp = clamp(vertex_base, vec2(0.0, 0.0), vec2(1.0, 1.0)) * 2.0; // saturate(x) * 2.0
+	vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+	gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
-/* clang-format off */
 #[fragment]
-
 #version 450
-
 #VERSION_DEFINES
+layout(push_constant, std430) uniform Params {
+	float near_z, far_z, near_focus, far_focus;
+	float near_transition, far_transition, radius, phase;
+	uint near_enabled, far_enabled, orthogonal, temporal;
+	uint eff_full_packed, eff_half_packed, eff_tiles_packed, pad;
+}
+params;
 
-#include "bokeh_dof_inc.glsl"
-
-layout(location = 0) in vec2 uv_interp;
-/* clang-format on */
-
-#ifdef MODE_GEN_BLUR_SIZE
-layout(location = 0) out float weight;
-
-layout(set = 0, binding = 0) uniform sampler2D source_depth;
+ivec2 unpack_size(uint packed) {
+	return ivec2(packed & 0xffffu, packed >> 16u);
+}
+layout(set = 0, binding = 0) uniform sampler2D source;
+#if defined(PREFILTER) || defined(COMPOSITE)
+layout(set = 0, binding = 1) uniform sampler2D depth_buffer;
+float coc(ivec2 p) {
+	float z = texelFetch(depth_buffer, p, 0).r;
+	float d = params.orthogonal != 0u ? mix(params.far_z, params.near_z, z)
+									  : params.near_z * params.far_z / mix(params.near_z, params.far_z, z);
+	bool near_layer = params.near_enabled != 0u && d < params.near_focus;
+	float delta = near_layer ? params.near_focus - d : d - params.far_focus;
+	if (!near_layer && (params.far_enabled == 0u || delta <= 0.0)) {
+		return 0.0;
+	}
+	float t = near_layer ? params.near_transition : params.far_transition;
+	float fraction = t < 0.0 ? delta / d : smoothstep(0.0, max(t, 0.00001), delta);
+	return (near_layer ? -1.0 : 1.0) * min(params.radius * fraction, 32.0);
+}
+#endif
+#if defined(GATHER) || defined(COMPOSITE)
+layout(set = 0, binding = 2) uniform sampler2D tile_bounds;
+#endif
+#ifdef GATHER
+layout(location = 1) out vec4 far_layer;
+#elif defined(COMPOSITE)
+layout(set = 0, binding = 3) uniform sampler2D gathered_far;
+#endif
+layout(location = 0) out vec4 result;
+void main() {
+	ivec2 p = ivec2(gl_FragCoord.xy);
+#ifdef PREFILTER
+	ivec2 last = unpack_size(params.eff_full_packed) - 1;
+#elif defined(DILATE)
+	ivec2 last = unpack_size(params.eff_tiles_packed) - 1;
 #else
-layout(location = 0) out vec4 frag_color;
-#ifdef OUTPUT_WEIGHT
-layout(location = 1) out float weight;
+	ivec2 last = unpack_size(params.eff_half_packed) - 1;
 #endif
-
-layout(set = 0, binding = 0) uniform sampler2D source_color;
-layout(set = 1, binding = 0) uniform sampler2D source_weight;
-#ifdef MODE_COMPOSITE_BOKEH
-layout(set = 2, binding = 0) uniform sampler2D original_weight;
-#endif
-#endif
-
-//DOF
-// Bokeh single pass implementation based on https://tuxedolabs.blogspot.com/2018/05/bokeh-depth-of-field-in-single-pass.html
-
-#ifdef MODE_GEN_BLUR_SIZE
-
-float get_depth_at_pos(vec2 uv) {
-	float depth = textureLod(source_depth, uv, 0.0).x * 2.0 - 1.0;
-	if (params.orthogonal) {
-		depth = -(depth * (params.z_far - params.z_near) - (params.z_far + params.z_near)) / 2.0;
-	} else {
-		depth = 2.0 * params.z_near * params.z_far / (params.z_far + params.z_near + depth * (params.z_far - params.z_near));
+#ifdef PREFILTER
+	float circles[4];
+	vec3 colors[4];
+	float closest = 0.0, farthest = 0.0;
+	for (int i = 0; i < 4; ++i) {
+		ivec2 q = min(2 * p + ivec2(i & 1, i >> 1), last);
+		circles[i] = coc(q);
+		colors[i] = texelFetch(source, q, 0).rgb;
+		closest = min(closest, circles[i]);
+		farthest = max(farthest, circles[i]);
 	}
-	return depth;
-}
-
-float get_blur_size(float depth) {
-	if (params.blur_near_active && depth < params.blur_near_begin) {
-		if (params.use_physical_near) {
-			// Physically-based.
-			float d = abs(params.blur_near_begin - depth);
-			return -(d / (params.blur_near_begin - d)) * params.blur_size_near - DEPTH_GAP; // Near blur is negative.
-		} else {
-			// Non-physically-based.
-			return -(1.0 - smoothstep(params.blur_near_end, params.blur_near_begin, depth)) * params.blur_size - DEPTH_GAP; // Near blur is negative.
-		}
-	}
-
-	if (params.blur_far_active && depth > params.blur_far_begin) {
-		if (params.use_physical_far) {
-			// Physically-based.
-			float d = abs(params.blur_far_begin - depth);
-			return (d / (params.blur_far_begin + d)) * params.blur_size_far + DEPTH_GAP;
-		} else {
-			// Non-physically-based.
-			return smoothstep(params.blur_far_begin, params.blur_far_end, depth) * params.blur_size + DEPTH_GAP;
-		}
-	}
-
-	return 0.0;
-}
-
-#endif
-
-#if defined(MODE_BOKEH_BOX) || defined(MODE_BOKEH_HEXAGONAL)
-
-vec4 weighted_filter_dir(vec2 dir, vec2 uv, vec2 pixel_size) {
-	dir *= pixel_size;
-	vec4 color = texture(source_color, uv);
-	color.a = texture(source_weight, uv).r;
-
-	vec4 accum = color;
-	float total = 1.0;
-
-	float blur_scale = params.blur_size / float(params.blur_steps);
-
-	if (params.use_jitter) {
-		uv += dir * (hash12n(uv + params.jitter_seed) - 0.5);
-	}
-
-	for (int i = -params.blur_steps; i <= params.blur_steps; i++) {
-		if (i == 0) {
+	float layer = closest <= -0.5 ? closest : farthest;
+	vec3 sum = vec3(0.0);
+	float weights = 0.0;
+	for (int i = 0; i < 4; ++i) {
+		if (abs(layer) >= 0.5 && circles[i] * sign(layer) < 0.5) {
 			continue;
 		}
-		float radius = float(i) * blur_scale;
-		vec2 suv = uv + dir * radius;
-		radius = abs(radius);
-
-		vec4 sample_color = texture(source_color, suv);
-		sample_color.a = texture(source_weight, suv).r;
-		float limit;
-
-		if (sample_color.a < color.a) {
-			limit = abs(sample_color.a);
-		} else {
-			limit = abs(color.a);
+		float w = 1.0 / (1.0 + max(0.0, dot(colors[i], vec3(0.2126, 0.7152, 0.0722))));
+		sum += w * colors[i];
+		weights += w;
+	}
+	result = vec4(sum / weights, layer);
+#elif defined(CLASSIFY)
+	vec2 bounds = vec2(0.0);
+	for (int y = 0; y < 8; ++y) {
+		for (int x = 0; x < 8; ++x) {
+			float c = texelFetch(source, min(p * 8 + ivec2(x, y), last), 0).a;
+			bounds = vec2(min(bounds.x, c), max(bounds.y, c));
 		}
-
-		limit -= DEPTH_GAP;
-
-		float m = smoothstep(radius - 0.5, radius + 0.5, limit);
-
-		accum += mix(color, sample_color, m);
-
-		total += 1.0;
 	}
-
-	return accum / total;
-}
-
-#endif
-
-void main() {
-	vec2 pixel_size = 1.0 / vec2(params.size);
-	vec2 uv = uv_interp;
-
-#ifdef MODE_GEN_BLUR_SIZE
-	uv += pixel_size * 0.5;
-	float center_depth = get_depth_at_pos(uv);
-	weight = get_blur_size(center_depth);
-#endif
-
-#ifdef MODE_BOKEH_BOX
-	//pixel_size*=0.5; //resolution is doubled
-	if (params.second_pass || !params.half_size) {
-		uv += pixel_size * 0.5; //half pixel to read centers
-	} else {
-		uv += pixel_size * 0.25; //half pixel to read centers from full res
-	}
-
-	float alpha = texture(source_color, uv).a; // retain this
-	vec2 dir = (params.second_pass ? vec2(0.0, 1.0) : vec2(1.0, 0.0));
-
-	vec4 color = weighted_filter_dir(dir, uv, pixel_size);
-
-	frag_color = color;
-	frag_color.a = alpha; // attempt to retain this in case we have a transparent background, ignored if half_size
-#ifdef OUTPUT_WEIGHT
-	weight = color.a;
-#endif
-
-#endif
-
-#ifdef MODE_BOKEH_HEXAGONAL
-
-	//pixel_size*=0.5; //resolution is doubled
-	if (params.second_pass || !params.half_size) {
-		uv += pixel_size * 0.5; //half pixel to read centers
-	} else {
-		uv += pixel_size * 0.25; //half pixel to read centers from full res
-	}
-
-	float alpha = texture(source_color, uv).a; // retain this
-
-	vec2 dir = (params.second_pass ? normalize(vec2(1.0, 0.577350269189626)) : vec2(0.0, 1.0));
-
-	vec4 color = weighted_filter_dir(dir, uv, pixel_size);
-
-	if (params.second_pass) {
-		dir = normalize(vec2(-1.0, 0.577350269189626));
-
-		vec4 color2 = weighted_filter_dir(dir, uv, pixel_size);
-
-		color.rgb = min(color.rgb, color2.rgb);
-		color.a = (color.a + color2.a) * 0.5;
-	}
-
-	frag_color = color;
-	frag_color.a = alpha; // attempt to retain this in case we have a transparent background, ignored if half_size
-#ifdef OUTPUT_WEIGHT
-	weight = color.a;
-#endif
-
-#endif
-
-#ifdef MODE_BOKEH_CIRCULAR
-	if (params.half_size) {
-		pixel_size *= 0.5; //resolution is doubled
-	}
-
-	uv += pixel_size * 0.5; //half pixel to read centers
-
-	vec4 color = texture(source_color, uv);
-	float alpha = color.a; // retain this
-	color.a = texture(source_weight, uv).r;
-
-	vec4 color_accum = color;
-	float accum = 1.0;
-
-	float radius = params.blur_scale;
-	for (float ang = 0.0; radius < params.blur_size; ang += GOLDEN_ANGLE) {
-		vec2 uv_adj = uv + vec2(cos(ang), sin(ang)) * pixel_size * radius;
-
-		vec4 sample_color = texture(source_color, uv_adj);
-		sample_color.a = texture(source_weight, uv_adj).r;
-
-		float limit = abs(sample_color.a);
-		if (sample_color.a > color.a) {
-			limit = clamp(limit, 0.0, abs(color.a) * 2.0);
+	result = vec4(bounds, 0.0, 0.0);
+#elif defined(DILATE)
+	vec2 bounds = texelFetch(source, p, 0).rg;
+	float max_near = params.near_transition < 0.0 ? 32.0 : min(params.radius, 32.0);
+	int reach = params.near_enabled != 0u ? int(ceil(max_near / 8.0)) : 0;
+	for (int y = -reach; y <= reach; ++y) {
+		for (int x = -reach; x <= reach; ++x) {
+			ivec2 q = clamp(p + ivec2(x, y), ivec2(0), last);
+			float near_coc = texelFetch(source, q, 0).r;
+			vec2 gap = max(vec2(abs(q - p) * 8 - 7), vec2(0.0));
+			if (length(gap) <= -near_coc + 1.0) {
+				bounds.x = min(bounds.x, near_coc);
+			}
 		}
-
-		limit -= DEPTH_GAP;
-
-		float m = smoothstep(radius - 0.5, radius + 0.5, limit);
-		color_accum += mix(color_accum / accum, sample_color, m);
-		accum += 1.0;
-
-		radius += params.blur_scale / radius;
 	}
-
-	color_accum = color_accum / accum;
-
-	frag_color.rgb = color_accum.rgb;
-	frag_color.a = alpha; // attempt to retain this in case we have a transparent background, ignored if half_size
-#ifdef OUTPUT_WEIGHT
-	weight = color_accum.a;
-#endif
-
-#endif
-
-#ifdef MODE_COMPOSITE_BOKEH
-	frag_color.rgb = texture(source_color, uv).rgb;
-
-	float center_weight = texture(source_weight, uv).r;
-	float sample_weight = texture(original_weight, uv).r;
-
-	float mix_amount;
-	if (sample_weight < center_weight) {
-		mix_amount = min(1.0, max(0.0, max(abs(center_weight), abs(sample_weight)) - DEPTH_GAP));
-	} else {
-		mix_amount = min(1.0, max(0.0, abs(center_weight) - DEPTH_GAP));
+	result = vec4(bounds, 0.0, 0.0);
+#elif defined(GATHER)
+	vec2 bounds = texelFetch(tile_bounds, p / 8, 0).rg;
+	if (max(abs(bounds.x), abs(bounds.y)) < 0.5) {
+		result = vec4(0.0);
+		far_layer = vec4(0.0);
+		return;
 	}
-
-	// let alpha blending take care of mixing
-	frag_color.a = mix_amount;
+	float c = texelFetch(source, p, 0).a;
+	float far_radius = max(c, 0.0), near_radius = -bounds.x;
+	float angle = 0.0;
+	int taps = 13;
+	if (params.temporal != 0u) {
+		angle = 6.2831853 * fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))) + params.phase * 0.618034);
+		taps = 9;
+	}
+	vec4 near_sum = vec4(0.0), far_sum = vec4(0.0);
+	for (int i = 0; i < taps; ++i) {
+		float r = sqrt((float(i) + 0.5) / float(taps));
+		vec2 disk = r * vec2(cos(angle), sin(angle));
+		angle += 2.39996323;
+		vec2 center = vec2(p) + 0.5;
+		if (far_radius >= 0.5) {
+			vec4 s = texelFetch(source, clamp(ivec2(floor(center + disk * far_radius)), ivec2(0), last), 0);
+			float w = smoothstep(0.0, 1.0, s.a - far_radius * r + 0.5) * step(0.5, s.a);
+			far_sum += vec4(s.rgb, 1.0) * w;
+		}
+		if (near_radius >= 0.5) {
+			vec4 s = texelFetch(source, clamp(ivec2(floor(center + disk * near_radius)), ivec2(0), last), 0);
+			float w = smoothstep(0.0, 1.0, -s.a - near_radius * r + 0.5) * step(0.5, -s.a);
+			near_sum += vec4(s.rgb, 1.0) * w;
+		}
+	}
+	result = near_sum / float(taps);
+	far_layer = far_sum / float(taps);
+#elif defined(COMPOSITE)
+	vec2 bounds = texelFetch(tile_bounds, p / 16, 0).rg;
+	if (max(-bounds.x, bounds.y) < 0.5) {
+		discard;
+	}
+	vec2 half_pos = clamp(gl_FragCoord.xy * 0.5, vec2(0.5), vec2(unpack_size(params.eff_half_packed)) - 0.5);
+	vec2 uv = half_pos / vec2(textureSize(source, 0));
+	vec4 near_layer = textureLod(source, uv, 0.0);
+	vec4 far_layer = textureLod(gathered_far, uv, 0.0);
+	float far_coverage = smoothstep(0.5, 1.5, coc(p)) * step(0.0001, far_layer.a);
+	far_layer = vec4(far_layer.rgb / max(far_layer.a, 0.0001), 1.0) * far_coverage;
+	// Hardware source-over supplies the original sharp color and retains its alpha.
+	result = near_layer + (1.0 - near_layer.a) * far_layer;
 #endif
 }

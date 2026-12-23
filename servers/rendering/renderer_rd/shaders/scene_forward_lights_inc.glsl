@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  scene_forward_lights_inc.glsl                                         */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 // Functions related to lighting
 
 #extension GL_EXT_control_flow_attributes : require
@@ -120,6 +150,10 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 		inout hvec3 diffuse_light, inout hvec3 specular_light) {
 #if defined(LIGHT_CODE_USED)
 	// Light is written by the user shader.
+#ifdef ANGE_FORWARD_VIEW_FEATURES
+#define inv_view_matrix ange_get_inv_view_matrix()
+#define read_view_matrix ange_get_view_matrix()
+#else
 	mat4 inv_view_matrix = transpose(mat4(scene_data_block.data.inv_view_matrix[0],
 			scene_data_block.data.inv_view_matrix[1],
 			scene_data_block.data.inv_view_matrix[2],
@@ -128,6 +162,7 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			scene_data_block.data.view_matrix[1],
 			scene_data_block.data.view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
+#endif
 
 #ifdef USING_MOBILE_RENDERER
 	uint instance_index = draw_call.instance_index;
@@ -169,6 +204,10 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 	vec3 area_specular_tex_color = vec3(1.0);
 
 #CODE : LIGHT
+#ifdef ANGE_FORWARD_VIEW_FEATURES
+#undef inv_view_matrix
+#undef read_view_matrix
+#endif
 
 	alpha = half(alpha_highp);
 	diffuse_light = hvec3(diffuse_light_highp);
@@ -218,6 +257,7 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 		specular_light += clearcoat_specular_brdf_NL * light_color * attenuation * specular_amount;
 #endif // LIGHT_CLEARCOAT_USED
 
+		hvec3 atten_light = light_color * (attenuation * cc_attenuation);
 		if (metallic < half(1.0)) {
 			half diffuse_brdf_NL; // BRDF times N.L for calculating diffuse radiance
 
@@ -242,7 +282,7 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			diffuse_brdf_NL = cNdotL * half(1.0 / M_PI);
 #endif
 
-			diffuse_light += light_color * diffuse_brdf_NL * attenuation * cc_attenuation;
+			diffuse_light += atten_light * diffuse_brdf_NL;
 
 #if defined(LIGHT_BACKLIGHT_USED)
 			diffuse_light += light_color * (hvec3(1.0 / M_PI) - diffuse_brdf_NL) * backlight * attenuation;
@@ -289,8 +329,17 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			// https://google.github.io/filament/Filament.html#lighting/occlusion/specularocclusion
 			half f90 = clamp(dot(f0, hvec3(50.0 * 0.33)), metallic, half(1.0));
 			hvec3 F = f0 + (f90 - f0) * cLdotH5;
+#ifdef MOBILE_GGX_MULTISCATTER
+			hvec3 specular_brdf_NL = cNdotL * D * F * G;
+			if (max(energy_compensation.r, max(energy_compensation.g, energy_compensation.b)) > half(1e-4)) {
+				vec2 uv = clamp(vec2(cNdotL, roughness), vec2(0.01), vec2(0.99));
+				half e_l = half(textureLod(sampler2D(kulla_conty_lut, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), uv, 0.0).r);
+				specular_brdf_NL += cNdotL * energy_compensation * (half(1.0) - e_l);
+			}
+#else
 			hvec3 specular_brdf_NL = energy_compensation * cNdotL * D * F * G;
-			specular_light += specular_brdf_NL * light_color * attenuation * cc_attenuation * specular_amount;
+#endif
+			specular_light += specular_brdf_NL * atten_light * specular_amount;
 #endif
 		}
 
@@ -455,6 +504,12 @@ half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_
 
 #endif // SHADOWS_DISABLED
 
+#ifdef ANGE_FORWARD_VIEW_FEATURES
+#define PUNCTUAL_HAS_SHADOW(light) (ange_fwd_feature(FWD_PUNCTUAL_SHADOWS) && light.shadow_opacity > 0.001)
+#else
+#define PUNCTUAL_HAS_SHADOW(light) (light.shadow_opacity > 0.001)
+#endif
+
 half get_omni_attenuation(float distance, float inv_range, float decay) {
 	float nd = distance * inv_range;
 	nd *= nd;
@@ -522,7 +577,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Omni light shadow.
-	if (sc_omni_light_shadows() && omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
+	if (sc_omni_light_shadows() && omni_attenuation > HALF_FLT_MIN && PUNCTUAL_HAS_SHADOW(omni_lights.data[idx])) {
 		// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 base_uv_rect = omni_lights.data[idx].atlas_rect;
@@ -653,11 +708,13 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 	vec3 color = omni_lights.data[idx].color;
 
+	color = scene_rec709_to_working(color, scene_data_block.data.flags);
+
 #ifdef LIGHT_TRANSMITTANCE_USED
 	half transmittance_z = transmittance_depth; //no transmittance by default
 	transmittance_color.a *= omni_attenuation;
 #ifndef SHADOWS_DISABLED
-	if (sc_omni_light_shadows() && omni_lights.data[idx].shadow_opacity > 0.001) {
+	if (sc_omni_light_shadows() && PUNCTUAL_HAS_SHADOW(omni_lights.data[idx])) {
 		// Redo shadowmapping, but shrink the model a bit to avoid artifacts.
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 uv_rect = omni_lights.data[idx].atlas_rect;
@@ -853,7 +910,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Spot light shadow.
-	if (sc_spot_light_shadows() && spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
+	if (sc_spot_light_shadows() && spot_attenuation > HALF_FLT_MIN && PUNCTUAL_HAS_SHADOW(spot_lights.data[idx])) {
 		vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));
 
 		//there is a shadowmap
@@ -928,11 +985,13 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 	vec3 color = spot_lights.data[idx].color;
 
+	color = scene_rec709_to_working(color, scene_data_block.data.flags);
+
 #ifdef LIGHT_TRANSMITTANCE_USED
 	half transmittance_z = transmittance_depth;
 	transmittance_color.a *= spot_attenuation;
 #ifndef SHADOWS_DISABLED
-	if (sc_spot_light_shadows() && spot_lights.data[idx].shadow_opacity > 0.001) {
+	if (sc_spot_light_shadows() && PUNCTUAL_HAS_SHADOW(spot_lights.data[idx])) {
 		vec4 splane = (spot_lights.data[idx].shadow_matrix * vec4(vertex - vec3(normal) * spot_lights.data[idx].transmittance_bias, 1.0));
 		splane /= splane.w;
 
@@ -998,6 +1057,8 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			diffuse_light, specular_light);
 }
 
+#undef PUNCTUAL_HAS_SHADOW
+
 // implementation of area lights with Linearly Transformed Cosines (LTC): https://eheitzresearch.wordpress.com/415-2/
 void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3 vertex_ddx, vec3 vertex_ddy, hvec3 f0, half roughness, half metallic, float taa_frame_count, hvec3 albedo, inout half alpha, vec2 screen_uv, hvec3 energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
@@ -1042,11 +1103,11 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	hvec3 pos_local_to_light = hvec3(dot(light_to_vert, area_a_dir), dot(light_to_vert, area_b_dir), dot(light_to_vert, -area_direction));
 
 	hvec3 closest_point_local_to_light = hvec3(clamp(pos_local_to_light.x, -a_half_len, a_half_len), clamp(pos_local_to_light.y, -b_half_len, b_half_len), 0);
-	half dist = length(closest_point_local_to_light - pos_local_to_light);
+	half dist = saturateHalf(length(closest_point_local_to_light - pos_local_to_light));
 
 	half light_length = max(half(0.0), dist);
-	half light_attenuation_raw = get_omni_attenuation(float(light_length), area_lights.data[idx].inv_radius, area_lights.data[idx].attenuation);
-	half light_attenuation_ltc = light_attenuation_raw * half(light_length * light_length); // solid angle already decreases by inverse square, so attenuation power is 2.0 by default -> subtract 2.0
+	half light_attenuation_raw = saturateHalf(get_omni_attenuation(light_length, area_lights.data[idx].inv_radius, area_lights.data[idx].attenuation));
+	half light_attenuation_ltc = saturateHalf(light_attenuation_raw * light_length * light_length); // solid angle already decreases by inverse square, so attenuation power is 2.0 by default -> subtract 2.0
 	half shadow = half(1.0);
 
 #ifndef SHADOWS_DISABLED
@@ -1168,7 +1229,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 	light_attenuation_ltc = light_attenuation_ltc * shadow;
 	half light_attenuation = light_attenuation_raw * shadow;
-	hvec3 color = hvec3(area_lights.data[idx].color);
+	hvec3 color = hvec3(scene_rec709_to_working(area_lights.data[idx].color, scene_data_block.data.flags));
 	float max_mipmap = area_lights.data[idx].cone_angle;
 
 	vec3 points[4];
@@ -1195,6 +1256,10 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 #if defined(LIGHT_CODE_USED) && defined(AREA_LIGHT_CODE_USED)
 	// Light is written by the user shader.
+#ifdef ANGE_FORWARD_VIEW_FEATURES
+#define inv_view_matrix ange_get_inv_view_matrix()
+#define read_view_matrix ange_get_view_matrix()
+#else
 	mat4 inv_view_matrix = transpose(mat4(scene_data_block.data.inv_view_matrix[0],
 			scene_data_block.data.inv_view_matrix[1],
 			scene_data_block.data.inv_view_matrix[2],
@@ -1203,6 +1268,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			scene_data_block.data.view_matrix[1],
 			scene_data_block.data.view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
+#endif
 
 #ifdef USING_MOBILE_RENDERER
 	uint instance_index = draw_call.instance_index;
@@ -1243,6 +1309,10 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	vec3 area_specular = ltc_specular * vec3(fresnel_color) * ltc_specular_tex_color;
 
 #CODE : LIGHT
+#ifdef ANGE_FORWARD_VIEW_FEATURES
+#undef inv_view_matrix
+#undef read_view_matrix
+#endif
 
 	alpha = half(alpha_highp);
 	diffuse_light = hvec3(diffuse_light_highp);

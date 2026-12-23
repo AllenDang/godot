@@ -1,3 +1,4 @@
+#ifndef ANGE_WATER_TRACE
 // The atlas is ordered by decreasing probe size. Apply smaller volumes first.
 // RGB is premultiplied radiance, alpha is the covered fraction of the environment.
 void ange_accumulate_reflection(uint index, vec3 vertex, vec3 direction, float lod, inout vec4 result) {
@@ -31,7 +32,9 @@ void ange_accumulate_reflection(uint index, vec3 vertex, vec3 direction, float l
 	result.a += weight;
 }
 
-#if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED))
+#endif
+
+#if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || (defined(TILE_WORLD_REFLECTIONS_ENABLED) && !defined(TILE_DEFER_SHARP_WORLD_REFL)))
 // Interpolate radiosity only across the same coplanar material. Neighboring
 // sheets, different emissive surfaces and hard corners keep their own values.
 vec3 ange_surface_radiance(ivec3 cell, int face, uvec2 material, vec3 hit, vec3 hit_normal) {
@@ -70,6 +73,11 @@ vec3 ange_surface_radiance(ivec3 cell, int face, uvec2 material, vec3 hit, vec3 
 // Color and depth come from the same previous-camera footprint in the M1
 // pyramid. Use only matte world hits and retain current-frame radiance.
 vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
+#ifdef ANGE_WATER_TRACE
+	if (params.history_valid == 0) {
+		return radiance;
+	}
+#endif
 	vec3 to_camera = ange_unified.prev_camera_origin_ortho.w > 0.5 ? -ange_unified.prev_view_depth_row.xyz : ange_unified.prev_camera_origin_ortho.xyz - hit;
 	if (dot(normal, to_camera) <= 0.0) {
 		return radiance;
@@ -123,20 +131,11 @@ vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
 }
 #endif
 
-// Fill the uncovered part of a glossy reflection with the first world-space
-// surface it sees. The light cache contains emission, direct and bounced light.
-// An escaped ray retains the normal environment lookup.
-void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float roughness, float reflectance, float material_visibility, vec4 broad_surface, inout vec4 local) {
 #if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED))
-	if (local.a >= 1.0 || ange_unified.gi_cascade_scroll_offset[0].y < 0.5) {
-		return;
-	}
-	float available = 1.0 - local.a;
-	// A broad cosine integral and a sharp first hit share the uncovered energy.
-	// Coverage is premultiplied, so a missing surface leaves its share for the sky.
+float ange_world_reflection_broad(float roughness, float reflectance) {
 #if defined(CUSTOM_RADIANCE_USED) || defined(USE_LIGHTMAP)
 	// These forward variants only replace their existing sharp reflection.
-	float broad = smoothstep(0.18, 0.35, roughness);
+	return smoothstep(0.18, 0.35, roughness);
 #else
 	float alpha = roughness * roughness;
 	float a2 = alpha * alpha;
@@ -147,17 +146,39 @@ void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float rough
 	// Low-reflectance surfaces give up the expensive sharp query earlier.
 	float importance = smoothstep(0.04, 0.25, reflectance);
 	vec2 fade_range = mix(vec2(0.18, 0.35), vec2(0.65, 0.85), importance);
-	float broad = mix(tail, 1.0, smoothstep(fade_range.x, fade_range.y, roughness));
+	return mix(tail, 1.0, smoothstep(fade_range.x, fade_range.y, roughness));
 #endif
+}
+
+bool ange_needs_sharp_world_reflection(float roughness, float reflectance) {
+	return reflectance > 0.01 && ange_world_reflection_broad(roughness, reflectance) < 1.0;
+}
+#endif
+
+// Fill the uncovered part of a glossy reflection with the first world-space
+// surface it sees. The light cache contains emission, direct and bounced light.
+// An escaped ray retains the normal environment lookup.
+float ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float roughness, float f0, float view_reflectance, float material_visibility, vec4 broad_surface, inout vec4 local) {
+#if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED))
+	if (local.a >= 1.0 || ange_unified.gi_cascade_scroll_offset[0].y < 0.5) {
+		return 200.0;
+	}
+	float available = 1.0 - local.a;
+	// A broad cosine integral and a sharp first hit share the uncovered energy.
+	// Coverage is premultiplied, so a missing surface leaves its share for the sky.
+	float broad = ange_world_reflection_broad(roughness, max(f0, view_reflectance));
 	local += vec4(broad_surface.rgb * material_visibility, broad_surface.a) * (available * broad);
-	if (broad >= 1.0 || reflectance <= 0.01) {
-		return;
+#if defined(ANGE_TILE_LIGHTING_PASS) && defined(TILE_DEFER_SHARP_WORLD_REFL)
+	return 200.0;
+#else
+	if (broad >= 1.0 || view_reflectance <= 0.01) {
+		return 200.0;
 	}
 	vec3 origin = (world_pos - voxel_params.origin_scale.xyz) * voxel_params.origin_scale.w;
 	// Offset by a fraction of a cell to avoid the receiver's quantized plane.
 	origin += 0.12 * normal + 0.04 * direction;
 	if (!inside_voxels(ivec3(floor(origin)))) {
-		return;
+		return 200.0;
 	}
 	ivec3 cell;
 	int face;
@@ -166,12 +187,17 @@ void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float rough
 	uvec2 material;
 	uint cell_coverage;
 	if (!trace_voxels_mat(origin, direction, 32.0, cell, face, t, hit_denom, material, cell_coverage)) {
-		return;
+		return 200.0;
 	}
+#ifdef ANGE_WATER_TRACE
+	if (hit_denom >= 0.0) {
+		return 200.0;
+	}
+#endif
 	float distance_weight = 1.0 - smoothstep(24.0, 32.0, t);
 	vec3 border = min(origin, vec3(VOXEL_SIZE) - origin);
 	float coverage = smoothstep(0.0, 2.0, min(border.x, min(border.y, border.z))) * distance_weight;
-	coverage *= (1.0 - broad) * smoothstep(0.01, 0.04, reflectance);
+	coverage *= (1.0 - broad) * smoothstep(0.01, 0.04, view_reflectance);
 	float weight = coverage * available;
 	vec3 radiance = vec3(0.0);
 	if (hit_denom < 0.0) {
@@ -184,5 +210,9 @@ void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float rough
 	}
 	// A first-hit ray already resolves external occlusion in this direction.
 	local += vec4(weight * material_visibility * radiance, weight);
+	return length(0.12 * normal + (0.04 + t) * direction) / voxel_params.origin_scale.w;
+#endif
+#else
+	return 200.0;
 #endif
 }

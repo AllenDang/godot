@@ -393,6 +393,22 @@ RendererEnvironmentStorage::TonemapParameters RendererSceneRender::environment_g
 
 // Fog
 
+void RendererSceneRender::environment_set_sky_artistic_grading(RID p_env, Vector3 p_zenith_tint, Vector3 p_horizon_tint, Vector3 p_sun_azimuth_tint, float p_horizon_power) {
+	environment_storage.environment_set_sky_artistic_grading(p_env, p_zenith_tint, p_horizon_tint, p_sun_azimuth_tint, p_horizon_power);
+}
+
+void RendererSceneRender::environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight, Vector3 p_extinction_phase_quality) {
+	environment_storage.environment_set_volumetric_light_mode(p_env, p_mode, p_intensity, p_temporal_weight, p_extinction_phase_quality);
+}
+
+void RendererSceneRender::environment_set_weather(RID p_env, Vector4 p_weather, Vector4 p_wind) {
+	environment_storage.environment_set_weather(p_env, p_weather, p_wind);
+}
+
+void RendererSceneRender::environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_weather_or_plate_tex, Vector4 p_shape_params, Vector4 p_wind_and_shadow_params, Vector2 p_deck, Vector3 p_ground_albedo) {
+	environment_storage.environment_set_dynamic_clouds(p_env, p_mode, p_weather_or_plate_tex, p_shape_params, p_wind_and_shadow_params, p_deck, p_ground_albedo);
+}
+
 void RendererSceneRender::environment_set_height_fog_state(RID p_env, const Dictionary &p_state) {
 	environment_storage.environment_set_height_fog_state(p_env, p_state);
 }
@@ -610,6 +626,22 @@ float RendererSceneRender::environment_get_ssr_depth_tolerance(RID p_env) const 
 
 Dictionary RendererSceneRender::environment_get_unified_lighting_state(RID p_env) const {
 	return environment_storage.environment_get_unified_lighting_state(p_env);
+}
+
+void RendererSceneRender::environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px) {
+	environment_storage.environment_set_motion_blur(p_env, p_enabled, p_shutter_angle, p_max_radius_px);
+}
+
+Dictionary RendererSceneRender::environment_get_motion_blur(RID p_env) const {
+	return environment_storage.environment_get_motion_blur(p_env);
+}
+
+Dictionary RendererSceneRender::environment_get_postfx_state(RID p_env) const {
+	return environment_storage.environment_get_postfx_state(p_env).duplicate(true);
+}
+
+void RendererSceneRender::environment_set_postfx_state(RID p_env, const Dictionary &p_state) {
+	environment_storage.environment_set_postfx_state(p_env, p_state);
 }
 
 void RendererSceneRender::environment_set_unified_lighting(RID p_env, const Dictionary &p_options) {

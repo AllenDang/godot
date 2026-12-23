@@ -57,6 +57,7 @@ public:
 
 private:
 	BitField<RasterEffects> raster_effects;
+	bool use_octmap_ubo = false;
 
 	// Blur raster shader
 
@@ -65,6 +66,9 @@ private:
 
 		BLUR_MODE_GAUSSIAN_BLUR,
 		BLUR_MODE_GAUSSIAN_GLOW_GATHER,
+		BLUR_MODE_GLOW_AND_METER,
+		BLUR_MODE_METER_ONLY,
+		BLUR_MODE_PHYSICAL_GATHER,
 		BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE,
 		BLUR_MODE_GAUSSIAN_GLOW_UPSAMPLE,
 		BLUR_MODE_COPY,
@@ -76,6 +80,7 @@ private:
 
 	enum {
 		BLUR_FLAG_USE_ORTHOGONAL_PROJECTION = (1 << 1),
+		BLUR_FLAG_WORKING_ACESCG = (1 << 3),
 	};
 
 	struct BlurRasterPushConstant {
@@ -178,6 +183,7 @@ private:
 		COPY_TO_FB_COPY_PANORAMA_TO_DP,
 		COPY_TO_FB_COPY2,
 		COPY_TO_FB_SET_COLOR,
+		COPY_TO_FB_DEPTH_PAIR,
 		COPY_TO_FB_COPY_DEPTH,
 		COPY_TO_FB_BILATERAL_UPSAMPLE,
 
@@ -208,6 +214,9 @@ private:
 		uint32_t flags;
 
 		float set_color[4];
+		uint32_t frame_index;
+		uint32_t dither_levels;
+		uint32_t pad[2];
 	};
 
 	struct CopyToFb {
@@ -226,12 +235,15 @@ private:
 		float z_far;
 		float z_near;
 		float texel_size[2];
+		uint32_t face_mask;
+		uint32_t pad[3];
 	};
 
 	struct CopyToDP {
 		CubeToDpShaderRD shader;
 		RID shader_version;
 		PipelineCacheRD pipeline;
+		PipelineCacheRD pipeline_merge;
 	} cube_to_dp;
 
 	// Copy to Octmap
@@ -264,7 +276,7 @@ private:
 	};
 
 	struct OctmapDownsampler {
-		OctmapDownsamplerPushConstant push_constant;
+		OctmapDownsamplerPushConstant push_constant = {};
 		OctmapDownsamplerShaderRD compute_shader;
 		OctmapDownsamplerRasterShaderRD raster_shader;
 		RID shader_version;
@@ -301,7 +313,6 @@ private:
 		PipelineCacheRD raster_pipelines[FILTER_MODE_RASTER_MAX];
 
 		RID uniform_set;
-		RID image_uniform_set;
 		RID coefficient_buffer;
 		bool use_high_quality;
 
@@ -372,9 +383,10 @@ public:
 
 	void copy_to_rect(RID p_source_rd_texture, RID p_dest_texture, const Rect2i &p_rect, bool p_flip_y = false, bool p_force_luminance = false, bool p_all_source = false, bool p_8_bit_dst = false, bool p_alpha_to_one = false, bool p_sanitize_inf_nan = false);
 	void copy_octmap_to_panorama(RID p_source_octmap, RID p_dest_panorama, const Size2i &p_panorama_size, float p_lod, bool p_is_array, const Size2 &p_source_octmap_border_size, float p_luminance_multiplier = -1.0f);
+	void copy_depth_pair(RID p_depth_layer, RID p_depth, RID p_framebuffer);
 	void copy_depth_to_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y = false);
 	void copy_depth_to_rect_and_linearize(RID p_source_rd_texture, RID p_dest_texture, const Rect2i &p_rect, bool p_flip_y, float p_z_near, float p_z_far);
-	void copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y = false, bool p_force_luminance = false, bool p_alpha_to_zero = false, bool p_srgb = false, RID p_secondary = RID(), bool p_multiview = false, bool alpha_to_one = false, bool p_linear = false, bool p_normal = false, const Rect2 &p_src_rect = Rect2(), float p_linear_luminance_multiplier = 1.0, bool p_bilinear_filtering = true);
+	void copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y = false, bool p_force_luminance = false, bool p_alpha_to_zero = false, bool p_srgb = false, RID p_secondary = RID(), bool p_multiview = false, bool alpha_to_one = false, bool p_linear = false, bool p_normal = false, const Rect2 &p_src_rect = Rect2(), float p_linear_luminance_multiplier = 1.0, bool p_bilinear_filtering = true, uint32_t p_dither_levels = 0);
 	void copy_depth_to_fb(RID p_source_depth_texture, RID p_dest_depth_framebuffer);
 	void composite_premul_to_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect);
 	void composite_premul_bilateral_to_fb(RID p_source_color_texture, RID p_source_half_depth_texture, RID p_source_full_depth_texture, const Size2i &p_half_size, float p_z_near, float p_z_far, bool p_is_orthogonal, RID p_dest_framebuffer, const Rect2i &p_rect);
@@ -389,8 +401,9 @@ public:
 	void gaussian_blur(RID p_source_rd_texture, RID p_texture, const Rect2i &p_region, const Size2i &p_size, bool p_8bit_dst = false);
 	void gaussian_blur_raster(RID p_source_rd_texture, RID p_dest_texture, const Rect2i &p_region, const Size2i &p_size);
 	void gaussian_glow(RID p_source_rd_texture, RID p_back_texture, const Size2i &p_size, float p_strength = 1.0, bool p_first_pass = false, float p_luminance_cap = 16.0, float p_exposure = 1.0, float p_bloom = 0.0, float p_hdr_bleed_threshold = 1.0, float p_hdr_bleed_scale = 1.0, RID p_auto_exposure = RID(), float p_auto_exposure_scale = 1.0);
-	void gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p_dest_texture, float p_luminance_multiplier, const Size2i &p_size, float p_strength = 1.0, bool p_first_pass = false, float p_luminance_cap = 16.0, float p_exposure = 1.0, float p_bloom = 0.0, float p_hdr_bleed_threshold = 1.0, float p_hdr_bleed_scale = 1.0);
-	void gaussian_glow_upsample_raster(RID p_source_rd_texture, RID p_dest_texture, RID p_blend_texture, float p_luminance_multiplier, const Size2i &p_source_size, const Size2i &p_dest_size, float p_level, float p_base_strength, bool p_use_debanding);
+	void composite_flora_tiles(RID source, RID dst);
+	void gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p_dest_texture, float p_luminance_multiplier, const Size2i &p_size, float p_strength = 1.0, bool p_first_pass = false, float p_luminance_cap = 16.0, float p_exposure = 1.0, float p_bloom = 0.0, float p_hdr_bleed_threshold = 1.0, float p_hdr_bleed_scale = 1.0, RID p_analysis = RID(), RID p_pre_exposure = RID(), RID p_mean = RID(), bool p_working_acescg = false);
+	void gaussian_glow_upsample_raster(RID p_source_rd_texture, RID p_dest_texture, RID p_blend_texture, float p_luminance_multiplier, const Size2i &p_source_size, const Size2i &p_dest_size, float p_level, float p_base_strength, bool p_physical);
 
 	void make_mipmap(RID p_source_rd_texture, RID p_dest_texture, const Size2i &p_size);
 	void make_mipmap_raster(RID p_source_rd_texture, RID p_dest_texture, const Size2i &p_size);
@@ -399,6 +412,7 @@ public:
 	void set_color_raster(RID p_dest_texture, const Color &p_color, const Rect2i &p_region);
 
 	void copy_cubemap_to_dp(RID p_source_rd_texture, RID p_dst_framebuffer, const Rect2 &p_rect, const Vector2 &p_dst_size, float p_z_near, float p_z_far, bool p_dp_flip);
+	void copy_cubemap_to_dp_pair(RID p_source_rd_texture, RID p_dst_framebuffer, const Rect2i &p_rect0, const Rect2i &p_rect1, float p_z_near, float p_z_far, bool p_merge_depth = false, uint32_t p_face_mask = 0x3Fu, RID p_static_depth_texture = RID());
 	void copy_cubemap_to_octmap(RID p_source_rd_texture, RID p_dst_framebuffer, float p_border_size);
 	void octmap_downsample(RID p_source_octmap, RID p_dest_octmap, const Size2i &p_size, float p_border_size);
 	void octmap_downsample_raster(RID p_source_octmap, RID p_dest_framebuffer, const Size2i &p_size, float p_border_size);

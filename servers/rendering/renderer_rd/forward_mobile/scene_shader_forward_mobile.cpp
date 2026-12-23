@@ -226,6 +226,14 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	} else {
 		depth_test = DEPTH_TEST_ENABLED;
 	}
+	// Adreno 730 can fail to link specialized color pipelines for alpha-clipped
+	// materials with custom light() code, in both FP16 and FP32. The equivalent
+	// ubershader passes the lighting options as push constants and links correctly.
+	RenderingDevice *rd = RD::get_singleton();
+	prefer_color_ubershader = uses_alpha_clip && gen_code.code.has("light") &&
+			rd->get_device_api_name() == "Vulkan" && rd->get_device_vendor_name() == "Qualcomm" &&
+			rd->get_device_name() == "Adreno (TM) 730";
+
 	uses_vertex_time = gen_code.uses_vertex_time;
 	uses_fragment_time = gen_code.uses_fragment_time;
 	uses_vertex_view_or_projection = gen_code.uses_vertex_view_or_projection;
@@ -354,7 +362,6 @@ bool SceneShaderForwardMobile::ShaderData::casts_shadows() const {
 
 RenderingServerTypes::ShaderNativeSourceCode SceneShaderForwardMobile::ShaderData::get_native_source_code() const {
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
 		return SceneShaderForwardMobile::singleton->shader.version_get_native_source_code(version);
 	} else {
 		return RenderingServerTypes::ShaderNativeSourceCode();
@@ -363,7 +370,6 @@ RenderingServerTypes::ShaderNativeSourceCode SceneShaderForwardMobile::ShaderDat
 
 Pair<ShaderRD *, RID> SceneShaderForwardMobile::ShaderData::get_native_shader_and_version() const {
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
 		return { &SceneShaderForwardMobile::singleton->shader, version };
 	} else {
 		return {};
@@ -540,7 +546,7 @@ SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwar
 			multisample_state.enable_alpha_to_one = true;
 		}
 
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
+		if (p_pipeline_key.version >= SHADER_VERSION_REACTIVE || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
 			blend_state = blend_state_blend;
 			if (depth_draw == DEPTH_DRAW_OPAQUE && !uses_alpha_clip) {
 				// Alpha does not write to depth.
@@ -557,7 +563,7 @@ SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwar
 			// Do not use this version (error case).
 		}
 	} else {
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+		if (p_pipeline_key.version >= SHADER_VERSION_REACTIVE || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
 			blend_state = blend_state_opaque;
 		} else if (p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_DP) {
 			// Contains nothing.
@@ -569,12 +575,36 @@ SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwar
 		}
 	}
 
-	if (p_pipeline_key.version >= SHADER_VERSION_COLOR_FOG_MASK) {
+	if (p_pipeline_key.version >= SHADER_VERSION_COLOR_FOG_MASK && p_pipeline_key.version < SHADER_VERSION_REACTIVE) {
 		// These variants are only used by opaque/alpha-clipped surfaces.
 		blend_state = RD::PipelineColorBlendState::create_disabled(2);
 	}
 
 	// Convert the specialization from the key to pipeline specialization constants.
+	if (p_pipeline_key.version >= SHADER_VERSION_SEPARATE_TRANSLUCENCY) {
+		// The composite adds accumulated color and multiplies the scene by remaining transmittance.
+		blend_attachment.enable_blend = true;
+		blend_attachment.src_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+		blend_attachment.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		blend_state.attachments.clear();
+		blend_state.attachments.push_back(blend_attachment);
+		RD::PipelineColorBlendState::Attachment transmittance;
+		transmittance.enable_blend = true;
+		transmittance.src_color_blend_factor = RD::BLEND_FACTOR_ZERO;
+		transmittance.dst_color_blend_factor = blend_mode == BLEND_MODE_ADD ? RD::BLEND_FACTOR_ONE : RD::BLEND_FACTOR_SRC_COLOR;
+		blend_state.attachments.push_back(transmittance);
+		depth_stencil_state.enable_depth_write = false;
+	} else if (p_pipeline_key.version >= SHADER_VERSION_REACTIVE) {
+		RD::PipelineColorBlendState::Attachment coverage;
+		coverage.enable_blend = true;
+		coverage.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.dst_color_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.color_blend_op = RD::BLEND_OP_MAXIMUM;
+		coverage.src_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.alpha_blend_op = RD::BLEND_OP_MAXIMUM;
+		blend_state.attachments.push_back(coverage);
+	}
 	Vector<RD::PipelineSpecializationConstant> specialization_constants;
 	RD::PipelineSpecializationConstant sc;
 	sc.constant_id = 0;
@@ -1202,6 +1232,14 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 				push_ordinary_variant(next_lazy_group++, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_LIGHTMAP\n", false);
 				push_ordinary_variant(next_lazy_group++, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_MULTIVIEW\n", false);
 				push_ordinary_variant(next_lazy_group++, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_MULTIVIEW\n#define USE_LIGHTMAP\n", false);
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define WRITE_REACTIVE\n", false);
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n", false);
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define WRITE_REACTIVE\n#define USE_MULTIVIEW\n", false);
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n#define USE_MULTIVIEW\n", false);
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define SEPARATE_TRANSLUCENCY\n", false);
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_LIGHTMAP\n", false);
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_MULTIVIEW\n", false);
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_LIGHTMAP\n#define USE_MULTIVIEW\n", false);
 			}
 		}
 
@@ -1290,7 +1328,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 
 		//builtins
 
-		actions.renames["TIME"] = "scene_data_block.data.time";
+		actions.renames["TIME"] = "scene_time";
 		actions.renames["EXPOSURE"] = "(1.0 / scene_data_block.data.emissive_exposure_normalization)";
 		actions.renames["PI"] = String::num(Math::PI);
 		actions.renames["TAU"] = String::num(Math::TAU);
@@ -1305,6 +1343,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 		actions.renames["NORMAL_MAP"] = "normal_map_highp";
 		actions.renames["NORMAL_MAP_DEPTH"] = "normal_map_depth_highp";
 		actions.renames["BENT_NORMAL_MAP"] = "bent_normal_map_highp";
+		actions.renames["WATER_BUDGET"] = "vec4(1.0)";
 		actions.renames["ALBEDO"] = "albedo_highp";
 		actions.renames["ALPHA"] = "alpha_highp";
 		actions.renames["PREMUL_ALPHA_FACTOR"] = "premul_alpha_highp";
