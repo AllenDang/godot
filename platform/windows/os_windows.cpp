@@ -2356,6 +2356,10 @@ void OS_Windows::run() {
 			break;
 		}
 	}
+
+	Main::prepare_guarded_main_loop_finalize();
+	main_loop_started = false;
+	main_loop->finalize();
 }
 
 MainLoop *OS_Windows::get_main_loop() const {
