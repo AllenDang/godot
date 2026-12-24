@@ -68,10 +68,10 @@ ParticlesStorage::ParticlesStorage() {
 	/* Effects */
 
 	sort_effects = memnew(SortEffects);
+	// Defer external guard shader/pipeline preparation until first external particle use
+	// so cold boot on non-particle scenes pays zero compute-shader compilation cost.
 	external_guard = memnew(ParticlesExternalGuard);
-	external_guard_preparation_error = external_guard->prepare_pipelines();
 	external_guard_indexed144 = memnew(ParticlesExternalGuardIndexed144);
-	external_guard_indexed144_preparation_error = external_guard_indexed144->prepare_pipelines();
 	mesh_light_sort_rd = memnew(ParticlesMeshLightSortRD);
 	collision_scene_rd = memnew(ParticlesCollisionSceneRD);
 	if (RenderingDevice *rd = RD::get_singleton()) {

@@ -120,6 +120,7 @@ private:
 	void _clear_version(Version *p_version);
 	void _compile_version_start(Version *p_version, int p_group);
 	void _compile_version_end(Version *p_version, int p_group);
+	void _finish_version_group(Version *p_version, int p_group);
 	void _compile_ensure_finished(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
 	_FORCE_INLINE_ bool _version_group_enabled(const Version *p_version, int p_group) const {
@@ -174,6 +175,7 @@ private:
 	static bool shader_cache_save_debug;
 	bool shader_cache_user_dir_valid = false;
 	bool shader_cache_res_dir_valid = false;
+	bool synchronous_compilation = false;
 
 	enum StageType {
 		STAGE_TYPE_VERTEX,
@@ -234,6 +236,9 @@ public:
 					continue;
 				}
 				_compile_version_start(version, i);
+				if (version->variants.is_empty()) {
+					break;
+				}
 			}
 		}
 
@@ -268,6 +273,11 @@ public:
 	void version_enable_group(RID p_version, int p_group);
 	bool version_is_group_enabled(RID p_version, int p_group);
 	bool is_group_enabled(int p_group) const;
+	// Compile and cache-load enabled groups inline on the calling thread instead of
+	// dispatching to WorkerThreadPool (avoids AB-BA deadlocks when the caller on the
+	// render thread already holds RenderingDevice's recursive lock).
+	void set_synchronous_compilation(bool p_enabled) { synchronous_compilation = p_enabled; }
+	bool is_synchronous_compilation() const { return synchronous_compilation; }
 	int64_t get_group_count() const;
 	const LocalVector<int> &get_group_to_variants(int p_group) const;
 

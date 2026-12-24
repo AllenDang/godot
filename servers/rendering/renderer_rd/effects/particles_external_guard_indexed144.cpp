@@ -50,10 +50,12 @@ Error ParticlesExternalGuardIndexed144::_require_main_render_thread() const {
 
 Error ParticlesExternalGuardIndexed144::_clear_pipeline_prefix() {
 	ready = false;
+	supports_fused = false;
 	RD *rd = RD::get_singleton();
 	for (int i = MODE_COUNT - 1; i >= 0; i--) {
+		mode_failed[i] = false;
 		if (pipelines[i].is_valid()) {
-			if (rd->compute_pipeline_is_valid(pipelines[i])) {
+			if (rd && rd->compute_pipeline_is_valid(pipelines[i])) {
 				rd->free_rid(pipelines[i]);
 			}
 			pipelines[i] = RID();
@@ -94,51 +96,85 @@ Error ParticlesExternalGuardIndexed144::_prepare_pipelines_impl() {
 		return ERR_UNAVAILABLE;
 	}
 	if (!initialized) {
-		Vector<String> modes;
-		modes.push_back("\n#define MODE_INIT\n");
-		modes.push_back("\n#define MODE_VALIDATE\n");
-		modes.push_back("\n#define MODE_FINALIZE\n");
-		modes.push_back("\n#define MODE_INIT\n#define MODE_EMPTY\n");
-		modes.push_back("\n#define MODE_FINALIZE\n#define MODE_EMPTY\n");
-		modes.push_back("\n#define MODE_INIT\n#define MOTION_DISABLED\n");
-		modes.push_back("\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n");
-		modes.push_back("\n#define MODE_FINALIZE\n#define MOTION_DISABLED\n");
-		modes.push_back("\n#define MODE_INIT_FINALIZE\n");
-		modes.push_back("\n#define MODE_INIT_FINALIZE\n#define MODE_EMPTY\n");
-		modes.push_back("\n#define MODE_INIT_FINALIZE\n#define MOTION_DISABLED\n");
+		Vector<ShaderRD::VariantDefine> modes;
+		modes.push_back(ShaderRD::VariantDefine(INIT, "\n#define MODE_INIT\n", false));
+		modes.push_back(ShaderRD::VariantDefine(VALIDATE, "\n#define MODE_VALIDATE\n", false));
+		modes.push_back(ShaderRD::VariantDefine(FINALIZE, "\n#define MODE_FINALIZE\n", false));
+		modes.push_back(ShaderRD::VariantDefine(INIT_EMPTY, "\n#define MODE_INIT\n#define MODE_EMPTY\n", false));
+		modes.push_back(ShaderRD::VariantDefine(FINALIZE_EMPTY, "\n#define MODE_FINALIZE\n#define MODE_EMPTY\n", false));
+		modes.push_back(ShaderRD::VariantDefine(INIT_NO_MOTION, "\n#define MODE_INIT\n#define MOTION_DISABLED\n", false));
+		modes.push_back(ShaderRD::VariantDefine(VALIDATE_NO_MOTION, "\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n", false));
+		modes.push_back(ShaderRD::VariantDefine(FINALIZE_NO_MOTION, "\n#define MODE_FINALIZE\n#define MOTION_DISABLED\n", false));
+		modes.push_back(ShaderRD::VariantDefine(INIT_FINALIZE, "\n#define MODE_INIT_FINALIZE\n", false));
+		modes.push_back(ShaderRD::VariantDefine(INIT_FINALIZE_EMPTY, "\n#define MODE_INIT_FINALIZE\n#define MODE_EMPTY\n", false));
+		modes.push_back(ShaderRD::VariantDefine(INIT_FINALIZE_NO_MOTION, "\n#define MODE_INIT_FINALIZE\n#define MOTION_DISABLED\n", false));
 		shader = memnew(ParticlesExternalGuardIndexed144ShaderRD);
+		shader->set_synchronous_compilation(true);
 		shader->initialize(modes, "\n#define EXTERNAL_MAX_SURFACES " + uitos(ExternalOutputConfig::MAX_FLATTENED_SURFACES) + "u\n");
 		initialized = true;
 	}
-	const bool supports_fused =
+	supports_fused =
 			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) >= FUSED_STAGE_STORAGE_BUFFERS &&
 			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= FUSED_STAGE_STORAGE_BUFFERS;
 	for (int i = 0; i < MODE_COUNT; i++) {
+		mode_failed[i] = false;
+		pipelines[i] = RID();
 		if (is_fused_mode(Mode(i))) {
 			shader->set_variant_enabled(i, supports_fused);
 		}
 	}
 	shader_version = shader->version_create();
 	if (shader_version.is_null()) {
+		supports_fused = false;
 		return ERR_CANT_CREATE;
 	}
-	for (int i = 0; i < MODE_COUNT; i++) {
-		if (is_fused_mode(Mode(i)) && !supports_fused) {
-			pipelines[i] = RID();
-			continue;
-		}
-		const RID variant = shader->version_get_shader(shader_version, i);
-		if (variant.is_null() || !shader->version_is_valid(shader_version)) {
-			const Error cleanup = _clear_pipeline_prefix();
-			return cleanup == OK ? ERR_CANT_CREATE : cleanup;
-		}
-		pipelines[i] = rd->compute_pipeline_create(variant);
-		if (pipelines[i].is_null() || !rd->compute_pipeline_is_valid(pipelines[i])) {
-			const Error cleanup = _clear_pipeline_prefix();
-			return cleanup == OK ? ERR_CANT_CREATE : cleanup;
-		}
-	}
 	ready = true;
+	return OK;
+}
+
+Error ParticlesExternalGuardIndexed144::prepare_mode(Mode p_mode) {
+	if (p_mode < INIT || p_mode >= MODE_COUNT) {
+		return ERR_INVALID_PARAMETER;
+	}
+	if (!ready || _require_main_render_thread() != OK) {
+		return ERR_UNAVAILABLE;
+	}
+	if (is_fused_mode(p_mode) && !supports_fused) {
+		return ERR_UNAVAILABLE;
+	}
+	if (pipelines[p_mode].is_valid()) {
+		return OK;
+	}
+	if (mode_failed[p_mode]) {
+		return ERR_CANT_CREATE;
+	}
+	RD *rd = RD::get_singleton();
+	if (!rd || !shader || shader_version.is_null()) {
+		return ERR_UNAVAILABLE;
+	}
+	if (!shader->is_group_enabled(p_mode)) {
+		shader->enable_group(p_mode);
+	}
+	const RID variant = shader->version_get_shader(shader_version, p_mode);
+	if (variant.is_null() || !shader->version_is_valid(shader_version)) {
+		if (!shader->version_is_valid(shader_version)) {
+			// ShaderRD invalidated and freed all variants on this version (cascade-freeing
+			// dependent compute pipelines); tear down the guard prefix to avoid dangling RIDs.
+			(void)_clear_pipeline_prefix();
+		} else {
+			mode_failed[p_mode] = true;
+		}
+		return ERR_CANT_CREATE;
+	}
+	const RID pipe = rd->compute_pipeline_create(variant);
+	if (pipe.is_null() || !rd->compute_pipeline_is_valid(pipe)) {
+		if (pipe.is_valid()) {
+			rd->free_rid(pipe);
+		}
+		mode_failed[p_mode] = true;
+		return ERR_CANT_CREATE;
+	}
+	pipelines[p_mode] = pipe;
 	return OK;
 }
 
@@ -190,10 +226,7 @@ RID ParticlesExternalGuardIndexed144::get_pipeline(Mode p_mode) const {
 }
 
 RID ParticlesExternalGuardIndexed144::get_shader(Mode p_mode) {
-	if (!ready || p_mode < INIT || p_mode >= MODE_COUNT || _require_main_render_thread() != OK) {
-		return RID();
-	}
-	if (is_fused_mode(p_mode) && pipelines[p_mode].is_null()) {
+	if (prepare_mode(p_mode) != OK) {
 		return RID();
 	}
 	return shader->version_get_shader(shader_version, p_mode);
