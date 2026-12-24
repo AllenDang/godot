@@ -371,6 +371,7 @@ protected:
 	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 512;
 	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES_4GB_IOS = 256;
 	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 2048;
+	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES_IOS = 1024;
 	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES_4GB_IOS = 512;
 	mutable Mutex pipeline_state_cache_mutex;
 	uint64_t render_pso_cache_lru_clock = 0;
@@ -507,6 +508,7 @@ protected:
 	/// so barriers mode must make them resident explicitly at encoder creation time.
 	Mutex imported_textures_mutex;
 	LocalVector<MTL::Texture *> imported_textures;
+	std::atomic<uint32_t> imported_textures_count{ 0u };
 	Error last_uniform_set_create_error = OK;
 
 public:
@@ -558,6 +560,7 @@ protected:
 	 * there are no more references to the MDLibrary associated with the cache entry.
 	 */
 	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 1024u;
+	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES_IOS = 128u;
 	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES_4GB_IOS = 24u;
 #if defined(IOS_ENABLED)
 	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES = 600u;
@@ -570,7 +573,14 @@ protected:
 	static constexpr uint32_t MAX_PREWARM_EVICTS_PER_FRAME_4GB_IOS = 32u;
 	bool tight_4gb_ios = false;
 	_FORCE_INLINE_ uint32_t _max_prewarmed_compute_libraries() const {
-		return tight_4gb_ios ? MAX_PREWARMED_COMPUTE_LIBRARIES_4GB_IOS : MAX_PREWARMED_COMPUTE_LIBRARIES;
+		if (tight_4gb_ios) {
+			return MAX_PREWARMED_COMPUTE_LIBRARIES_4GB_IOS;
+		}
+#if defined(IOS_ENABLED)
+		return MAX_PREWARMED_COMPUTE_LIBRARIES_IOS;
+#else
+		return MAX_PREWARMED_COMPUTE_LIBRARIES;
+#endif
 	}
 	_FORCE_INLINE_ uint32_t _prewarmed_compute_idle_frames() const {
 		return tight_4gb_ios ? PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS : PREWARMED_COMPUTE_IDLE_FRAMES;
@@ -582,7 +592,14 @@ protected:
 		return tight_4gb_ios ? MAX_RENDER_PSO_CACHE_ENTRIES_4GB_IOS : MAX_RENDER_PSO_CACHE_ENTRIES;
 	}
 	_FORCE_INLINE_ uint32_t _max_compute_pso_cache_entries() const {
-		return tight_4gb_ios ? MAX_COMPUTE_PSO_CACHE_ENTRIES_4GB_IOS : MAX_COMPUTE_PSO_CACHE_ENTRIES;
+		if (tight_4gb_ios) {
+			return MAX_COMPUTE_PSO_CACHE_ENTRIES_4GB_IOS;
+		}
+#if defined(IOS_ENABLED)
+		return MAX_COMPUTE_PSO_CACHE_ENTRIES_IOS;
+#else
+		return MAX_COMPUTE_PSO_CACHE_ENTRIES;
+#endif
 	}
 	_FORCE_INLINE_ uint32_t _max_warm_lazy_libraries() const {
 		return tight_4gb_ios ? MAX_WARM_LAZY_LIBRARIES_4GB_IOS : MAX_WARM_LAZY_LIBRARIES;
@@ -897,7 +914,9 @@ private:
 	friend struct AppleColdPsoReliefGuard;
 	static constexpr uint32_t IOS_COLD_PSO_RELIEF_IDLE_FRAMES = 12u;
 	static constexpr uint64_t IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES = 550ull * 1024ull * 1024ull;
+	static constexpr uint64_t IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES_HIGH_MEM = 750ull * 1024ull * 1024ull;
 	static constexpr uint64_t IOS_EMERGENCY_RELIEF_RSS_BYTES = 700ull * 1024ull * 1024ull;
+	static constexpr uint64_t IOS_EMERGENCY_RELIEF_RSS_BYTES_HIGH_MEM = 950ull * 1024ull * 1024ull;
 	std::atomic<bool> ios_compute_archive_relief_done{ false };
 	std::atomic<bool> ios_render_archive_relief_done{ false };
 	std::atomic<bool> ios_post_warmup_relief_done{ false };

@@ -474,10 +474,12 @@ private:
 	struct RenderList {
 		LocalVector<GeometryInstanceSurfaceDataCache *> elements;
 		LocalVector<RenderElementInfo> element_info;
+		bool has_external_surfaces = false;
 
 		void clear() {
 			elements.clear();
 			element_info.clear();
+			has_external_surfaces = false;
 		}
 
 		//should eventually be replaced by radix
@@ -539,6 +541,9 @@ private:
 		}
 
 		_FORCE_INLINE_ void add_element(GeometryInstanceSurfaceDataCache *p_element) {
+			if (unlikely(p_element->external_surface_index != UINT32_MAX)) {
+				has_external_surfaces = true;
+			}
 			elements.push_back(p_element);
 		}
 	};

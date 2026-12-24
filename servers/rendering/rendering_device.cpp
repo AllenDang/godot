@@ -18862,9 +18862,7 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	staging_max_size_mb = MIN(staging_max_size_mb, 64u);
 #endif
 #ifdef IOS_ENABLED
-	if (_is_tight_4gb_ios()) {
-		staging_max_size_mb = MIN(staging_max_size_mb, 16u);
-	}
+	staging_max_size_mb = MIN(staging_max_size_mb, _is_tight_4gb_ios() ? 16u : 32u);
 #endif
 	upload_staging_buffers.max_size = MAX(1u, staging_max_size_mb);
 	upload_staging_buffers.max_size *= 1024 * 1024;

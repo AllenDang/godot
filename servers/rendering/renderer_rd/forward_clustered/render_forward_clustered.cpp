@@ -429,6 +429,16 @@ RendererRD::ExternalPacketPipelineRequest RenderForwardClustered::_external_pipe
 }
 
 void RenderForwardClustered::_prepare_external_color(const RenderListParameters &p_params) {
+	bool any_list_has_external = false;
+	for (int rl = 0; rl < RENDER_LIST_MAX; ++rl) {
+		if (render_list[rl].has_external_surfaces) {
+			any_list_has_external = true;
+			break;
+		}
+	}
+	if (likely(!any_list_has_external)) {
+		return;
+	}
 	const bool transparent = p_params.native_pass.color_pass_flags & COLOR_PASS_FLAG_TRANSPARENT;
 	const uint32_t pass = transparent ? RendererRD::ExternalOutputConfig::PASS_TRANSPARENT : RendererRD::ExternalOutputConfig::PASS_OPAQUE;
 	auto *particles_storage = RendererRD::ParticlesStorage::get_singleton();
