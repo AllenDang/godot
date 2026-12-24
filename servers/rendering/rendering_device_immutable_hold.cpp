@@ -424,7 +424,9 @@ Error RenderingDevice::_native_immutable_resource_eligibility_locked(RID rid, ui
 				_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
 			buffer->transfer_worker_index = -1;
 		}
-		if (buffer->transfer_worker_index >= 0 || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT)) {
+		if (buffer->transfer_worker_index >= 0 || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) ||
+				(buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT) &&
+						!buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT))) {
 			return ERR_UNAVAILABLE;
 		}
 	}
@@ -458,7 +460,38 @@ Error RenderingDevice::_native_immutable_resource_eligibility_locked(RID rid, ui
 
 template <typename Visitor>
 Error RenderingDevice::_native_immutable_visit_related_locked(RID rid, NativeClosureMode mode, Visitor &&visit) {
-	const auto *dependents = mode != NativeClosureMode::DEPENDENCIES ? dependency_map.getptr(rid) : nullptr;
+	// Engine-global fallback textures (default white/black/normal/etc.) and default samplers
+	// are process-lifetime singletons shared across every Material, CanvasItem, and render-pass
+	// UniformSet in the engine. They are still retained as held leaves via DEPENDENCIES, so
+	// MATERIAL_DISPOSAL must not fan out through their dependency_map into unrelated engine sets.
+	bool skip_singleton_dependents = false;
+	if (mode == NativeClosureMode::MATERIAL_DISPOSAL && this == RenderingDevice::get_singleton()) {
+		if (auto *ts = RendererRD::TextureStorage::get_singleton()) {
+			for (int i = 0; i < RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_MAX; ++i) {
+				if (rid == ts->texture_rd_get_default(RendererRD::TextureStorage::DefaultRDTexture(i))) {
+					skip_singleton_dependents = true;
+					break;
+				}
+			}
+		}
+		if (!skip_singleton_dependents) {
+			if (auto *ms = RendererRD::MaterialStorage::get_singleton()) {
+				const auto &samplers = ms->samplers_rd_get_default();
+				for (const auto &filters : samplers.rids) {
+					for (RID sampler : filters) {
+						if (rid == sampler) {
+							skip_singleton_dependents = true;
+							break;
+						}
+					}
+					if (skip_singleton_dependents) {
+						break;
+					}
+				}
+			}
+		}
+	}
+	const auto *dependents = (mode != NativeClosureMode::DEPENDENCIES && !skip_singleton_dependents) ? dependency_map.getptr(rid) : nullptr;
 	const auto *dependencies = mode != NativeClosureMode::MATERIAL_DISPOSAL ? reverse_dependency_map.getptr(rid) : nullptr;
 	for (const auto *edges : { dependents, dependencies }) {
 		if (edges) {
@@ -1359,7 +1392,8 @@ Error RenderingDevice::_production_output_resource_preflight_locked(GDExtensionD
 		const bool ordinary_observer = !pins && !qualified && !buffer->native_external_access &&
 				!buffer->native_immutable_retire_requested && buffer->native_disposal.cell.is_null() &&
 				!buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) &&
-				!buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT);
+				(!buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT) ||
+						buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT));
 		if (!ordinary_observer || !_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
 #ifdef TESTS_ENABLED
 			trace_refusal("buffer_worker", ERR_BUSY, kind);

@@ -6543,147 +6543,157 @@ void Registry::production_output_read_adopt_locked(RendererRD::ExternalOutputOwn
 Error Registry::production_output_reads_settle(RendererRD::ExternalOutputOwner &owner, uint32_t slot_index,
 		const GDExtensionProductionServiceBudgetV1 &budget, ProductionServiceUsage &usage) {
 	using Owner = RendererRD::ExternalOutputOwner;
-	Lock lock(*this);
-	if (!owner.device || !owner.device->native_immutable_is_render_thread() || slot_index >= owner.slot_count) {
-		return ERR_UNAUTHORIZED;
-	}
-	auto &slot = owner.slots[slot_index];
-	if (slot.original_registry != this || !production_output_pin_matches_locked(slot.original_pin, slot.original_request, *owner.device)) {
-		return ERR_UNAUTHORIZED;
-	}
-	auto &request = *slot.original_pin.request;
-	auto &control = request.control;
-	if (control.state != ProductionControlState::EXECUTING || control.input.kind != ProductionControlKind::OBSERVE ||
-			control.input.request_serial != request.serial || &budget != &control.input.budget || &usage != &control.output.service_usage ||
-			request.capture_inflight != 1 || request.continuation_inflight) {
-		return ERR_UNAUTHORIZED;
-	}
-	if (request.source_device_lost || request.effects_pending) {
-		return ERR_BUSY;
-	}
-	// Fixed metadata scan; persist the cursor so sparse original cells cannot
-	// starve behind earlier UNKNOWN rows. Each slot has its own cursor: other
-	// slots cannot consume its scan window. No native polling occurs here.
-	for (uint32_t visit = 0; visit < MIN(owner.read_capacity, 64u); ++visit) {
-		if (!budget.controls || usage.passes >= MIN(budget.passes, 64u) || usage.receipts >= MIN(budget.receipts, 128u) ||
-				!budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
+	Owner::ReadCell *cleared_read = nullptr;
+	{
+			Lock lock(*this);
+		if (!owner.device || !owner.device->native_immutable_is_render_thread() || slot_index >= owner.slot_count) {
+			return ERR_UNAUTHORIZED;
+		}
+		auto &slot = owner.slots[slot_index];
+		if (slot.original_registry != this || !production_output_pin_matches_locked(slot.original_pin, slot.original_request, *owner.device)) {
+			return ERR_UNAUTHORIZED;
+		}
+		auto &request = *slot.original_pin.request;
+		auto &control = request.control;
+		if (control.state != ProductionControlState::EXECUTING || control.input.kind != ProductionControlKind::OBSERVE ||
+				control.input.request_serial != request.serial || &budget != &control.input.budget || &usage != &control.output.service_usage ||
+				request.capture_inflight != 1 || request.continuation_inflight) {
+			return ERR_UNAUTHORIZED;
+		}
+		if (request.source_device_lost || request.effects_pending) {
 			return ERR_BUSY;
 		}
-		const uint32_t index = slot.read_settle_cursor;
-		slot.read_settle_cursor = (index + 1) % owner.read_capacity;
-		auto &read = owner.read_cells[index];
-		if (read.slot != slot_index || read.pin.is_empty() || read.consumer) {
-			continue;
-		}
-		++usage.passes;
-		usage.controls = 1;
-		if (!production_output_pin_matches_locked(read.pin, slot.original_request, *owner.device)) {
-			return ERR_INVALID_DATA;
-		}
-		if (!read.admitted || !read.capture_complete || read.uncaptured_effect || !read.graph_count ||
-				read.close_graph == UINT32_MAX || (read.state != Owner::ReadCell::State::RECORDED && read.state != Owner::ReadCell::State::UNKNOWN)) {
-			continue;
-		}
-		// One paid maintenance pass examines at most64 metadata entries and
-		// checks the original deadline between every O(1) graph/native visit.
-		// Cursors belong to this exact paid read, not a rescanned G*N product.
-		uint32_t metadata_visits = 0;
-		while (read.settle_graph_cursor < read.graph_count && metadata_visits < 64) {
-			if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
+		// Fixed metadata scan; persist the cursor so sparse original cells cannot
+		// starve behind earlier UNKNOWN rows. Each slot has its own cursor: other
+		// slots cannot consume its scan window. No native polling occurs here.
+		for (uint32_t visit = 0; visit < MIN(owner.read_capacity, 64u); ++visit) {
+			if (!budget.controls || usage.passes >= MIN(budget.passes, 64u) || usage.receipts >= MIN(budget.receipts, 128u) ||
+					!budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
 				return ERR_BUSY;
 			}
-			++metadata_visits;
-			const uint32_t graph_index = read.graph_indices[read.settle_graph_cursor];
-			if (graph_index >= request.graph_count || request.graphs[graph_index].request != &request) {
+			const uint32_t index = slot.read_settle_cursor;
+			slot.read_settle_cursor = (index + 1) % owner.read_capacity;
+			auto &read = owner.read_cells[index];
+			if (read.slot != slot_index || read.pin.is_empty() || read.consumer) {
+				continue;
+			}
+			++usage.passes;
+			usage.controls = 1;
+			if (!production_output_pin_matches_locked(read.pin, slot.original_request, *owner.device)) {
 				return ERR_INVALID_DATA;
 			}
-			if (request.graphs[graph_index].pending) {
-				return ERR_BUSY;
+			if (!read.admitted || !read.capture_complete || read.uncaptured_effect || !read.graph_count ||
+					read.close_graph == UINT32_MAX || (read.state != Owner::ReadCell::State::RECORDED && read.state != Owner::ReadCell::State::UNKNOWN)) {
+				continue;
 			}
-			for (uint32_t t = 0; t < request.graphs[graph_index].output_read_transfer_count; ++t) {
-				if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
-					return ERR_BUSY;
-				}
-				auto &dependency = request.graphs[graph_index].output_read_transfers[t];
-				if (!dependency.pending) {
-					continue;
-				}
-				if (dependency.worker >= owner.device->transfer_worker_pool.size() || !owner.device->transfer_worker_pool[dependency.worker]) {
-					return ERR_INVALID_DATA;
-				}
-				auto *worker = owner.device->transfer_worker_pool[dependency.worker];
-				if (!worker->thread_mutex.try_lock()) {
-					return ERR_BUSY;
-				}
-				if (!worker->operations_mutex.try_lock()) {
-					worker->thread_mutex.unlock();
-					return ERR_BUSY;
-				}
-				// This monotonic original owner frontier advances only after its
-				// real source/fence return. A caller bool/phase never writes it.
-				if (worker->operations_processed >= dependency.operation) {
-					dependency.pending = false;
-				}
-
-				worker->operations_mutex.unlock();
-				worker->thread_mutex.unlock();
-				if (dependency.pending) {
-					return ERR_BUSY;
-				}
-			}
-			while (read.settle_native_cursor < request.native_count && metadata_visits < 64) {
+			// One paid maintenance pass examines at most64 metadata entries and
+			// checks the original deadline between every O(1) graph/native visit.
+			// Cursors belong to this exact paid read, not a rescanned G*N product.
+			uint32_t metadata_visits = 0;
+			while (read.settle_graph_cursor < read.graph_count && metadata_visits < 64) {
 				if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
 					return ERR_BUSY;
 				}
 				++metadata_visits;
-				const uint32_t native_index = read.settle_native_cursor;
-				if (request.natives[native_index].fact.membership_parent != graph_index) {
-					++read.settle_native_cursor;
-					continue;
+				const uint32_t graph_index = read.graph_indices[read.settle_graph_cursor];
+				if (graph_index >= request.graph_count || request.graphs[graph_index].request != &request) {
+					return ERR_INVALID_DATA;
 				}
-				read.settle_member_found = true;
-				const ProductionNativeCell *native = nullptr;
-				const Error resolved = production_native_owner_locked(request, native_index, native);
-				if (resolved != OK) {
-					return resolved;
-				}
-				const bool complete = native->member.source.issue == RDD::IssueFact::NotIssued
-						? !native->member.retained && !native->member.owner_released
-						: native->member.retained && !native->member.owner_released && native->observation.state == NativeSourceObservation::State::Complete;
-				if (!complete) {
-					return ERR_BUSY; // Revisit this original owner on next OBSERVE.
-				}
-				++read.settle_native_cursor;
-			}
-			if (read.settle_native_cursor == request.native_count) {
-				if (!read.settle_member_found) {
+				if (request.graphs[graph_index].pending) {
 					return ERR_BUSY;
 				}
-				++read.settle_graph_cursor;
-				read.settle_native_cursor = 0;
-				read.settle_member_found = false;
+				for (uint32_t t = 0; t < request.graphs[graph_index].output_read_transfer_count; ++t) {
+					if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
+						return ERR_BUSY;
+					}
+					auto &dependency = request.graphs[graph_index].output_read_transfers[t];
+					if (!dependency.pending) {
+						continue;
+					}
+					if (dependency.worker >= owner.device->transfer_worker_pool.size() || !owner.device->transfer_worker_pool[dependency.worker]) {
+						return ERR_INVALID_DATA;
+					}
+					auto *worker = owner.device->transfer_worker_pool[dependency.worker];
+					if (!worker->thread_mutex.try_lock()) {
+						return ERR_BUSY;
+					}
+					if (!worker->operations_mutex.try_lock()) {
+						worker->thread_mutex.unlock();
+						return ERR_BUSY;
+					}
+					// This monotonic original owner frontier advances only after its
+					// real source/fence return. A caller bool/phase never writes it.
+					if (worker->operations_processed >= dependency.operation) {
+						dependency.pending = false;
+					}
+
+					worker->operations_mutex.unlock();
+					worker->thread_mutex.unlock();
+					if (dependency.pending) {
+						return ERR_BUSY;
+					}
+				}
+				while (read.settle_native_cursor < request.native_count && metadata_visits < 64) {
+					if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
+						return ERR_BUSY;
+					}
+					++metadata_visits;
+					const uint32_t native_index = read.settle_native_cursor;
+					if (request.natives[native_index].fact.membership_parent != graph_index) {
+						++read.settle_native_cursor;
+						continue;
+					}
+					read.settle_member_found = true;
+					const ProductionNativeCell *native = nullptr;
+					const Error resolved = production_native_owner_locked(request, native_index, native);
+					if (resolved != OK) {
+						return resolved;
+					}
+					const bool complete = native->member.source.issue == RDD::IssueFact::NotIssued
+							? !native->member.retained && !native->member.owner_released
+							: native->member.retained && !native->member.owner_released && native->observation.state == NativeSourceObservation::State::Complete;
+					if (!complete) {
+						return ERR_BUSY; // Revisit this original owner on next OBSERVE.
+					}
+					++read.settle_native_cursor;
+				}
+				if (read.settle_native_cursor == request.native_count) {
+					if (!read.settle_member_found) {
+						return ERR_BUSY;
+					}
+					++read.settle_graph_cursor;
+					read.settle_native_cursor = 0;
+					read.settle_member_found = false;
+				}
 			}
-		}
-		if (read.settle_graph_cursor != read.graph_count) {
-			return ERR_BUSY;
-		}
-		// The exact predecessor camera/source pin was borrowed with this read.
-		// Release it only after all original read graphs/native owners completed,
-		// and before clearing the metadata cell. A failed return retains custody.
-		if (!read.previous_pin.is_empty()) {
-			const Error previous = production_output_unpin_locked(read.previous_pin);
-			if (previous != OK) {
-				return previous;
+			if (read.settle_graph_cursor != read.graph_count) {
+				return ERR_BUSY;
 			}
-		}
-		const Error returned = production_output_unpin_locked(read.pin);
-		if (returned != OK) {
-			return returned;
-		}
-		owner.read_clear_returned(read);
-		return OK; // One original read return per bounded service pass.
+			// The exact predecessor camera/source pin was borrowed with this read.
+			// Release it only after all original read graphs/native owners completed,
+			// and before clearing the metadata cell. A failed return retains custody.
+			if (!read.previous_pin.is_empty()) {
+				const Error previous = production_output_unpin_locked(read.previous_pin);
+				if (previous != OK) {
+					return previous;
+				}
+			}
+			const Error returned = production_output_unpin_locked(read.pin);
+			if (returned != OK) {
+				return returned;
+			}
+			// Release Registry::Lock before clearing the returned ReadCell:
+			// read_clear_returned() unrefs Ref<CameraCapture>, whose RefCounted
+			// ReferenceCohort callback queries RecordRef::get_generation() and
+			// re-acquires Registry::Lock (non-recursive).
+			cleared_read = &read;
+			break;
 	}
-	return OK;
+	}
+	if (cleared_read) {
+		owner.read_clear_returned(*cleared_read);
+	}
+	return OK; // One original read return per bounded service pass.
 }
 // Additive V2 transport on the original request/control/output owner only.
 namespace {
