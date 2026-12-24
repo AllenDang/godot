@@ -41,10 +41,8 @@
 
 #include "core/config/engine.h"
 #include "core/crypto/crypto_core.h"
-#include "core/extension/gdextension_manager.h"
 #include "core/input/input.h"
 #include "core/io/file_access.h"
-#include "core/object/message_queue.h"
 #include "core/os/main_loop.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
@@ -1199,28 +1197,7 @@ void OS_MacOS_NSApp::terminate() {
 }
 
 static void prepare_guarded_main_loop_finalize() {
-	GDExtensionManager *manager = GDExtensionManager::get_singleton();
-	if (!manager) {
-		return;
-	}
-	// macOS finalizes the main loop before Main::cleanup. Dispatch shutdown
-	// callbacks, flush queued calls, and retire ordinary prepare callbacks here
-	// before this earlier strict preflight can seal.
-	GDExtensionDeviceExit::require_close_success(
-			manager->shutdown(),
-			GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
-	if (MessageQueue::get_singleton()) {
-		MessageQueue::get_singleton()->flush();
-	}
-	GDExtensionDeviceExit::require_close_success(
-			Main::prepare_extensions_for_natural_close(GDExtensionDeviceExit::CloseRoute::SHUTDOWN),
-			GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
-	GDExtensionDeviceExit::require_close_success(
-			manager->preflight_exit(GDExtensionDeviceExit::CloseRoute::SHUTDOWN),
-			GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
-	GDExtensionDeviceExit::require_close_success(
-			manager->deinitialize_guarded_extensions_before_main_loop(),
-			GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
+	Main::prepare_guarded_main_loop_finalize();
 }
 
 #ifdef TESTS_ENABLED

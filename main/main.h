@@ -90,6 +90,8 @@ public:
 
 	// Ordinary outer owner continuation before any platform pre-finalize seal.
 	static Error prepare_extensions_for_natural_close(GDExtensionDeviceExit::CloseRoute p_route);
+	// Desktop platform boundary before calling main_loop->finalize() ahead of Main::cleanup().
+	static void prepare_guarded_main_loop_finalize();
 	static void cleanup(bool p_force = false);
 };
 

@@ -1010,6 +1010,10 @@ void OS_LinuxBSD::run() {
 			break;
 		}
 	}
+
+	Main::prepare_guarded_main_loop_finalize();
+	main_loop_started = false;
+	main_loop->finalize();
 }
 
 void OS_LinuxBSD::disable_crash_handler() {

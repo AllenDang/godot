@@ -1116,6 +1116,32 @@ Error Main::prepare_extensions_for_natural_close(GDExtensionDeviceExit::CloseRou
 	}
 }
 
+void Main::prepare_guarded_main_loop_finalize() {
+	GDExtensionManager *manager = GDExtensionManager::get_singleton();
+	if (!manager) {
+		return;
+	}
+	// Platforms that finalize the main loop before Main::cleanup must dispatch
+	// shutdown callbacks, flush queued calls, retire ordinary prepare callbacks,
+	// seal preflight_exit, and deinitialize guarded extensions before
+	// main_loop->finalize() runs.
+	GDExtensionDeviceExit::require_close_success(
+			manager->shutdown(),
+			GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
+	if (MessageQueue::get_singleton()) {
+		MessageQueue::get_singleton()->flush();
+	}
+	GDExtensionDeviceExit::require_close_success(
+			prepare_extensions_for_natural_close(GDExtensionDeviceExit::CloseRoute::SHUTDOWN),
+			GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
+	GDExtensionDeviceExit::require_close_success(
+			manager->preflight_exit(GDExtensionDeviceExit::CloseRoute::SHUTDOWN),
+			GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
+	GDExtensionDeviceExit::require_close_success(
+			manager->deinitialize_guarded_extensions_before_main_loop(),
+			GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
+}
+
 #ifndef TESTS_ENABLED
 Error Main::test_setup() {
 	ERR_FAIL_V(ERR_UNAVAILABLE);
@@ -6321,6 +6347,10 @@ void Main::cleanup(bool p_force) {
 			GDExtensionDeviceExit::CloseRoute::SHUTDOWN);
 
 	OS::get_singleton()->delete_main_loop();
+	// Platforms that defer main_loop->finalize() into delete_main_loop()
+	// (e.g. Android/iOS) may still have background threads submitting resource
+	// loads until main_loop->finalize() completes; drain any remaining tasks.
+	ResourceLoader::clear_thread_load_tasks();
 
 	OS::get_singleton()->_cmdline.clear();
 	OS::get_singleton()->_user_args.clear();
