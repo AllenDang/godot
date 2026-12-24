@@ -861,6 +861,14 @@ const SHA256Digest *MDLibrary::get_cache_key() const {
 	return _entry ? &_entry->key : nullptr;
 }
 
+const char *MDLibrary::get_debug_name() const {
+	return (_entry != nullptr && _entry->name.length() > 0) ? _entry->name.get_data() : "<unnamed>";
+}
+
+RDC::ShaderStage MDLibrary::get_debug_stage() const {
+	return _entry != nullptr ? _entry->stage : RDC::SHADER_STAGE_MAX;
+}
+
 NS::SharedPtr<MTL::Library> MDLibrary::acquire_library() {
 	MTL::Library *lib = get_library();
 	return lib ? NS::RetainPtr(lib) : NS::SharedPtr<MTL::Library>();
@@ -1162,6 +1170,16 @@ void MDLazyLibrary::_load_locked() {
 	if (_library) {
 		_load_count.fetch_add(1, std::memory_order_relaxed);
 		total_lazy_libraries_loaded.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		const char *shader_name = get_debug_name();
+		const RDC::ShaderStage stage = get_debug_stage();
+		const char *stage_name = (static_cast<uint32_t>(stage) < std::size(SHADER_STAGE_NAMES)) ? SHADER_STAGE_NAMES[stage] : "unknown";
+		const uint32_t short_hash = _entry != nullptr ? _entry->key.short_sha() : 0u;
+		const char *err_desc = (error != nullptr && error->localizedDescription() != nullptr && error->localizedDescription()->utf8String() != nullptr)
+				? error->localizedDescription()->utf8String()
+				: "unknown Metal library compile error";
+		ERR_PRINT(vformat("Error compiling lazy Metal shader '%s' (stage=%s hash=%08X): %s",
+				String::utf8(shader_name), String::utf8(stage_name), short_hash, String::utf8(err_desc)));
 	}
 	_loaded = true;
 	_has_library_atomic.store(_library.get() != nullptr, std::memory_order_release);

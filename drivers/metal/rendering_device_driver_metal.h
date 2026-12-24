@@ -372,19 +372,28 @@ protected:
 	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES_4GB_IOS = 256;
 	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 2048;
 	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES_4GB_IOS = 512;
+	static constexpr uint32_t MAX_FAILED_PSO_CACHE_ENTRIES = 512;
 	mutable Mutex pipeline_state_cache_mutex;
 	uint64_t render_pso_cache_lru_clock = 0;
 	uint64_t compute_pso_cache_lru_clock = 0;
 	HashMap<RenderPipelineCacheKey, RenderPipelineCacheEntry, RenderPipelineCacheKeyHasher> render_pso_cache;
 	HashMap<ComputePipelineCacheKey, ComputePipelineCacheEntry, ComputePipelineCacheKeyHasher> compute_pso_cache;
+	HashSet<RenderPipelineCacheKey, RenderPipelineCacheKeyHasher> failed_render_pso_keys;
+	HashSet<ComputePipelineCacheKey, ComputePipelineCacheKeyHasher> failed_compute_pso_keys;
 	HashMap<SHA256Digest, LocalVector<ComputePipelineCacheKey>> compute_pso_keys_by_library;
+	HashMap<SHA256Digest, LocalVector<ComputePipelineCacheKey>> failed_compute_pso_keys_by_library;
 	HashMap<SHA256Digest, uint32_t> compute_shader_owners_by_library;
 	HashSet<ComputePipelineCacheKey, ComputePipelineCacheKeyHasher> compute_archive_known_keys;
 	void evict_compute_pso_for_library(const SHA256Digest &p_library_key);
+	void _record_failed_render_pso(const RenderPipelineCacheKey &p_key);
+	void _record_failed_compute_pso(const ComputePipelineCacheKey &p_key);
+	void _erase_failed_compute_pso_locked(const ComputePipelineCacheKey &p_key);
 	std::atomic<uint64_t> render_pso_cache_hits{ 0 };
 	std::atomic<uint64_t> render_pso_cache_misses{ 0 };
 	std::atomic<uint64_t> compute_pso_cache_hits{ 0 };
 	std::atomic<uint64_t> compute_pso_cache_misses{ 0 };
+	std::atomic<uint64_t> failed_render_pso_cache_hits{ 0 };
+	std::atomic<uint64_t> failed_compute_pso_cache_hits{ 0 };
 	static std::atomic<uint64_t> total_render_pso_cache_hits;
 	static std::atomic<uint64_t> total_render_pso_cache_misses;
 	static std::atomic<uint64_t> total_compute_pso_cache_hits;
@@ -1224,6 +1233,7 @@ public:
 			_serialize_compute_archive_to_path(local_archive.get(), _pipeline_get_compute_cache_path());
 		}
 	}
+	static bool test_failed_pso_negative_cache_and_library_errors(String &r_error);
 #endif
 
 private:

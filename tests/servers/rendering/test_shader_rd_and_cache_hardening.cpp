@@ -61,6 +61,7 @@ TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
 #include "core/version.h"
 
 extern String metal_compute_pipeline_cache_fingerprint(const String &p_device_name, uint32_t p_api_major, uint32_t p_api_minor);
+extern bool metal_test_failed_pso_negative_cache_and_library_errors(String &r_error);
 #endif
 
 namespace TestShaderRDAndCacheHardening {
@@ -588,6 +589,17 @@ TEST_CASE("[ParticlesExternalGuard] Grouped VariantDefine coverage for Guard (27
 		CHECK_EQ(group_counts[0] + group_counts[1], uint32_t(ParticlesExternalGuardIndexed144::MODE_COUNT));
 	}
 }
+
+#ifdef METAL_ENABLED
+TEST_CASE("[Metal] failed PSO negative cache bounds/eviction and MDLazyLibrary error diagnostics") {
+	String err;
+	ERR_PRINT_OFF;
+	const bool ok = metal_test_failed_pso_negative_cache_and_library_errors(err);
+	ERR_PRINT_ON;
+	INFO(err.utf8().get_data());
+	CHECK(ok);
+}
+#endif
 
 } // namespace TestShaderRDAndCacheHardening
 

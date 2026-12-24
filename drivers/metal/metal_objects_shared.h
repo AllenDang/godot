@@ -966,6 +966,8 @@ public:
 	virtual bool try_claim_air_compile() { return false; }
 	virtual bool copy_decompressed_source(Vector<uint8_t> &r_out) const { return false; }
 	const SHA256Digest *get_cache_key() const;
+	const char *get_debug_name() const;
+	RDC::ShaderStage get_debug_stage() const;
 	virtual MTL::Library *get_library() = 0;
 	virtual NS::SharedPtr<MTL::Library> acquire_library();
 	virtual bool release_loaded_library() { return false; }

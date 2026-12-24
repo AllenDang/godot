@@ -1459,6 +1459,15 @@ void RenderingDeviceDriverMetal::vertex_format_free(VertexFormatID p_vertex_form
 		for (const RenderPipelineCacheKey &key : stale_keys) {
 			render_pso_cache.erase(key);
 		}
+		LocalVector<RenderPipelineCacheKey> stale_failed_keys;
+		for (const RenderPipelineCacheKey &key : failed_render_pso_keys) {
+			if (key.vertex_format_id == p_vertex_format.id) {
+				stale_failed_keys.push_back(key);
+			}
+		}
+		for (const RenderPipelineCacheKey &key : stale_failed_keys) {
+			failed_render_pso_keys.erase(key);
+		}
 	}
 	MTL::VertexDescriptor *obj = reinterpret_cast<MTL::VertexDescriptor *>(p_vertex_format.id);
 	obj->release();
@@ -1695,6 +1704,51 @@ void RenderingDeviceDriverMetal::evict_compute_pso_for_library(const SHA256Diges
 		compute_pso_keys_by_library.erase(p_library_key);
 		if (evicted) {
 			total_compute_pso_cache_evictions.fetch_add(evicted, std::memory_order_relaxed);
+		}
+	}
+	if (LocalVector<ComputePipelineCacheKey> *failed_keys = failed_compute_pso_keys_by_library.getptr(p_library_key)) {
+		for (const ComputePipelineCacheKey &key : *failed_keys) {
+			failed_compute_pso_keys.erase(key);
+		}
+		failed_compute_pso_keys_by_library.erase(p_library_key);
+	}
+}
+
+void RenderingDeviceDriverMetal::_record_failed_render_pso(const RenderPipelineCacheKey &p_key) {
+	MutexLock lock(pipeline_state_cache_mutex);
+	if (!failed_render_pso_keys.has(p_key)) {
+		if (failed_render_pso_keys.size() >= MAX_FAILED_PSO_CACHE_ENTRIES) {
+			failed_render_pso_keys.clear();
+		}
+		failed_render_pso_keys.insert(p_key);
+	}
+}
+
+void RenderingDeviceDriverMetal::_record_failed_compute_pso(const ComputePipelineCacheKey &p_key) {
+	MutexLock lock(pipeline_state_cache_mutex);
+	if (!failed_compute_pso_keys.has(p_key)) {
+		if (failed_compute_pso_keys.size() >= MAX_FAILED_PSO_CACHE_ENTRIES) {
+			failed_compute_pso_keys.clear();
+			failed_compute_pso_keys_by_library.clear();
+		}
+		failed_compute_pso_keys.insert(p_key);
+		failed_compute_pso_keys_by_library[p_key.library_key].push_back(p_key);
+	}
+}
+
+void RenderingDeviceDriverMetal::_erase_failed_compute_pso_locked(const ComputePipelineCacheKey &p_key) {
+	if (!failed_compute_pso_keys.erase(p_key)) {
+		return;
+	}
+	if (LocalVector<ComputePipelineCacheKey> *failed_keys = failed_compute_pso_keys_by_library.getptr(p_key.library_key)) {
+		for (uint32_t k = 0; k < failed_keys->size(); ++k) {
+			if ((*failed_keys)[k] == p_key) {
+				failed_keys->remove_at_unordered(k);
+				break;
+			}
+		}
+		if (failed_keys->is_empty()) {
+			failed_compute_pso_keys_by_library.erase(p_key.library_key);
 		}
 	}
 }
@@ -2122,6 +2176,7 @@ Error RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Rende
 							if (inserted_new) {
 								key_copy = cache_key;
 							}
+							_erase_failed_compute_pso_locked(cache_key);
 							compute_pso_cache.insert(std::move(cache_key), std::move(entry));
 							if (inserted_new) {
 								compute_pso_keys_by_library[key_copy.library_key].push_back(std::move(key_copy));
@@ -2595,6 +2650,15 @@ void RenderingDeviceDriverMetal::shader_free(ShaderID p_shader) {
 		}
 		for (const RenderPipelineCacheKey &key : stale_render_keys) {
 			render_pso_cache.erase(key);
+		}
+		LocalVector<RenderPipelineCacheKey> stale_failed_render_keys;
+		for (const RenderPipelineCacheKey &key : failed_render_pso_keys) {
+			if (key.shader_id == p_shader.id) {
+				stale_failed_render_keys.push_back(key);
+			}
+		}
+		for (const RenderPipelineCacheKey &key : stale_failed_render_keys) {
+			failed_render_pso_keys.erase(key);
 		}
 		if (MDComputeShader *cs = dynamic_cast<MDComputeShader *>(obj); cs != nullptr && cs->has_library_key) {
 			if (uint32_t *owners = compute_shader_owners_by_library.getptr(cs->library_key)) {
@@ -5978,7 +6042,12 @@ void RenderingDeviceDriverMetal::command_render_set_line_width(CommandBufferID p
 RenderingDeviceDriverMetal::Result<NS::SharedPtr<MTL::Function>> RenderingDeviceDriverMetal::_create_function(MDLibrary *p_library, NS::String *p_name, VectorView<PipelineSpecializationConstant> &p_specialization_constants) {
 	NS::SharedPtr<MTL::Library> library = p_library->acquire_library();
 	if (!library) {
-		ERR_FAIL_V_MSG(ERR_CANT_CREATE, "Failed to compile Metal library");
+		NS::Error *lib_err = p_library->get_error();
+		const char *shader_name = p_library->get_debug_name();
+		const char *err_desc = (lib_err != nullptr && lib_err->localizedDescription() != nullptr && lib_err->localizedDescription()->utf8String() != nullptr)
+				? lib_err->localizedDescription()->utf8String()
+				: "unknown error";
+		ERR_FAIL_V_MSG(ERR_CANT_CREATE, vformat("Failed to compile Metal library for shader '%s': %s", String::utf8(shader_name), String::utf8(err_desc)));
 	}
 
 	MTL::Function *function = library->newFunction(p_name);
@@ -6970,6 +7039,10 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			total_render_pso_cache_hits.fetch_add(1, std::memory_order_relaxed);
 			return PipelineID(pipeline);
 		}
+		if (!archive_fail_on_miss && failed_render_pso_keys.has(cache_key)) {
+			failed_render_pso_cache_hits.fetch_add(1, std::memory_order_relaxed);
+			return PipelineID();
+		}
 	}
 
 	os_signpost_id_t reflect_id = os_signpost_id_make_with_pointer(LOG_INTERVALS, shader);
@@ -7297,7 +7370,12 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 
 	if (local_vert) {
 		Result<NS::SharedPtr<MTL::Function>> function_or_err = _create_function(local_vert.get(), MTLSTR("main0"), p_specialization_constants);
-		ERR_FAIL_COND_V(std::holds_alternative<Error>(function_or_err), PipelineID());
+		if (std::holds_alternative<Error>(function_or_err)) {
+			if (!archive_fail_on_miss) {
+				_record_failed_render_pso(cache_key);
+			}
+			return PipelineID();
+		}
 		desc->setVertexFunction(std::get<NS::SharedPtr<MTL::Function>>(function_or_err).get());
 	}
 
@@ -7308,7 +7386,12 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			}
 		}
 		Result<NS::SharedPtr<MTL::Function>> function_or_err = _create_function(local_frag.get(), MTLSTR("main0"), p_specialization_constants);
-		ERR_FAIL_COND_V(std::holds_alternative<Error>(function_or_err), PipelineID());
+		if (std::holds_alternative<Error>(function_or_err)) {
+			if (!archive_fail_on_miss) {
+				_record_failed_render_pso(cache_key);
+			}
+			return PipelineID();
+		}
 		desc->setFragmentFunction(std::get<NS::SharedPtr<MTL::Function>>(function_or_err).get());
 	}
 
@@ -7416,8 +7499,19 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	}
 	pipeline->shader = shader;
 
-	ERR_FAIL_COND_V_MSG(error != nullptr, PipelineID(), String("error creating pipeline: ") + error->localizedDescription()->utf8String());
-	ERR_FAIL_COND_V_MSG(!pipeline->state, PipelineID(), "Failed to create render pipeline state");
+	if (error != nullptr || !pipeline->state) {
+		if (!archive_fail_on_miss) {
+			_record_failed_render_pso(cache_key);
+		}
+		const char *sname = shader->name.length() > 0 ? shader->name.get_data() : "<unnamed>";
+		if (error != nullptr) {
+			const char *err_desc = (error->localizedDescription() != nullptr && error->localizedDescription()->utf8String() != nullptr)
+					? error->localizedDescription()->utf8String()
+					: "unknown error";
+			ERR_FAIL_V_MSG(PipelineID(), vformat("error creating render pipeline for shader '%s': %s", String::utf8(sname), String::utf8(err_desc)));
+		}
+		ERR_FAIL_V_MSG(PipelineID(), vformat("Failed to create render pipeline state for shader '%s'", String::utf8(sname)));
+	}
 #ifdef __APPLE__
 	apple_cold_pso_relief_guard.compiled_cold = !arc_probed_hit;
 #endif
@@ -7446,6 +7540,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		entry.sample_count = pipeline->sample_count;
 		entry.raster_state = pipeline->raster_state;
 		entry.last_used_tick = ++render_pso_cache_lru_clock;
+		failed_render_pso_keys.erase(cache_key);
 		render_pso_cache.insert(std::move(cache_key), std::move(entry));
 		shader->has_cached_pso.store(true, std::memory_order_release);
 	}
@@ -7597,6 +7692,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 					shader->cached_unspecialized_pso = hit_state;
 					dropped_kernel = std::move(shader->kernel);
 				}
+			} else if (!archive_fail_on_miss && failed_compute_pso_keys.has(cache_key)) {
+				failed_compute_pso_cache_hits.fetch_add(1, std::memory_order_relaxed);
+				return PipelineID();
 			}
 		}
 		if (hit_state) {
@@ -7634,7 +7732,12 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 	os_signpost_event_emit(LOG_DRIVER, OS_SIGNPOST_ID_EXCLUSIVE, "create_pipeline");
 
 	Result<NS::SharedPtr<MTL::Function>> function_or_err = _create_function(local_kernel.get(), MTLSTR("main0"), p_specialization_constants);
-	ERR_FAIL_COND_V(std::holds_alternative<Error>(function_or_err), PipelineID());
+	if (std::holds_alternative<Error>(function_or_err)) {
+		if (can_cache && !archive_fail_on_miss) {
+			_record_failed_compute_pso(cache_key);
+		}
+		return PipelineID();
+	}
 	NS::SharedPtr<MTL::Function> function = std::get<NS::SharedPtr<MTL::Function>>(function_or_err);
 
 	NS::SharedPtr<MTL::ComputePipelineDescriptor> desc = NS::TransferPtr(MTL::ComputePipelineDescriptor::alloc()->init());
@@ -7782,8 +7885,19 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 		}
 		state = NS::TransferPtr(device->newComputePipelineState(desc.get(), options, nullptr, &error));
 	}
-	ERR_FAIL_COND_V_MSG(error != nullptr, PipelineID(), String("error creating pipeline: ") + error->localizedDescription()->utf8String());
-	ERR_FAIL_COND_V_MSG(!state, PipelineID(), "Failed to create compute pipeline state");
+	if (error != nullptr || !state) {
+		if (can_cache && !archive_fail_on_miss) {
+			_record_failed_compute_pso(cache_key);
+		}
+		const char *sname = shader->name.length() > 0 ? shader->name.get_data() : "<unnamed>";
+		if (error != nullptr) {
+			const char *err_desc = (error->localizedDescription() != nullptr && error->localizedDescription()->utf8String() != nullptr)
+					? error->localizedDescription()->utf8String()
+					: "unknown error";
+			ERR_FAIL_V_MSG(PipelineID(), vformat("error creating compute pipeline for shader '%s': %s", String::utf8(sname), String::utf8(err_desc)));
+		}
+		ERR_FAIL_V_MSG(PipelineID(), vformat("Failed to create compute pipeline state for shader '%s'", String::utf8(sname)));
+	}
 #ifdef __APPLE__
 	apple_cold_pso_relief_guard.compiled_cold = !(already_in_compute_archive || compute_arc_probed_hit);
 #endif
@@ -7829,6 +7943,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 			if (inserted_new) {
 				key_copy = cache_key;
 			}
+			_erase_failed_compute_pso_locked(cache_key);
 			compute_pso_cache.insert(std::move(cache_key), std::move(entry));
 			if (inserted_new) {
 				compute_pso_keys_by_library[key_copy.library_key].push_back(std::move(key_copy));
@@ -8790,12 +8905,15 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 			NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 			render_pso_cache.clear();
 			compute_pso_cache.clear();
+			failed_render_pso_keys.clear();
+			failed_compute_pso_keys.clear();
 			scatter_copy_pipeline_raw.store(nullptr, std::memory_order_release);
 			scatter_copy_pipeline.reset();
 			status_gather_reduce_pipeline_raw.store(nullptr, std::memory_order_release);
 			status_gather_reduce_pipeline.reset();
 		}
 		compute_pso_keys_by_library.clear();
+		failed_compute_pso_keys_by_library.clear();
 		compute_shader_owners_by_library.clear();
 	}
 	_sweep_warm_lazy_libraries(0, true);
@@ -9232,3 +9350,162 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 const RenderingShaderContainerFormat &RenderingDeviceDriverMetal::get_shader_container_format() const {
 	return *shader_container_format;
 }
+
+#ifdef TESTS_ENABLED
+bool RenderingDeviceDriverMetal::test_failed_pso_negative_cache_and_library_errors(String &r_error) {
+	RenderingContextDriverMetal context;
+	if (context.initialize() != OK) {
+		// Headless/no-GPU environments without a Metal device cannot run Metal driver tests.
+		return true;
+	}
+	RenderingDeviceDriver *base_driver = context.driver_create();
+	if (base_driver == nullptr) {
+		r_error = "Failed to create RenderingDeviceDriverMetal";
+		return false;
+	}
+	DEFER([&]() {
+		context.driver_free(base_driver);
+	});
+	RenderingDeviceDriverMetal *driver = static_cast<RenderingDeviceDriverMetal *>(base_driver);
+	if (driver->initialize(0, 2) != OK) {
+		r_error = "Failed to initialize RenderingDeviceDriverMetal";
+		return false;
+	}
+
+	// 1. Render PSO negative cache: record, lookup, bounded cap, and eviction.
+	RenderPipelineCacheKey rkey_a;
+	rkey_a.shader_id = 0x1001;
+	rkey_a.vertex_format_id = 0x2001;
+	rkey_a.cached_hash = 0xA1A1A1A1u;
+	RenderPipelineCacheKey rkey_b;
+	rkey_b.shader_id = 0x1002;
+	rkey_b.vertex_format_id = 0x2002;
+	rkey_b.cached_hash = 0xB2B2B2B2u;
+
+	driver->_record_failed_render_pso(rkey_a);
+	driver->_record_failed_render_pso(rkey_b);
+	{
+		MutexLock lock(driver->pipeline_state_cache_mutex);
+		if (!driver->failed_render_pso_keys.has(rkey_a) || !driver->failed_render_pso_keys.has(rkey_b)) {
+			r_error = "failed_render_pso_keys missing recorded keys";
+			return false;
+		}
+	}
+
+	// Bounded cap prevents unbounded growth beyond MAX_FAILED_PSO_CACHE_ENTRIES.
+	for (uint32_t i = 0; i < MAX_FAILED_PSO_CACHE_ENTRIES + 8; ++i) {
+		RenderPipelineCacheKey k;
+		k.shader_id = 0x10000ull + i;
+		k.cached_hash = hash_fmix32(i + 1u);
+		driver->_record_failed_render_pso(k);
+	}
+	{
+		MutexLock lock(driver->pipeline_state_cache_mutex);
+		if (driver->failed_render_pso_keys.size() > MAX_FAILED_PSO_CACHE_ENTRIES) {
+			r_error = "failed_render_pso_keys exceeded MAX_FAILED_PSO_CACHE_ENTRIES";
+			return false;
+		}
+		driver->failed_render_pso_keys.clear();
+	}
+
+	// 2. Compute PSO negative cache: record, library-scoped eviction, erase-on-success, and bounded cap.
+	SHA256Digest lib_digest = {};
+	lib_digest.data[0] = 0x42;
+	ComputePipelineCacheKey ckey;
+	ckey.library_key = lib_digest;
+	ckey.cached_hash = 0xC3C3C3C3u;
+	driver->_record_failed_compute_pso(ckey);
+	{
+		MutexLock lock(driver->pipeline_state_cache_mutex);
+		if (!driver->failed_compute_pso_keys.has(ckey) || !driver->failed_compute_pso_keys_by_library.has(lib_digest)) {
+			r_error = "failed_compute_pso_keys missing recorded key";
+			return false;
+		}
+	}
+	driver->evict_compute_pso_for_library(lib_digest);
+	{
+		MutexLock lock(driver->pipeline_state_cache_mutex);
+		if (driver->failed_compute_pso_keys.has(ckey) || driver->failed_compute_pso_keys_by_library.has(lib_digest)) {
+			r_error = "evict_compute_pso_for_library failed to clear negative cache entries";
+			return false;
+		}
+	}
+	driver->_record_failed_compute_pso(ckey);
+	{
+		MutexLock lock(driver->pipeline_state_cache_mutex);
+		driver->_erase_failed_compute_pso_locked(ckey);
+		if (driver->failed_compute_pso_keys.has(ckey) || driver->failed_compute_pso_keys_by_library.has(lib_digest)) {
+			r_error = "_erase_failed_compute_pso_locked failed to clear entry";
+			return false;
+		}
+	}
+	for (uint32_t i = 0; i < MAX_FAILED_PSO_CACHE_ENTRIES + 8; ++i) {
+		ComputePipelineCacheKey k;
+		k.library_key.data[0] = static_cast<uint8_t>(i & 0xFFu);
+		k.library_key.data[1] = static_cast<uint8_t>((i >> 8) & 0xFFu);
+		k.cached_hash = hash_fmix32(0x50000u + i);
+		driver->_record_failed_compute_pso(k);
+	}
+	{
+		MutexLock lock(driver->pipeline_state_cache_mutex);
+		if (driver->failed_compute_pso_keys.size() > MAX_FAILED_PSO_CACHE_ENTRIES) {
+			r_error = "failed_compute_pso_keys exceeded MAX_FAILED_PSO_CACHE_ENTRIES";
+			return false;
+		}
+		driver->failed_compute_pso_keys.clear();
+		driver->failed_compute_pso_keys_by_library.clear();
+	}
+
+	// 3. MDLazyLibrary debug metadata and real Metal compile failure reporting without retry.
+	{
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		SHA256Digest broken_key = {};
+		broken_key.data[0] = 0x99;
+		ShaderCacheEntry *entry = memnew(ShaderCacheEntry(*driver, broken_key));
+		entry->name = CharString("TestBrokenMetalShader");
+		entry->stage = RDC::SHADER_STAGE_COMPUTE;
+		{
+			MutexLock lock(driver->_shader_cache_lock);
+			driver->_shader_cache.insert(broken_key, entry);
+		}
+		NS::SharedPtr<MTL::CompileOptions> opts = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
+		NS::SharedPtr<NS::String> broken_msl = NS::TransferPtr(NS::String::alloc()->init(
+				"kernel void main0( { syntax error intentional", NS::UTF8StringEncoding));
+		std::shared_ptr<MDLibrary> lib = MDLibrary::create(entry, driver->device, broken_msl.get(), opts.get(), ShaderLoadStrategy::LAZY);
+
+		if (String::utf8(lib->get_debug_name()) != "TestBrokenMetalShader") {
+			r_error = "MDLibrary::get_debug_name() did not return expected shader name";
+			return false;
+		}
+		if (lib->get_debug_stage() != RDC::SHADER_STAGE_COMPUTE) {
+			r_error = "MDLibrary::get_debug_stage() did not return SHADER_STAGE_COMPUTE";
+			return false;
+		}
+		NS::SharedPtr<MTL::Library> first = lib->acquire_library();
+		if (first) {
+			r_error = "Invalid MSL unexpectedly compiled into a valid MTL::Library";
+			return false;
+		}
+		if (lib->get_error() == nullptr || lib->get_error()->localizedDescription() == nullptr) {
+			r_error = "Failed MDLazyLibrary did not retain NS::Error diagnostic";
+			return false;
+		}
+		if (lib->get_load_count() != 0u) {
+			r_error = "Failed MDLazyLibrary incremented load count";
+			return false;
+		}
+		// Second acquire must stay failed without crashing or incrementing load count.
+		NS::SharedPtr<MTL::Library> second = lib->acquire_library();
+		if (second || lib->get_load_count() != 0u) {
+			r_error = "Second acquire on failed MDLazyLibrary behaved unexpectedly";
+			return false;
+		}
+	}
+
+	return true;
+}
+
+bool metal_test_failed_pso_negative_cache_and_library_errors(String &r_error) {
+	return RenderingDeviceDriverMetal::test_failed_pso_negative_cache_and_library_errors(r_error);
+}
+#endif
