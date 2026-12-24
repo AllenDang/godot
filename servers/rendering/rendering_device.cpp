@@ -18915,49 +18915,73 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	bool project_pipeline_cache_enable = GLOBAL_GET("rendering/rendering_device/pipeline_cache/enable");
 	if (is_main_instance && project_pipeline_cache_enable) {
 		// Only the instance that is not a local device and is also the singleton is allowed to manage a pipeline cache.
-		String cache_base_dir = "user://vulkan";
-		if (OS::get_singleton()->has_environment("ANGE_SHADER_CACHE_DIR")) {
-			String env_dir = OS::get_singleton()->get_environment("ANGE_SHADER_CACHE_DIR").strip_edges();
-			if (!env_dir.is_empty()) {
-				cache_base_dir = env_dir.path_join("vulkan");
-			}
-		}
-		String uuid_suffix;
-		const String cache_uuid = driver->get_pipeline_cache_uuid();
-		if (!cache_uuid.is_empty()) {
-			uuid_suffix = "." + String::num_uint64(cache_uuid.hash64(), 16);
-		}
-		pipeline_cache_file_path = vformat("%s/pipelines.%s.%s%s",
-				cache_base_dir,
-				OS::get_singleton()->get_current_rendering_method(),
-				device.name.validate_filename().replace_char(' ', '_').to_lower(),
-				uuid_suffix);
-		if (Engine::get_singleton()->is_editor_hint()) {
-			pipeline_cache_file_path += ".editor";
-		}
-		pipeline_cache_file_path += ".cache";
-
-		// Prune stale driver-OTA pipeline cache files (`pipelines.*.cache`) in
-		// the same cache directory that no longer match the active GPU/driver UUID.
-		if (!uuid_suffix.is_empty()) {
-			const String active_name = pipeline_cache_file_path.get_file();
-			Ref<DirAccess> cache_dir = DirAccess::open(cache_base_dir);
-			if (cache_dir.is_valid()) {
-				cache_dir->list_dir_begin();
-				String fname = cache_dir->get_next();
-				while (!fname.is_empty()) {
-					if (!cache_dir->current_is_dir() && fname != active_name &&
-							fname.begins_with("pipelines.") && fname.ends_with(".cache")) {
-						cache_dir->remove(fname);
-					}
-					fname = cache_dir->get_next();
+		const bool is_vulkan_driver = driver->get_api_name() == "Vulkan";
+		Vector<uint8_t> cache_data;
+		if (is_vulkan_driver) {
+			String cache_base_dir;
+			if (OS::get_singleton()->has_environment("ANGE_SHADER_CACHE_DIR")) {
+				String env_dir = OS::get_singleton()->get_environment("ANGE_SHADER_CACHE_DIR").strip_edges();
+				if (!env_dir.is_empty()) {
+					cache_base_dir = env_dir.path_join("vulkan");
 				}
-				cache_dir->list_dir_end();
 			}
+			if (cache_base_dir.is_empty()) {
+#if defined(ANDROID_ENABLED)
+				String os_cache_path = OS::get_singleton()->get_cache_path();
+				cache_base_dir = os_cache_path.is_empty() ? String("user://vulkan") : os_cache_path.path_join("vulkan");
+#else
+				cache_base_dir = "user://vulkan";
+#endif
+			}
+			String uuid_suffix;
+			const String cache_uuid = driver->get_pipeline_cache_uuid();
+			if (!cache_uuid.is_empty()) {
+				uuid_suffix = "." + String::num_uint64(cache_uuid.hash64(), 16);
+			}
+			pipeline_cache_file_path = vformat("%s/pipelines.%s.%s%s",
+					cache_base_dir,
+					OS::get_singleton()->get_current_rendering_method(),
+					device.name.validate_filename().replace_char(' ', '_').to_lower(),
+					uuid_suffix);
+			if (Engine::get_singleton()->is_editor_hint()) {
+				pipeline_cache_file_path += ".editor";
+			}
+			pipeline_cache_file_path += ".cache";
+
+			// Prune orphaned `.tmp.*` files and stale driver-OTA pipeline cache files
+			// (`pipelines.*.cache`) in the same cache directory that no longer match
+			// the active GPU/driver UUID.
+			{
+				const String active_name = pipeline_cache_file_path.get_file();
+				Ref<DirAccess> cache_dir = DirAccess::open(cache_base_dir);
+				if (cache_dir.is_valid()) {
+					cache_dir->list_dir_begin();
+					String fname = cache_dir->get_next();
+					while (!fname.is_empty()) {
+						if (!cache_dir->current_is_dir()) {
+							const bool is_orphan_tmp = fname.contains(".tmp.") || fname.ends_with(".tmp");
+							const bool is_stale_ota = !uuid_suffix.is_empty() && fname != active_name &&
+									fname.begins_with("pipelines.") && fname.ends_with(".cache");
+							if (is_orphan_tmp || is_stale_ota) {
+								cache_dir->remove(fname);
+							}
+						}
+						fname = cache_dir->get_next();
+					}
+					cache_dir->list_dir_end();
+				}
+			}
+
+			cache_data = _load_pipeline_cache();
+		} else {
+			pipeline_cache_file_path = String();
 		}
 
-		Vector<uint8_t> cache_data = _load_pipeline_cache();
 		pipeline_cache_enabled = driver->pipeline_cache_create(cache_data);
+		if (is_vulkan_driver && !cache_data.is_empty() && driver->pipeline_cache_take_load_rejected()) {
+			WARN_PRINT(vformat("Removing rejected/corrupt pipeline cache file '%s'.", pipeline_cache_file_path));
+			DirAccess::remove_absolute(pipeline_cache_file_path);
+		}
 		if (pipeline_cache_enabled) {
 			pipeline_cache_size = driver->pipeline_cache_query_size();
 			print_verbose(vformat("Startup PSO cache (%.1f MiB)", pipeline_cache_size / (1024.0f * 1024.0f)));
@@ -18971,11 +18995,25 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 }
 
 Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
+	if (pipeline_cache_file_path.is_empty()) {
+		return Vector<uint8_t>();
+	}
 	DirAccess::make_dir_recursive_absolute(pipeline_cache_file_path.get_base_dir());
 
 	if (FileAccess::exists(pipeline_cache_file_path)) {
+		constexpr uint64_t PIPELINE_CACHE_MAX_BYTES = 128ull * 1024ull * 1024ull;
+		const int64_t fsize = FileAccess::get_size(pipeline_cache_file_path);
+		if (fsize <= 0 || static_cast<uint64_t>(fsize) > PIPELINE_CACHE_MAX_BYTES) {
+			WARN_PRINT(vformat("Removing invalid or oversized pipeline cache '%s' (%s bytes).", pipeline_cache_file_path, fsize));
+			DirAccess::remove_absolute(pipeline_cache_file_path);
+			return Vector<uint8_t>();
+		}
 		Error file_error;
 		Vector<uint8_t> file_data = FileAccess::get_file_as_bytes(pipeline_cache_file_path, &file_error);
+		if (file_error != OK || file_data.is_empty()) {
+			DirAccess::remove_absolute(pipeline_cache_file_path);
+			return Vector<uint8_t>();
+		}
 		return file_data;
 	} else {
 		return Vector<uint8_t>();
@@ -19110,6 +19148,49 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 	}
 }
 
+void RenderingDevice::flush_and_stall_for_background() {
+	ERR_RENDER_THREAD_GUARD();
+	_THREAD_SAFE_METHOD_
+	if (driver == nullptr || frames.is_empty() || uint32_t(frame) >= frames.size() ||
+			frame_issue_error != OK || frame_wait_draining ||
+			native_disposal_active || draw_list.active || compute_list.active || raytracing_list.active) {
+		return;
+	}
+	if (_stall_for_previous_frames() != OK) {
+		return;
+	}
+	if (!frames[frame].primary_command_buffer_begun) {
+		return;
+	}
+	if (_end_frame() != OK) {
+		return;
+	}
+	if (_execute_frame(false) != OK) {
+		return;
+	}
+	if (_stall_for_frame(frame) != OK) {
+		return;
+	}
+	(void)_begin_frame();
+}
+
+void RenderingDevice::wait_pipeline_cache_pending_tasks() {
+	WorkerThreadPool::TaskID task_to_wait = WorkerThreadPool::INVALID_TASK_ID;
+	{
+		MutexLock lock(_thread_safe_);
+		task_to_wait = pipeline_cache_save_task;
+		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
+	}
+	if (task_to_wait != WorkerThreadPool::INVALID_TASK_ID) {
+		if (WorkerThreadPool *pool = WorkerThreadPool::get_singleton()) {
+			pool->wait_for_task_completion(task_to_wait);
+		}
+	}
+	if (driver != nullptr) {
+		driver->pipeline_cache_wait_pending_tasks();
+	}
+}
+
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
 
@@ -19118,7 +19199,13 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	// _thread_safe_ across potentially long driver cache serialization.
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
 
-	if (cache_blob.is_empty()) {
+	if (cache_blob.is_empty() || self->pipeline_cache_file_path.is_empty()) {
+		return;
+	}
+	constexpr uint64_t PIPELINE_CACHE_MAX_BYTES = 128ull * 1024ull * 1024ull;
+	if (static_cast<uint64_t>(cache_blob.size()) > PIPELINE_CACHE_MAX_BYTES) {
+		WARN_PRINT(vformat("Refusing to save oversized PSO cache (%.1f MiB > 128 MiB); removing existing cache file.", cache_blob.size() / (1024.0f * 1024.0f)));
+		DirAccess::remove_absolute(self->pipeline_cache_file_path);
 		return;
 	}
 	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));

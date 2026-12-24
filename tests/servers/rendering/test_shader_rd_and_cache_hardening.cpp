@@ -1,0 +1,594 @@
+/**************************************************************************/
+/*  test_shader_rd_and_cache_hardening.cpp                                */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "tests/test_macros.h"
+
+TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
+
+#ifdef RD_ENABLED
+
+#include "core/io/dir_access.h"
+#include "core/io/file_access.h"
+#include "servers/rendering/renderer_rd/deferred_shader_warmup.h"
+#include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
+#include "servers/rendering/renderer_rd/effects/particles_external_guard_indexed144.h"
+#include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
+#include "servers/rendering/renderer_rd/shader_rd.h"
+#include "tests/test_utils.h"
+
+#include <zlib.h>
+
+#include <cstring>
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#elif defined(UNIX_ENABLED)
+#include <sys/time.h>
+#elif defined(WINDOWS_ENABLED)
+#include <sys/utime.h>
+#endif
+
+#ifdef METAL_ENABLED
+#include "core/os/os.h"
+#include "core/version.h"
+
+extern String metal_compute_pipeline_cache_fingerprint(const String &p_device_name, uint32_t p_api_major, uint32_t p_api_minor);
+#endif
+
+namespace TestShaderRDAndCacheHardening {
+
+static PackedByteArray build_v5_shader_cache_bytes(const LocalVector<int> &p_variants, const Vector<Vector<uint8_t>> &p_variant_data) {
+	uint32_t variant_count = p_variants.size();
+	int64_t total_size = 4 + sizeof(uint32_t) * 2;
+	for (uint32_t i = 0; i < variant_count; ++i) {
+		total_size += sizeof(uint32_t) + p_variant_data[p_variants[i]].size();
+	}
+	PackedByteArray bytes;
+	bytes.resize(total_size);
+	uint8_t *ptr = bytes.ptrw();
+	memcpy(ptr, "GDSC", 4);
+	ptr += 4;
+	const uint32_t version = 5;
+	memcpy(ptr, &version, sizeof(uint32_t));
+	ptr += sizeof(uint32_t);
+	memcpy(ptr, &variant_count, sizeof(uint32_t));
+	ptr += sizeof(uint32_t);
+	for (uint32_t i = 0; i < variant_count; ++i) {
+		const Vector<uint8_t> &vd = p_variant_data[p_variants[i]];
+		const uint32_t vsize = static_cast<uint32_t>(vd.size());
+		memcpy(ptr, &vsize, sizeof(uint32_t));
+		ptr += sizeof(uint32_t);
+		if (vsize > 0) {
+			memcpy(ptr, vd.ptr(), vsize);
+			ptr += vsize;
+		}
+	}
+	return bytes;
+}
+
+TEST_CASE("[ShaderRD] v6 CRC32 round-trip, corruption rejection, v5 AOT compat, and variant_size OOM guard") {
+	LocalVector<int> group_variants;
+	group_variants.push_back(0);
+	group_variants.push_back(1);
+
+	Vector<bool> variants_enabled;
+	variants_enabled.push_back(true);
+	variants_enabled.push_back(true);
+
+	Vector<Vector<uint8_t>> src_data;
+	src_data.resize(2);
+	src_data.write[0] = { 0x03, 0x02, 0x23, 0x07, 0x11, 0x22, 0x33, 0x44 };
+	src_data.write[1] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x55, 0x66 };
+
+	// 1. Valid v6 round-trip.
+	PackedByteArray v6 = ShaderRD::save_shader_cache_bytes(group_variants, src_data);
+	REQUIRE(v6.size() > 16);
+	uint32_t written_version = 0;
+	memcpy(&written_version, v6.ptr() + 4, sizeof(uint32_t));
+	CHECK_EQ(written_version, 6u);
+
+	Vector<Vector<uint8_t>> dst_data;
+	dst_data.resize(2);
+	bool corrupt = false;
+	CHECK(ShaderRD::load_shader_cache_bytes(v6, group_variants, variants_enabled, false, dst_data, corrupt));
+	CHECK_FALSE(corrupt);
+	CHECK_EQ(dst_data[0], src_data[0]);
+	CHECK_EQ(dst_data[1], src_data[1]);
+
+	// 2. Bit-flip in v6 fails CRC32 check and marks corrupt without modifying dst_data.
+	PackedByteArray flipped_v6 = v6;
+	flipped_v6.write[16] ^= 0xFF;
+	Vector<Vector<uint8_t>> untouched_data;
+	untouched_data.resize(2);
+	corrupt = false;
+	CHECK_FALSE(ShaderRD::load_shader_cache_bytes(flipped_v6, group_variants, variants_enabled, false, untouched_data, corrupt));
+	CHECK(corrupt);
+	CHECK(untouched_data[0].is_empty());
+	CHECK(untouched_data[1].is_empty());
+
+	// 3. Corrupt v6 with huge variant_size = 0x7FFFFFFF (even with matching CRC32) must be rejected without huge allocation.
+	PackedByteArray oom_v6;
+	oom_v6.resize(4 + 4 + 4 + 4 + 4);
+	uint8_t *p6 = oom_v6.ptrw();
+	memcpy(p6, "GDSC", 4);
+	const uint32_t ver6 = 6u;
+	const uint32_t vcnt1 = 1u;
+	const uint32_t huge_size = 0x7FFFFFFFu;
+	memcpy(p6 + 4, &ver6, 4);
+	memcpy(p6 + 8, &vcnt1, 4);
+	memcpy(p6 + 12, &huge_size, 4);
+	const uint32_t valid_crc = static_cast<uint32_t>(crc32(0, p6, 16));
+	memcpy(p6 + 16, &valid_crc, 4);
+
+	LocalVector<int> single_variant;
+	single_variant.push_back(0);
+	Vector<bool> single_enabled;
+	single_enabled.push_back(true);
+	Vector<Vector<uint8_t>> single_out;
+	single_out.resize(1);
+	corrupt = false;
+	CHECK_FALSE(ShaderRD::load_shader_cache_bytes(oom_v6, single_variant, single_enabled, false, single_out, corrupt));
+	CHECK(corrupt);
+	CHECK(single_out[0].is_empty());
+
+	// 4. Readonly AOT v5 loads when p_allow_v5 == true, and is rejected when p_allow_v5 == false.
+	PackedByteArray v5 = build_v5_shader_cache_bytes(group_variants, src_data);
+	Vector<Vector<uint8_t>> v5_out;
+	v5_out.resize(2);
+	corrupt = false;
+	CHECK(ShaderRD::load_shader_cache_bytes(v5, group_variants, variants_enabled, true, v5_out, corrupt));
+	CHECK_FALSE(corrupt);
+	CHECK_EQ(v5_out[0], src_data[0]);
+	CHECK_EQ(v5_out[1], src_data[1]);
+
+	Vector<Vector<uint8_t>> v5_user_out;
+	v5_user_out.resize(2);
+	corrupt = false;
+	CHECK_FALSE(ShaderRD::load_shader_cache_bytes(v5, group_variants, variants_enabled, false, v5_user_out, corrupt));
+	CHECK(corrupt);
+
+	// 5. Corrupt AOT v5 with huge variant_size = 0x7FFFFFFF must be rejected without allocation.
+	PackedByteArray oom_v5;
+	oom_v5.resize(4 + 4 + 4 + 4);
+	uint8_t *p5 = oom_v5.ptrw();
+	memcpy(p5, "GDSC", 4);
+	const uint32_t ver5 = 5u;
+	memcpy(p5 + 4, &ver5, 4);
+	memcpy(p5 + 8, &vcnt1, 4);
+	memcpy(p5 + 12, &huge_size, 4);
+	corrupt = false;
+	CHECK_FALSE(ShaderRD::load_shader_cache_bytes(oom_v5, single_variant, single_enabled, true, single_out, corrupt));
+	CHECK(corrupt);
+	CHECK(single_out[0].is_empty());
+}
+
+TEST_CASE("[ShaderRD] Atomic write, orphan tmp cleanup, and LRU soft cap pruning") {
+	const String root = TestUtils::get_temp_path("shader_rd_cache_hardening_test");
+	DirAccess::make_dir_recursive_absolute(root);
+
+	const String sub = root.path_join("TestShader/group_a");
+	const String empty_sub = root.path_join("TestShader/empty_group");
+	const String file_old = sub.path_join("old.metal.cache");
+	const String file_new = sub.path_join("new.metal.cache");
+	const String fresh_tmp = sub.path_join("inflight.metal.cache.tmp.123.1");
+	const String stale_tmp = sub.path_join("stale.metal.cache.tmp.999.1");
+
+	PackedByteArray payload_a;
+	payload_a.resize(600);
+	memset(payload_a.ptrw(), 0xAA, 600);
+	PackedByteArray payload_b;
+	payload_b.resize(600);
+	memset(payload_b.ptrw(), 0xBB, 600);
+
+	CHECK(ShaderRD::save_shader_cache_file_atomic(file_old, payload_a));
+	CHECK(ShaderRD::save_shader_cache_file_atomic(file_new, payload_b));
+	DirAccess::make_dir_recursive_absolute(empty_sub);
+	{
+		Ref<FileAccess> tf = FileAccess::open(fresh_tmp, FileAccess::WRITE);
+		REQUIRE(tf.is_valid());
+		tf->store_8(0x44);
+	}
+	{
+		Ref<FileAccess> tf = FileAccess::open(stale_tmp, FileAccess::WRITE);
+		REQUIRE(tf.is_valid());
+		tf->store_8(0x55);
+	}
+
+#if defined(UNIX_ENABLED) || defined(__APPLE__)
+	// Backdate file_old and stale_tmp so LRU and orphan age checks are deterministic.
+	struct timeval old_times[2];
+	old_times[0].tv_sec = 1700000000;
+	old_times[0].tv_usec = 0;
+	old_times[1].tv_sec = 1700000000;
+	old_times[1].tv_usec = 0;
+	CharString old_utf8 = file_old.utf8();
+	CHECK_EQ(::utimes(old_utf8.get_data(), old_times), 0);
+	CharString stale_tmp_utf8 = stale_tmp.utf8();
+	CHECK_EQ(::utimes(stale_tmp_utf8.get_data(), old_times), 0);
+#elif defined(WINDOWS_ENABLED)
+	// Backdate file_old and stale_tmp on Windows so LRU and orphan age checks are deterministic.
+	struct __utimbuf64 old_times;
+	old_times.actime = 1700000000;
+	old_times.modtime = 1700000000;
+	Char16String old_utf16 = file_old.utf16();
+	CHECK_EQ(::_wutime64(reinterpret_cast<const wchar_t *>(old_utf16.get_data()), &old_times), 0);
+	Char16String stale_tmp_utf16 = stale_tmp.utf16();
+	CHECK_EQ(::_wutime64(reinterpret_cast<const wchar_t *>(stale_tmp_utf16.get_data()), &old_times), 0);
+#endif
+
+	// Runtime prune (p_startup_cleanup = false): preserves freshly-written .tmp.* and empty dirs,
+	// while removing stale (>60s) orphan .tmp.* files.
+	ShaderRD::prune_shader_cache_dir(root, 4096u, false);
+	CHECK(FileAccess::exists(fresh_tmp));
+	CHECK(DirAccess::dir_exists_absolute(empty_sub));
+#if defined(UNIX_ENABLED) || defined(__APPLE__) || defined(WINDOWS_ENABLED)
+	CHECK_FALSE(FileAccess::exists(stale_tmp));
+#endif
+
+	// Startup prune (p_startup_cleanup = true) with 800-byte cap: removes remaining .tmp.* and
+	// empty dirs, and evicts older cache file while keeping newer file intact.
+	ShaderRD::prune_shader_cache_dir(root, 800u, true);
+	CHECK_FALSE(FileAccess::exists(fresh_tmp));
+	CHECK_FALSE(FileAccess::exists(stale_tmp));
+	CHECK_FALSE(DirAccess::dir_exists_absolute(empty_sub));
+	CHECK_FALSE(FileAccess::exists(file_old));
+	CHECK(FileAccess::exists(file_new));
+
+	// Cleanup temp dir.
+	DirAccess::remove_absolute(file_new);
+	DirAccess::remove_absolute(sub);
+	DirAccess::remove_absolute(root.path_join("TestShader"));
+	DirAccess::remove_absolute(root);
+}
+
+TEST_CASE("[ForwardMobile] External warmup packed HDR format selection and 64x64 auxiliary SubViewport filter") {
+	using RendererSceneRenderImplementation::RenderForwardMobile;
+
+	// Pre-first-draw color format must select B10G11R11 when !use_hdr && supports_packed_hdr.
+	CHECK_EQ(
+			RenderForwardMobile::_select_external_warmup_color_format(false, true, RenderingDevice::DATA_FORMAT_A2B10G10R10_UNORM_PACK32),
+			RenderingDevice::DATA_FORMAT_B10G11R11_UFLOAT_PACK32);
+	// Falls back to preferred format when packed HDR is unsupported.
+	CHECK_EQ(
+			RenderForwardMobile::_select_external_warmup_color_format(false, false, RenderingDevice::DATA_FORMAT_A2B10G10R10_UNORM_PACK32),
+			RenderingDevice::DATA_FORMAT_A2B10G10R10_UNORM_PACK32);
+	// Selects R16G16B16A16_SFLOAT when HDR render target is active.
+	CHECK_EQ(
+			RenderForwardMobile::_select_external_warmup_color_format(true, true, RenderingDevice::DATA_FORMAT_A2B10G10R10_UNORM_PACK32),
+			RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT);
+
+	// Auxiliary <= 64x64 warmup SubViewports must be filtered out from overwriting last_external_*_fb_format.
+	CHECK(RenderForwardMobile::_is_auxiliary_warmup_viewport_size(Size2i(2, 2)));
+	CHECK(RenderForwardMobile::_is_auxiliary_warmup_viewport_size(Size2i(16, 16)));
+	CHECK(RenderForwardMobile::_is_auxiliary_warmup_viewport_size(Size2i(64, 64)));
+	CHECK_FALSE(RenderForwardMobile::_is_auxiliary_warmup_viewport_size(Size2i(65, 64)));
+	CHECK_FALSE(RenderForwardMobile::_is_auxiliary_warmup_viewport_size(Size2i(64, 65)));
+	CHECK_FALSE(RenderForwardMobile::_is_auxiliary_warmup_viewport_size(Size2i(1280, 720)));
+}
+
+#ifdef METAL_ENABLED
+TEST_CASE("[Metal] Pipeline cache fingerprint excludes Mach-O LC_UUID and stays deterministic") {
+	const String dev_name = "Apple M3 Test GPU";
+	const uint32_t api_major = 3;
+	const uint32_t api_minor = 2;
+
+	const String fp1 = metal_compute_pipeline_cache_fingerprint(dev_name, api_major, api_minor);
+	const String fp2 = metal_compute_pipeline_cache_fingerprint(dev_name, api_major, api_minor);
+	CHECK_EQ(fp1, fp2);
+	CHECK(fp1.begins_with("b"));
+	CHECK_EQ(fp1.length(), 17);
+
+	// Different device name or API version produces a distinct fingerprint.
+	CHECK_NE(fp1, metal_compute_pipeline_cache_fingerprint("Apple M4 Test GPU", api_major, api_minor));
+	CHECK_NE(fp1, metal_compute_pipeline_cache_fingerprint(dev_name, api_major, api_minor + 1));
+
+	// Independently compute expected FNV-1a over {GODOT_VERSION_FULL_BUILD, dev_name, api_ver, kern.osversion}
+	// WITHOUT LC_UUID to prove Mach-O LC_UUID is not mixed into the fingerprint.
+	if (OS::get_singleton()->get_environment("ANGE_METAL_CACHE_FINGERPRINT").strip_edges().is_empty()) {
+		uint64_t expected_hash = 14695981039346656037ull;
+		auto mix_bytes = [&expected_hash](const uint8_t *p_data, size_t p_len) {
+			for (size_t i = 0; i < p_len; ++i) {
+				expected_hash ^= static_cast<uint64_t>(p_data[i]);
+				expected_hash *= 1099511628211ull;
+			}
+		};
+		const char *build_str = GODOT_VERSION_FULL_BUILD;
+		if (build_str != nullptr) {
+			mix_bytes(reinterpret_cast<const uint8_t *>(build_str), strlen(build_str));
+		}
+		CharString dev_utf8 = dev_name.utf8();
+		mix_bytes(reinterpret_cast<const uint8_t *>(dev_utf8.get_data()), static_cast<size_t>(dev_utf8.length()));
+		const uint32_t api_ver[2] = { api_major, api_minor };
+		mix_bytes(reinterpret_cast<const uint8_t *>(api_ver), sizeof(api_ver));
+#ifdef __APPLE__
+		char os_build[64] = {};
+		size_t os_build_len = sizeof(os_build) - 1;
+		if (sysctlbyname("kern.osversion", os_build, &os_build_len, nullptr, 0) == 0 && os_build_len > 0) {
+			mix_bytes(reinterpret_cast<const uint8_t *>(os_build), os_build_len);
+		}
+#endif
+		char expected_buf[20];
+		snprintf(expected_buf, sizeof(expected_buf), "b%016llx", static_cast<unsigned long long>(expected_hash));
+		CHECK_EQ(fp1, String::utf8(expected_buf));
+	}
+}
+#endif // METAL_ENABLED
+
+TEST_CASE("[DeferredShaderWarmup] 5-frame startup defer, high-priority bypass, strict serial execution, pause/resume, and cancel/shutdown safety") {
+	using RendererRD::DeferredShaderWarmup;
+
+	struct MockTask {
+		uint32_t total_groups = 0;
+		uint32_t completed_groups = 0;
+		bool group_in_flight = false;
+		bool bg_idle = true;
+		uint32_t step_calls = 0;
+		uint32_t cancel_calls = 0;
+		MockTask *peer = nullptr;
+		bool saw_peer_concurrent = false;
+
+		static DeferredShaderWarmup::StepResult step_cb(void *p_ud, bool p_paused) {
+			MockTask *self = static_cast<MockTask *>(p_ud);
+			++self->step_calls;
+			if (self->peer && self->peer->group_in_flight) {
+				self->saw_peer_concurrent = true;
+			}
+			if (self->completed_groups >= self->total_groups) {
+				return DeferredShaderWarmup::StepResult::DONE;
+			}
+			if (self->group_in_flight) {
+				// Finish current group on second step.
+				self->group_in_flight = false;
+				self->bg_idle = true;
+				++self->completed_groups;
+				if (self->completed_groups >= self->total_groups) {
+					return DeferredShaderWarmup::StepResult::DONE;
+				}
+				if (p_paused) {
+					return DeferredShaderWarmup::StepResult::IDLE;
+				}
+				// Kick next group immediately when unpaused.
+				self->group_in_flight = true;
+				self->bg_idle = false;
+				return DeferredShaderWarmup::StepResult::IN_PROGRESS;
+			}
+			if (p_paused) {
+				return DeferredShaderWarmup::StepResult::IDLE;
+			}
+			self->group_in_flight = true;
+			self->bg_idle = false;
+			return DeferredShaderWarmup::StepResult::IN_PROGRESS;
+		}
+
+		static DeferredShaderWarmup::Progress progress_cb(void *p_ud) {
+			MockTask *self = static_cast<MockTask *>(p_ud);
+			DeferredShaderWarmup::Progress p;
+			p.completed_groups = self->completed_groups;
+			p.total_groups = self->total_groups;
+			p.done = self->completed_groups >= self->total_groups;
+			return p;
+		}
+
+		static bool idle_cb(void *p_ud) {
+			return static_cast<MockTask *>(p_ud)->bg_idle;
+		}
+
+		static void cancel_cb(void *p_ud) {
+			MockTask *self = static_cast<MockTask *>(p_ud);
+			++self->cancel_calls;
+			self->group_in_flight = false;
+			self->bg_idle = true;
+		}
+	};
+
+	// Scenario 1: 5-frame defer, strict serial execution across two tasks, pause/resume & wait_idle_bounded.
+	{
+		DeferredShaderWarmup warmup;
+		MockTask task_a;
+		task_a.total_groups = 3;
+		MockTask task_b;
+		task_b.total_groups = 2;
+		task_a.peer = &task_b;
+		task_b.peer = &task_a;
+
+		DeferredShaderWarmup::TaskCallbacks cb_a{ "TaskA", &task_a, &MockTask::step_cb, &MockTask::progress_cb, &MockTask::idle_cb, &MockTask::cancel_cb };
+		DeferredShaderWarmup::TaskCallbacks cb_b{ "TaskB", &task_b, &MockTask::step_cb, &MockTask::progress_cb, &MockTask::idle_cb, &MockTask::cancel_cb };
+		warmup.register_task(cb_a);
+		warmup.register_task(cb_b);
+
+		// Frames 1..4 must not start any warmup work.
+		for (int f = 0; f < 4; ++f) {
+			warmup.on_frame_presented();
+		}
+		CHECK_EQ(task_a.step_calls, 0u);
+		CHECK_EQ(task_b.step_calls, 0u);
+		CHECK(warmup.wait_idle_bounded(0));
+
+		// Frame 5 starts Task A group 0 (and does NOT touch Task B).
+		warmup.on_frame_presented();
+		CHECK_EQ(task_a.step_calls, 1u);
+		CHECK(task_a.group_in_flight);
+		CHECK_EQ(task_b.step_calls, 0u);
+		CHECK_FALSE(warmup.wait_idle_bounded(0));
+
+		// Pause freezes new group kicks after reaping current group.
+		warmup.set_paused(true);
+		warmup.step(false); // Reaps Task A group 0, stops without kicking group 1.
+		CHECK_EQ(task_a.completed_groups, 1u);
+		CHECK_FALSE(task_a.group_in_flight);
+		CHECK(warmup.wait_idle_bounded(0));
+
+		bool done = false;
+		uint32_t completed = 0;
+		uint32_t total = 0;
+		bool paused = false;
+		CHECK(warmup.get_status(done, completed, total, paused));
+		CHECK_FALSE(done);
+		CHECK_EQ(completed, 1u);
+		CHECK_EQ(total, 5u);
+		CHECK(paused);
+
+		// Additional steps while paused must not advance any group.
+		warmup.step(false);
+		CHECK_EQ(task_a.completed_groups, 1u);
+		CHECK_FALSE(task_a.group_in_flight);
+		CHECK_EQ(task_b.step_calls, 0u);
+
+		// Resume and pump to completion.
+		warmup.set_paused(false);
+		for (int i = 0; i < 16; ++i) {
+			warmup.step(false);
+		}
+		CHECK(warmup.get_status(done, completed, total, paused));
+		CHECK(done);
+		CHECK_EQ(completed, 5u);
+		CHECK_EQ(total, 5u);
+		CHECK_FALSE(paused);
+		CHECK_FALSE(task_a.saw_peer_concurrent);
+		CHECK_FALSE(task_b.saw_peer_concurrent);
+	}
+
+	// Scenario 2: High-priority step bypasses 5-frame startup delay immediately at frame 0.
+	{
+		DeferredShaderWarmup warmup;
+		MockTask task_a;
+		task_a.total_groups = 2;
+		DeferredShaderWarmup::TaskCallbacks cb_a{ "TaskA", &task_a, &MockTask::step_cb, &MockTask::progress_cb, &MockTask::idle_cb, &MockTask::cancel_cb };
+		warmup.register_task(cb_a);
+
+		CHECK_EQ(warmup.get_frames_presented(), 0u);
+		warmup.step(true);
+		CHECK_EQ(task_a.step_calls, 1u);
+		CHECK(task_a.group_in_flight);
+	}
+
+	// Scenario 3: shutdown_and_wait cancels every registered task once and blocks post-shutdown callbacks.
+	{
+		DeferredShaderWarmup warmup;
+		MockTask task_a;
+		task_a.total_groups = 3;
+		DeferredShaderWarmup::TaskCallbacks cb_a{ "TaskA", &task_a, &MockTask::step_cb, &MockTask::progress_cb, &MockTask::idle_cb, &MockTask::cancel_cb };
+		warmup.register_task(cb_a);
+
+		warmup.step(true);
+		CHECK(task_a.group_in_flight);
+		const uint32_t calls_before_shutdown = task_a.step_calls;
+
+		warmup.shutdown_and_wait();
+		CHECK(warmup.is_shutting_down());
+		CHECK_EQ(task_a.cancel_calls, 1u);
+		CHECK_FALSE(task_a.group_in_flight);
+		CHECK(task_a.bg_idle);
+
+		// get_status returns false once shutting down; subsequent frame/step calls are no-ops.
+		bool done = true;
+		uint32_t completed = 99;
+		uint32_t total = 99;
+		bool paused = false;
+		CHECK_FALSE(warmup.get_status(done, completed, total, paused));
+		warmup.on_frame_presented();
+		warmup.step(true);
+		CHECK_EQ(task_a.step_calls, calls_before_shutdown);
+	}
+
+	// Scenario 4: shared_ptr singleton lifetime stays valid across concurrent destroy_singleton.
+	{
+		DeferredShaderWarmup::destroy_singleton();
+		CHECK_FALSE(static_cast<bool>(DeferredShaderWarmup::acquire_singleton()));
+		std::shared_ptr<DeferredShaderWarmup> held = DeferredShaderWarmup::ensure_singleton();
+		REQUIRE(static_cast<bool>(held));
+		CHECK_EQ(DeferredShaderWarmup::acquire_singleton().get(), held.get());
+		DeferredShaderWarmup::destroy_singleton();
+		CHECK_FALSE(static_cast<bool>(DeferredShaderWarmup::acquire_singleton()));
+		// Held reference remains safely usable until caller exits scope.
+		CHECK(held->wait_idle_bounded(0));
+		held->shutdown_and_wait();
+		CHECK(held->is_shutting_down());
+	}
+}
+
+TEST_CASE("[ParticlesExternalGuard] Grouped VariantDefine coverage for Guard (27 modes / 3 groups) and Indexed144 (11 modes / 2 groups)") {
+	using RendererRD::ParticlesExternalGuard;
+	using RendererRD::ParticlesExternalGuardIndexed144;
+
+	// ParticlesExternalGuard: 27 modes split cleanly across 3 disabled-by-default groups.
+	{
+		const Vector<ShaderRD::VariantDefine> defines = ParticlesExternalGuard::build_variant_defines();
+		REQUIRE_EQ(defines.size(), int(ParticlesExternalGuard::MODE_COUNT));
+		uint32_t group_counts[ParticlesExternalGuard::GROUP_COUNT] = {};
+		for (int i = 0; i < defines.size(); ++i) {
+			const ShaderRD::VariantDefine &vd = defines[i];
+			CHECK_FALSE(vd.default_enabled);
+			CHECK(vd.text.length() > 0);
+			REQUIRE(vd.group >= 0);
+			REQUIRE(vd.group < int(ParticlesExternalGuard::GROUP_COUNT));
+			++group_counts[vd.group];
+			const bool is_fused = ParticlesExternalGuard::is_fused_mode(ParticlesExternalGuard::Mode(i));
+			if (is_fused) {
+				CHECK_EQ(vd.group, int(ParticlesExternalGuard::FUSED_GROUP_INDEX));
+			} else {
+				CHECK_NE(vd.group, int(ParticlesExternalGuard::FUSED_GROUP_INDEX));
+			}
+		}
+		CHECK_EQ(group_counts[0], 8u);
+		CHECK_EQ(group_counts[1], 11u);
+		CHECK_EQ(group_counts[2], 8u);
+		CHECK_EQ(group_counts[0] + group_counts[1] + group_counts[2], uint32_t(ParticlesExternalGuard::MODE_COUNT));
+	}
+
+	// ParticlesExternalGuardIndexed144: 11 modes split cleanly across 2 disabled-by-default groups.
+	{
+		const Vector<ShaderRD::VariantDefine> defines = ParticlesExternalGuardIndexed144::build_variant_defines();
+		REQUIRE_EQ(defines.size(), int(ParticlesExternalGuardIndexed144::MODE_COUNT));
+		uint32_t group_counts[ParticlesExternalGuardIndexed144::GROUP_COUNT] = {};
+		for (int i = 0; i < defines.size(); ++i) {
+			const ShaderRD::VariantDefine &vd = defines[i];
+			CHECK_FALSE(vd.default_enabled);
+			CHECK(vd.text.length() > 0);
+			REQUIRE(vd.group >= 0);
+			REQUIRE(vd.group < int(ParticlesExternalGuardIndexed144::GROUP_COUNT));
+			++group_counts[vd.group];
+			const bool is_fused = ParticlesExternalGuardIndexed144::is_fused_mode(ParticlesExternalGuardIndexed144::Mode(i));
+			if (is_fused) {
+				CHECK_EQ(vd.group, int(ParticlesExternalGuardIndexed144::FUSED_GROUP_INDEX));
+			} else {
+				CHECK_NE(vd.group, int(ParticlesExternalGuardIndexed144::FUSED_GROUP_INDEX));
+			}
+		}
+		CHECK_EQ(group_counts[0], 8u);
+		CHECK_EQ(group_counts[1], 3u);
+		CHECK_EQ(group_counts[0] + group_counts[1], uint32_t(ParticlesExternalGuardIndexed144::MODE_COUNT));
+	}
+}
+
+} // namespace TestShaderRDAndCacheHardening
+
+#endif // RD_ENABLED

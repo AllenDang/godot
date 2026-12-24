@@ -36,6 +36,7 @@
 #include "core/os/os.h"
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
+#include "servers/rendering/renderer_rd/deferred_shader_warmup.h"
 #include "servers/rendering/renderer_rd/effects/stbn.gen.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
@@ -200,6 +201,9 @@ void RendererCompositorRD::begin_frame(double frame_step) {
 
 void RendererCompositorRD::end_frame(bool p_present) {
 	RD::get_singleton()->swap_buffers(p_present);
+	if (std::shared_ptr<RendererRD::DeferredShaderWarmup> warmup = RendererRD::DeferredShaderWarmup::acquire_singleton()) {
+		warmup->on_frame_presented();
+	}
 }
 
 void RendererCompositorRD::initialize() {
@@ -262,6 +266,9 @@ RID RendererCompositorRD::get_stbn_texture() {
 }
 
 void RendererCompositorRD::finalize() {
+	if (std::shared_ptr<RendererRD::DeferredShaderWarmup> warmup = RendererRD::DeferredShaderWarmup::acquire_singleton()) {
+		warmup->shutdown_and_wait();
+	}
 	texture_storage->_tex_blit_shader_free();
 	memdelete(scene);
 	memdelete(canvas);
@@ -451,7 +458,17 @@ RendererCompositorRD::RendererCompositorRD() {
 				}
 				shader_cache_user_dir = env_shader_cache_dir;
 			} else {
+#if defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
+				String os_cache_path = OS::get_singleton()->get_cache_path();
+				if (!os_cache_path.is_empty()) {
+					DirAccess::make_dir_recursive_absolute(os_cache_path);
+					shader_cache_user_dir = os_cache_path;
+				} else {
+					shader_cache_user_dir = "user://";
+				}
+#else
 				shader_cache_user_dir = "user://";
+#endif
 			}
 		}
 
@@ -469,6 +486,7 @@ RendererCompositorRD::RendererCompositorRD() {
 			} else {
 				shader_cache_user_dir = shader_cache_user_dir.path_join("shader_cache");
 				ShaderRD::set_shader_cache_user_dir(shader_cache_user_dir);
+				ShaderRD::prune_shader_cache_dir(shader_cache_user_dir, 128ull * 1024ull * 1024ull, true);
 			}
 		}
 
@@ -518,6 +536,7 @@ RendererCompositorRD::RendererCompositorRD() {
 }
 
 RendererCompositorRD::~RendererCompositorRD() {
+	RendererRD::DeferredShaderWarmup::destroy_singleton();
 	singleton = nullptr;
 	memdelete(uniform_set_cache);
 	memdelete(framebuffer_cache);

@@ -31,6 +31,7 @@
 #include "core/extension/gdextension_library_exit_guard.h"
 #include "core/extension/gdextension_scene_late_depth.h"
 #include "core/math/affine_f32.h"
+#include "servers/rendering/renderer_rd/deferred_shader_warmup.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_storage.h"
@@ -627,7 +628,7 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix(GDExtensionProducti
 	if (!owner.device || (!owner.device->is_main_instance || owner.device->render_thread_id != Thread::get_caller_id()) || !owner.admits_work() || !slot.storage ||
 			slot.original_pin.is_empty() || !slot.original_registry || !slot.owned_group || slot.publication_closed ||
 			(slot.state != ExternalOutputOwner::LeaseState::RESERVED && slot.state != ExternalOutputOwner::LeaseState::WRITING) ||
-			!external_guard || _external_instance_preparation_error() != OK || !ExternalOutputConfig::is_instance_profile(owner.config.profile)) {
+			!external_guard || !external_guard->is_prepared() || !ExternalOutputConfig::is_instance_profile(owner.config.profile)) {
 		return ERR_UNAVAILABLE;
 	}
 	const bool history = !slot.request.common.history_reset && slot.request.common.has_previous_consumed_tuple;
@@ -808,10 +809,6 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix(GDExtensionProducti
 	const Guard::Mode modes[3] = { plan.initialize_mode, push.capacity ? plan.validate_mode : plan.finalize_mode, plan.finalize_mode };
 	for (uint32_t ordinal = 0; ordinal < mode_count; ++ordinal) {
 		const Guard::Mode mode = modes[ordinal];
-		error = external_guard->prepare_mode(mode);
-		if (error != OK) {
-			return error;
-		}
 		if (slot.guard_uniform_sets[mode].is_valid()) {
 			continue; // Preserve the exact original native factory prefix on retry.
 		}
@@ -850,7 +847,7 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix_indexed144(GDExtens
 	if (!owner.device || (!owner.device->is_main_instance || owner.device->render_thread_id != Thread::get_caller_id()) || !owner.admits_work() || !slot.storage ||
 			slot.original_pin.is_empty() || !slot.original_registry || !slot.owned_group || slot.publication_closed ||
 			(slot.state != ExternalOutputOwner::LeaseState::RESERVED && slot.state != ExternalOutputOwner::LeaseState::WRITING) ||
-			!external_guard_indexed144 || _external_indexed144_preparation_error() != OK || owner.config.profile != ExternalOutputConfig::INDEXED_144) {
+			!external_guard_indexed144 || !external_guard_indexed144->is_prepared() || owner.config.profile != ExternalOutputConfig::INDEXED_144) {
 		return ERR_UNAVAILABLE;
 	}
 	const bool history = !slot.request.common.history_reset && slot.request.common.has_previous_consumed_tuple;
@@ -1060,10 +1057,6 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix_indexed144(GDExtens
 	const Guard::Mode modes[3] = { plan.initialize_mode, push.capacity ? plan.validate_mode : plan.finalize_mode, plan.finalize_mode };
 	for (uint32_t ordinal = 0; ordinal < mode_count; ++ordinal) {
 		const Guard::Mode mode = modes[ordinal];
-		error = external_guard_indexed144->prepare_mode(mode);
-		if (error != OK) {
-			return error;
-		}
 		if (slot.guard_uniform_sets[mode].is_valid()) {
 			continue;
 		}
@@ -1493,23 +1486,47 @@ void ParticlesStorage::_external_create_typed(GDExtensionProductionPhysicalConte
 
 Error ParticlesStorage::_external_instance_preparation_error() const {
 	// Engine-owned state only: a component/test guard cannot grant readiness.
-	if (external_guard_preparation_error == ERR_UNCONFIGURED && external_guard) {
+	if (!external_guard) {
+		return external_guard_preparation_error != OK ? external_guard_preparation_error : ERR_UNCONFIGURED;
+	}
+	if (external_guard->is_prepared()) {
+		external_guard_preparation_error = OK;
+		return OK;
+	}
+	const Error term = external_guard->get_terminal_error();
+	if (term != ERR_UNCONFIGURED && term != OK) {
+		external_guard_preparation_error = term;
+		return term;
+	}
+	if (external_guard_preparation_error == ERR_UNCONFIGURED) {
+		// L3 fail-closed synchronous fallback: finish remaining groups immediately.
 		external_guard_preparation_error = external_guard->prepare_pipelines();
 	}
-	const Error prepared = get_external_guard_preparation_error();
-	if (prepared != OK) {
-		return prepared;
+	if (external_guard_preparation_error != OK) {
+		return external_guard_preparation_error;
 	}
 	return is_external_guard_prepared() ? OK : ERR_UNAVAILABLE;
 }
 
 Error ParticlesStorage::_external_indexed144_preparation_error() const {
-	if (external_guard_indexed144_preparation_error == ERR_UNCONFIGURED && external_guard_indexed144) {
+	if (!external_guard_indexed144) {
+		return external_guard_indexed144_preparation_error != OK ? external_guard_indexed144_preparation_error : ERR_UNCONFIGURED;
+	}
+	if (external_guard_indexed144->is_prepared()) {
+		external_guard_indexed144_preparation_error = OK;
+		return OK;
+	}
+	const Error term = external_guard_indexed144->get_terminal_error();
+	if (term != ERR_UNCONFIGURED && term != OK) {
+		external_guard_indexed144_preparation_error = term;
+		return term;
+	}
+	if (external_guard_indexed144_preparation_error == ERR_UNCONFIGURED) {
+		// L3 fail-closed synchronous fallback: finish remaining groups immediately.
 		external_guard_indexed144_preparation_error = external_guard_indexed144->prepare_pipelines();
 	}
-	const Error prepared = get_external_guard_indexed144_preparation_error();
-	if (prepared != OK) {
-		return prepared;
+	if (external_guard_indexed144_preparation_error != OK) {
+		return external_guard_indexed144_preparation_error;
 	}
 	return is_external_guard_indexed144_prepared() ? OK : ERR_UNAVAILABLE;
 }
@@ -2983,7 +3000,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 	if (ExternalOutputConfig::is_instance_profile(owner.config.profile)) {
 		using Guard = ParticlesExternalGuard;
 		const bool is_instance64 = owner.config.profile == ExternalOutputConfig::INSTANCE_64;
-		if (!external_guard || _external_instance_preparation_error() != OK || !slot.guard_resources_ready ||
+		if (!external_guard || !external_guard->is_prepared() || !slot.guard_resources_ready ||
 				!slot.guard_proof_payload || slot.guard_proof_bytes < sizeof(Guard::GeometryProofHeader)) {
 			return int32_t(ERR_UNAVAILABLE);
 		}
@@ -3137,11 +3154,6 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 			}
 		}
 
-		(void)external_guard->prepare_mode(init_mode);
-		(void)external_guard->prepare_mode(finalize_mode);
-		if (need_validate) {
-			(void)external_guard->prepare_mode(validate_mode);
-		}
 		const RID init_pipe = external_guard->get_pipeline(init_mode);
 		const RID finalize_pipe = external_guard->get_pipeline(finalize_mode);
 		const RID validate_pipe = need_validate ? external_guard->get_pipeline(validate_mode) : RID();
@@ -3198,7 +3210,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 
 	if (owner.config.profile == ExternalOutputConfig::INDEXED_144) {
 		using Guard = ParticlesExternalGuardIndexed144;
-		if (!external_guard_indexed144 || _external_indexed144_preparation_error() != OK || !slot.guard_resources_ready ||
+		if (!external_guard_indexed144 || !external_guard_indexed144->is_prepared() || !slot.guard_resources_ready ||
 				!slot.guard_proof_payload || slot.guard_proof_bytes < sizeof(Guard::GeometryProofHeader)) {
 			return int32_t(ERR_UNAVAILABLE);
 		}
@@ -3367,11 +3379,6 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 			}
 		}
 
-		(void)external_guard_indexed144->prepare_mode(init_mode);
-		(void)external_guard_indexed144->prepare_mode(finalize_mode);
-		if (need_validate) {
-			(void)external_guard_indexed144->prepare_mode(validate_mode);
-		}
 		const RID init_pipe = external_guard_indexed144->get_pipeline(init_mode);
 		const RID finalize_pipe = external_guard_indexed144->get_pipeline(finalize_mode);
 		const RID validate_pipe = need_validate ? external_guard_indexed144->get_pipeline(validate_mode) : RID();
@@ -3836,7 +3843,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 		if (ExternalOutputConfig::is_instance_profile(owner.config.profile)) {
 			using Guard = ParticlesExternalGuard;
 			const bool is_instance64 = owner.config.profile == ExternalOutputConfig::INSTANCE_64;
-			if (!external_guard || _external_instance_preparation_error() != OK || !slot.guard_resources_ready ||
+			if (!external_guard || !external_guard->is_prepared() || !slot.guard_resources_ready ||
 					!slot.guard_proof_payload || slot.guard_proof_bytes < sizeof(Guard::GeometryProofHeader)) {
 				set_item_result(idx, ERR_UNAVAILABLE);
 				continue;
@@ -3897,7 +3904,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			}
 
 			const bool need_validate = fast_refresh_item_needs_validate(skip_validate, push.capacity, proof.options[2]);
-			const bool fused_supported = external_guard->is_fused_supported();
+			const bool fused_supported = external_guard->get_pipeline(fused_mode).is_valid();
 			Guard::Mode check_modes[4];
 			uint32_t check_count = 0;
 			check_modes[check_count++] = init_mode;
@@ -4028,13 +4035,6 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				}
 			}
 
-			(void)external_guard->prepare_mode(init_mode);
-			(void)external_guard->prepare_mode(finalize_mode);
-			if (need_validate) {
-				(void)external_guard->prepare_mode(validate_mode);
-			} else if (fused_supported) {
-				(void)external_guard->prepare_mode(fused_mode);
-			}
 			const RID init_pipe = external_guard->get_pipeline(init_mode);
 			const RID finalize_pipe = external_guard->get_pipeline(finalize_mode);
 			const RID validate_pipe = need_validate ? external_guard->get_pipeline(validate_mode) : RID();
@@ -4079,7 +4079,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 
 		if (owner.config.profile == ExternalOutputConfig::INDEXED_144) {
 			using Guard = ParticlesExternalGuardIndexed144;
-			if (!external_guard_indexed144 || _external_indexed144_preparation_error() != OK || !slot.guard_resources_ready ||
+			if (!external_guard_indexed144 || !external_guard_indexed144->is_prepared() || !slot.guard_resources_ready ||
 					!slot.guard_proof_payload || slot.guard_proof_bytes < sizeof(Guard::GeometryProofHeader)) {
 				set_item_result(idx, ERR_UNAVAILABLE);
 				continue;
@@ -4128,7 +4128,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			}
 
 			const bool need_validate = fast_refresh_item_needs_validate(skip_validate, push.capacity, proof.options[2]);
-			const bool fused_supported = external_guard_indexed144->is_fused_supported();
+			const bool fused_supported = external_guard_indexed144->get_pipeline(fused_mode).is_valid();
 			Guard::Mode check_modes[4];
 			uint32_t check_count = 0;
 			check_modes[check_count++] = init_mode;
@@ -4285,13 +4285,6 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				}
 			}
 
-			(void)external_guard_indexed144->prepare_mode(init_mode);
-			(void)external_guard_indexed144->prepare_mode(finalize_mode);
-			if (need_validate) {
-				(void)external_guard_indexed144->prepare_mode(validate_mode);
-			} else if (fused_supported) {
-				(void)external_guard_indexed144->prepare_mode(fused_mode);
-			}
 			const RID init_pipe = external_guard_indexed144->get_pipeline(init_mode);
 			const RID finalize_pipe = external_guard_indexed144->get_pipeline(finalize_mode);
 			const RID validate_pipe = need_validate ? external_guard_indexed144->get_pipeline(validate_mode) : RID();
@@ -4866,6 +4859,42 @@ int32_t ange_external_output_kick_render_pipeline_shaders_v1(uint64_t p_material
 			p_surface_index,
 			static_cast<RendererRD::ExternalOutputConfig::Profile>(p_profile),
 			p_pass_mask));
+}
+
+int32_t ange_external_guard_warmup_status_v1(uint32_t *r_done, uint32_t *r_completed_groups, uint32_t *r_total_groups, uint32_t *r_paused) {
+	std::shared_ptr<RendererRD::DeferredShaderWarmup> warmup = RendererRD::DeferredShaderWarmup::acquire_singleton();
+	if (!warmup) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	bool done = false;
+	uint32_t completed_groups = 0;
+	uint32_t total_groups = 0;
+	bool paused = false;
+	if (!warmup->get_status(done, completed_groups, total_groups, paused)) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	if (r_done != nullptr) {
+		*r_done = done ? 1u : 0u;
+	}
+	if (r_completed_groups != nullptr) {
+		*r_completed_groups = completed_groups;
+	}
+	if (r_total_groups != nullptr) {
+		*r_total_groups = total_groups;
+	}
+	if (r_paused != nullptr) {
+		*r_paused = paused ? 1u : 0u;
+	}
+	return int32_t(OK);
+}
+
+int32_t ange_external_guard_warmup_step_v1(uint32_t p_high_priority) {
+	std::shared_ptr<RendererRD::DeferredShaderWarmup> warmup = RendererRD::DeferredShaderWarmup::acquire_singleton();
+	if (!warmup || warmup->is_shutting_down()) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	warmup->request_step(p_high_priority != 0u);
+	return int32_t(OK);
 }
 
 } // namespace GDExtensionDeviceExit

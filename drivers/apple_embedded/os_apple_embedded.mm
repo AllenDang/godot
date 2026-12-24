@@ -36,6 +36,7 @@
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/object/callable_mp.h"
 #include "core/os/main_loop.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
@@ -50,6 +51,7 @@
 #include "main/main.h"
 #include "servers/audio/audio_server.h"
 #include "servers/camera/camera_server.h"
+#include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
 
 #import <AVFoundation/AVFAudio.h>
@@ -62,6 +64,7 @@
 #include <iterator>
 
 #if defined(RD_ENABLED)
+#include "servers/rendering/renderer_rd/deferred_shader_warmup.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 
 #import <QuartzCore/CAMetalLayer.h>
@@ -791,6 +794,12 @@ void OS_AppleEmbedded::on_focus_out() {
 	if (is_focused) {
 		is_focused = false;
 
+#if defined(RD_ENABLED)
+		if (std::shared_ptr<RendererRD::DeferredShaderWarmup> warmup = RendererRD::DeferredShaderWarmup::acquire_singleton()) {
+			warmup->set_paused(true);
+		}
+#endif
+
 		if (DisplayServerAppleEmbedded::get_singleton()) {
 			DisplayServerAppleEmbedded::get_singleton()->send_window_event(DisplayServerEnums::WINDOW_EVENT_FOCUS_OUT);
 		}
@@ -808,6 +817,12 @@ void OS_AppleEmbedded::on_focus_out() {
 void OS_AppleEmbedded::on_focus_in() {
 	if (!is_focused) {
 		is_focused = true;
+
+#if defined(RD_ENABLED)
+		if (std::shared_ptr<RendererRD::DeferredShaderWarmup> warmup = RendererRD::DeferredShaderWarmup::acquire_singleton()) {
+			warmup->set_paused(false);
+		}
+#endif
 
 		if (DisplayServerAppleEmbedded::get_singleton()) {
 			DisplayServerAppleEmbedded::get_singleton()->send_window_event(DisplayServerEnums::WINDOW_EVENT_FOCUS_IN);
@@ -837,13 +852,24 @@ void OS_AppleEmbedded::on_enter_background() {
 
 	on_focus_out();
 
+#if defined(RD_ENABLED)
+	if (std::shared_ptr<RendererRD::DeferredShaderWarmup> warmup = RendererRD::DeferredShaderWarmup::acquire_singleton()) {
+		warmup->set_paused(true);
+		warmup->wait_idle_bounded(300);
+	}
+#endif
+
 	// Drain in-flight Metal GPU command buffers and flush pipeline cache
 	// synchronously before applicationDidEnterBackground returns so iOS never
 	// kills the app with BackgroundExecutionNotPermitted / 0xdead10cc.
 	if (RenderingServer *rs = RenderingServer::get_singleton()) {
-		rs->sync();
 		if (RenderingDevice *rd = rs->get_rendering_device()) {
+			rs->call_on_render_thread(callable_mp(rd, &RenderingDevice::flush_and_stall_for_background));
+			rs->sync();
 			rd->update_pipeline_cache(false, true);
+			rd->wait_pipeline_cache_pending_tasks();
+		} else {
+			rs->sync();
 		}
 	}
 }

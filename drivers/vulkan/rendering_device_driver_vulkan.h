@@ -925,6 +925,7 @@ private:
 		size_t current_size = 0;
 		Vector<uint8_t> buffer; // Header then data.
 		VkPipelineCache vk_cache = VK_NULL_HANDLE;
+		bool load_rejected = false;
 	};
 
 	static int caching_instance_count;
@@ -958,6 +959,12 @@ public:
 	virtual bool pipeline_cache_tracks_dirty_compiles() const override final { return pipeline_cache_control_support; }
 	virtual uint64_t pipeline_cache_take_dirty_count() override final { return prewarm_dirty_pipelines.exchange(0u, std::memory_order_acq_rel); }
 	virtual bool pipeline_cache_release_ram() override final;
+	virtual bool pipeline_cache_take_load_rejected() override final {
+		MutexLock cache_lock(pipeline_cache_mutex);
+		const bool rejected = pipelines_cache.load_rejected;
+		pipelines_cache.load_rejected = false;
+		return rejected;
+	}
 
 	/*******************/
 	/**** RENDERING ****/

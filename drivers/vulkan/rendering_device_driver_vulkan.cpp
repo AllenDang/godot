@@ -10474,19 +10474,26 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_create(const Vector<uint8_t> &p
 	}
 	caching_instance_count++;
 
+	constexpr size_t PIPELINE_CACHE_MAX_BYTES = 128u * 1024u * 1024u;
 	pipelines_cache.current_size = 0;
+	pipelines_cache.load_rejected = false;
 	pipelines_cache.buffer.resize(sizeof(PipelineCacheHeader));
 
 	// Parse outer Godot header + inner VkPipelineCacheHeaderVersionOne to protect mobile drivers from corrupt blobs.
 	{
 		if (p_data.is_empty()) {
 			// No pre-existing cache, just create it.
+		} else if (static_cast<size_t>(p_data.size()) > PIPELINE_CACHE_MAX_BYTES) {
+			WARN_PRINT(vformat("Oversized Vulkan pipelines cache (%d bytes > %d MiB cap). Ignoring and rebuilding.", p_data.size(), int(PIPELINE_CACHE_MAX_BYTES / (1024u * 1024u))));
+			pipelines_cache.load_rejected = true;
 		} else if (p_data.size() <= (int)sizeof(PipelineCacheHeader)) {
 			print_verbose("Invalid/corrupt Vulkan pipelines cache. Existing shader pipeline cache will be ignored, which may result in stuttering during gameplay.");
+			pipelines_cache.load_rejected = true;
 		} else {
 			const PipelineCacheHeader *loaded_header = reinterpret_cast<const PipelineCacheHeader *>(p_data.ptr());
 			if (loaded_header->magic != 868 + VK_PIPELINE_CACHE_HEADER_VERSION_ONE) {
 				print_verbose("Invalid Vulkan pipelines cache magic number. Existing shader pipeline cache will be ignored, which may result in stuttering during gameplay.");
+				pipelines_cache.load_rejected = true;
 			} else {
 				const uint8_t *loaded_buffer_start = p_data.ptr() + sizeof(PipelineCacheHeader);
 				uint32_t loaded_buffer_size = p_data.size() - sizeof(PipelineCacheHeader);
@@ -10512,6 +10519,7 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_create(const Vector<uint8_t> &p
 						memcmp(loaded_header->uuid, current_header->uuid, VK_UUID_SIZE) != 0 ||
 						loaded_header->driver_abi != current_header->driver_abi) {
 					print_verbose("Invalid Vulkan pipelines cache header. This may be due to an engine change, GPU change or graphics driver version change. Existing shader pipeline cache will be ignored, which may result in stuttering during gameplay.");
+					pipelines_cache.load_rejected = true;
 				} else {
 					pipelines_cache.current_size = loaded_buffer_size;
 					pipelines_cache.buffer = p_data;
@@ -10530,6 +10538,7 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_create(const Vector<uint8_t> &p
 		VkResult err = vkCreatePipelineCache(vk_device, &cache_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE), &pipelines_cache.vk_cache);
 		if (err != VK_SUCCESS && cache_info.initialDataSize > 0) {
 			WARN_PRINT("vkCreatePipelineCache rejected cached blob (error " + itos(err) + "); self-healing with empty cache.");
+			pipelines_cache.load_rejected = true;
 			pipelines_cache.current_size = 0;
 			pipelines_cache.buffer.resize(sizeof(PipelineCacheHeader));
 			cache_info.initialDataSize = 0;
@@ -10578,8 +10587,34 @@ size_t RenderingDeviceDriverVulkan::pipeline_cache_query_size() {
 }
 
 Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
+	// Skip serialization while concurrent pipeline compilations are actively using
+	// VkPipelineCache (e.g. during onPause sync flush) so we never race the driver.
+	if (active_pipeline_cache_users.load(std::memory_order_acquire) > 0) {
+		return Vector<uint8_t>();
+	}
 	MutexLock cache_lock(pipeline_cache_mutex);
+	if (active_pipeline_cache_users.load(std::memory_order_acquire) > 0) {
+		return Vector<uint8_t>();
+	}
 	DEV_ASSERT(pipelines_cache.vk_cache);
+
+	constexpr size_t PIPELINE_CACHE_MAX_BYTES = 128u * 1024u * 1024u;
+	constexpr size_t PIPELINE_CACHE_MAX_PAYLOAD_BYTES = PIPELINE_CACHE_MAX_BYTES - sizeof(PipelineCacheHeader);
+	auto reset_oversized_cache = [&]() {
+		MutexLock vendor_lock(vendor_pipeline_compile_mutex);
+		if (active_pipeline_cache_users.load(std::memory_order_acquire) > 0) {
+			return;
+		}
+		VkPipelineCacheCreateInfo cache_info = {};
+		cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+		VkPipelineCache fresh_cache = VK_NULL_HANDLE;
+		VkResult reset_err = vkCreatePipelineCache(vk_device, &cache_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE), &fresh_cache);
+		if (reset_err == VK_SUCCESS && fresh_cache != VK_NULL_HANDLE) {
+			vkDestroyPipelineCache(vk_device, pipelines_cache.vk_cache, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE));
+			pipelines_cache.vk_cache = fresh_cache;
+			pipelines_cache.current_size = 0;
+		}
+	};
 
 	size_t queried_size = 0;
 	VkResult query_err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &queried_size, nullptr);
@@ -10587,6 +10622,11 @@ Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
 		pipelines_cache.current_size = queried_size;
 	}
 	if (pipelines_cache.current_size == 0) {
+		return Vector<uint8_t>();
+	}
+	if (pipelines_cache.current_size + sizeof(PipelineCacheHeader) > PIPELINE_CACHE_MAX_BYTES) {
+		WARN_PRINT(vformat("Vulkan pipeline cache exceeded %d MiB cap (%s bytes); resetting to empty cache.", int(PIPELINE_CACHE_MAX_BYTES / (1024u * 1024u)), uint64_t(pipelines_cache.current_size)));
+		reset_oversized_cache();
 		return Vector<uint8_t>();
 	}
 	// Serialize into a local temporary buffer so pipelines_cache.buffer never
@@ -10604,13 +10644,27 @@ Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
 		if (vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &retry_size, nullptr) != VK_SUCCESS || retry_size == 0) {
 			break;
 		}
-		const size_t alloc_size = retry_size + MAX<size_t>(65536u, retry_size / 4u);
+		if (retry_size + sizeof(PipelineCacheHeader) > PIPELINE_CACHE_MAX_BYTES) {
+			WARN_PRINT(vformat("Vulkan pipeline cache exceeded %d MiB cap during retry (%s bytes); resetting to empty cache.", int(PIPELINE_CACHE_MAX_BYTES / (1024u * 1024u)), uint64_t(retry_size)));
+			reset_oversized_cache();
+			return Vector<uint8_t>();
+		}
+		const size_t alloc_size = MIN<size_t>(PIPELINE_CACHE_MAX_PAYLOAD_BYTES, retry_size + MAX<size_t>(65536u, retry_size / 4u));
 		out_buffer.resize(alloc_size + sizeof(PipelineCacheHeader));
 		actual_size = alloc_size;
 		err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &actual_size, out_buffer.ptrw() + sizeof(PipelineCacheHeader));
 	}
-	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS && err != VK_INCOMPLETE, Vector<uint8_t>(), vformat("Couldn't get Vulkan pipeline cache data (VkResult error %d).", err));
+	if (err == VK_INCOMPLETE) {
+		WARN_PRINT("vkGetPipelineCacheData returned VK_INCOMPLETE after retries; refusing to persist truncated pipeline cache.");
+		return Vector<uint8_t>();
+	}
+	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, Vector<uint8_t>(), vformat("Couldn't get Vulkan pipeline cache data (VkResult error %d).", err));
 	if (actual_size == 0) {
+		return Vector<uint8_t>();
+	}
+	if (actual_size + sizeof(PipelineCacheHeader) > PIPELINE_CACHE_MAX_BYTES) {
+		WARN_PRINT(vformat("Vulkan serialized pipeline cache exceeded %d MiB cap (%s bytes); resetting to empty cache.", int(PIPELINE_CACHE_MAX_BYTES / (1024u * 1024u)), uint64_t(actual_size)));
+		reset_oversized_cache();
 		return Vector<uint8_t>();
 	}
 

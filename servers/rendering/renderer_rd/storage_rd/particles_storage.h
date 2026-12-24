@@ -159,8 +159,10 @@ private:
 	SortEffects *sort_effects = nullptr;
 	ParticlesExternalGuard *external_guard = nullptr;
 	mutable Error external_guard_preparation_error = ERR_UNCONFIGURED;
+	uint64_t external_guard_warmup_task_id = 0;
 	ParticlesExternalGuardIndexed144 *external_guard_indexed144 = nullptr;
 	mutable Error external_guard_indexed144_preparation_error = ERR_UNCONFIGURED;
+	uint64_t external_guard_indexed144_warmup_task_id = 0;
 	ParticlesMeshLightSortRD *mesh_light_sort_rd = nullptr;
 	ParticlesCollisionSceneRD *collision_scene_rd = nullptr;
 	RID external_aux_zero_sentinel_buffer;
