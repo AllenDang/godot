@@ -544,11 +544,16 @@ private:
 		CommandBufferType buffer_type = COMMAND_BUFFER_TYPE_PRIMARY;
 		LocalVector<CommandBufferInfo *> command_buffers_created;
 		// Per-pool scratch ring for BDA compute transfer descriptors (reset on command_pool_reset).
+		struct RetiredBdaScratch {
+			BufferID buffer;
+			uint8_t *mapped = nullptr;
+		};
 		BufferID bda_scratch_buffer;
 		uint8_t *bda_scratch_mapped = nullptr;
 		uint64_t bda_scratch_address = 0;
 		uint32_t bda_scratch_capacity = 0;
 		uint32_t bda_scratch_offset = 0;
+		LocalVector<RetiredBdaScratch> bda_retired_scratch_buffers;
 	};
 
 public:

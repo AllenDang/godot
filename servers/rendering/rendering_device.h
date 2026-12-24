@@ -2911,6 +2911,8 @@ private:
 	};
 	NativeImmutableFreeFrame *native_immutable_free_frame = nullptr;
 	uint32_t native_immutable_hold_count = 0;
+	std::atomic<uint32_t> native_immutable_hold_count_atomic{ 0 };
+	std::atomic<uint32_t> native_immutable_retiring_count_atomic{ 0 };
 	bool native_immutable_device_escaped = false;
 	Buffer *_native_immutable_buffer(RID p_rid);
 	void _native_immutable_retire_dependents(RID p_rid);

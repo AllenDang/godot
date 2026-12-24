@@ -1211,7 +1211,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	uint32_t positional_light_count = 0;
 	forward_id_storage_unified->light_pass++;
 	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows, shadow_types);
-	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
+	const RendererViewport::Viewport *src_vp = (RSG::viewport && p_render_data->source_viewport.is_valid()) ? RSG::viewport->viewport_owner.get_or_null(p_render_data->source_viewport) : nullptr;
+	const RID src_scenario = src_vp ? src_vp->scenario : RID();
+	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform, p_render_data->source_viewport, src_scenario, p_render_data->reflection_probe.is_valid());
 	p_render_data->directional_light_count = directional_light_count;
 
 	_setup_lightmaps(p_render_data, *p_render_data->lightmaps, p_render_data->scene_data->cam_transform);

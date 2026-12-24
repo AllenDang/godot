@@ -405,12 +405,6 @@ bool ParticlesStorage::is_external_guard_indexed144_prepared() const {
 
 bool ParticlesStorage::free(RID p_rid) {
 	if (owns_particles(p_rid)) {
-		if (mesh_light_sort_rd) {
-			mesh_light_sort_rd->unregister_external_light_owner(p_rid.get_id());
-		}
-		if (ParticlesDecalBridgeRD *decal_bridge = get_decal_bridge_rd()) {
-			decal_bridge->unregister_external_decal_owner(p_rid.get_id());
-		}
 		particles_free(p_rid);
 		return true;
 	} else if (owns_particles_collision(p_rid)) {
@@ -442,8 +436,10 @@ void ParticlesStorage::particles_free(RID p_rid) {
 		if (mesh_light_sort_rd) {
 			mesh_light_sort_rd->unregister_external_light_owner(p_rid.get_id());
 		}
-		if (ParticlesDecalBridgeRD *decal_bridge = get_decal_bridge_rd()) {
-			decal_bridge->unregister_external_decal_owner(p_rid.get_id());
+		if (TextureStorage *ts = TextureStorage::get_singleton()) {
+			if (ParticlesDecalBridgeRD *decal_bridge = ts->peek_decal_bridge_rd()) {
+				decal_bridge->unregister_external_decal_owner(p_rid.get_id());
+			}
 		}
 		ExternalOutputOwner *external = particles->external;
 		if (external->state != ExternalOutputOwner::GenerationState::RELEASED) {
@@ -457,6 +453,7 @@ void ParticlesStorage::particles_free(RID p_rid) {
 		particles->dependency.deleted_notify(p_rid);
 		particles->update_list.remove_from_list();
 		particles->external = nullptr;
+		active_external_output_count.fetch_sub(1u, std::memory_order_release);
 		if (!external->metadata_lease.is_empty()) {
 			// Generation terminal permits logical RID destruction. Its original
 			// metadata resource remains live until this last CPU owner is gone.

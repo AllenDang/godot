@@ -450,7 +450,7 @@ void ClusterBuilderRD::begin(const Transform3D &p_view_transform, const Projecti
 		}
 	}
 	if (RendererRD::TextureStorage *ts = RendererRD::TextureStorage::get_singleton()) {
-		if (RendererRD::ParticlesDecalBridgeRD *db = ts->get_decal_bridge_rd()) {
+		if (RendererRD::ParticlesDecalBridgeRD *db = ts->peek_decal_bridge_rd()) {
 			db->begin_cluster_builder_frame(this, view_xform, z_near, z_far, camera_orthogonal, p_flip_y, max_elements_by_type);
 		}
 	}
@@ -474,7 +474,7 @@ void ClusterBuilderRD::bake_cluster() {
 	}
 	RendererRD::ParticlesDecalBridgeRD *decal_bridge = nullptr;
 	if (RendererRD::TextureStorage *ts = RendererRD::TextureStorage::get_singleton()) {
-		decal_bridge = ts->get_decal_bridge_rd();
+		decal_bridge = ts->peek_decal_bridge_rd();
 	}
 	uint32_t gpu_omni_count = light_sort ? light_sort->get_pending_cluster_gpu_omni_count(this) : 0u;
 	if (gpu_omni_count > 0u) {

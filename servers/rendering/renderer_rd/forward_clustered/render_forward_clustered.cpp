@@ -5162,6 +5162,10 @@ void RenderForwardClustered::_append_late_generated_alpha_surfaces(const RenderD
 	if (!p_render_data || !p_render_data->instances || !p_render_data->scene_data || p_render_data->reflection_probe.is_valid()) {
 		return;
 	}
+	RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton();
+	if (likely(!ps || !ps->has_active_external_outputs())) {
+		return;
+	}
 	const float z_max = p_render_data->scene_data->cam_projection.get_z_far() - p_render_data->scene_data->cam_projection.get_z_near();
 #ifdef DEBUG_ENABLED
 	const bool overdraw_alpha = unlikely(get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW);

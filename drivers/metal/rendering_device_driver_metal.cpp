@@ -3695,6 +3695,7 @@ namespace {
 struct LocalDriverRegistry {
 	Mutex mutex;
 	LocalVector<RenderingDeviceDriverMetal *> drivers;
+	std::atomic<uint32_t> count{ 0 };
 };
 
 LocalDriverRegistry &get_local_driver_registry() {
@@ -6334,6 +6335,7 @@ void RenderingDeviceDriverMetal::_register_local_driver() {
 	MutexLock lock(reg.mutex);
 	if (!local_driver_registered) {
 		reg.drivers.push_back(this);
+		reg.count.store(reg.drivers.size(), std::memory_order_release);
 		local_driver_registered = true;
 	}
 }
@@ -6346,6 +6348,7 @@ void RenderingDeviceDriverMetal::_unregister_local_driver() {
 		if (idx >= 0) {
 			reg.drivers.remove_at_unordered(idx);
 		}
+		reg.count.store(reg.drivers.size(), std::memory_order_release);
 		local_driver_registered = false;
 	}
 }
@@ -8126,10 +8129,12 @@ void RenderingDeviceDriverMetal::begin_segment(uint32_t p_frame_index, uint32_t 
 	}
 	if (!is_local_rendering_device() && advanced_real_frame) {
 		LocalDriverRegistry &reg = get_local_driver_registry();
-		MutexLock lock(reg.mutex);
-		for (RenderingDeviceDriverMetal *local_drv : reg.drivers) {
-			if (local_drv != nullptr && local_drv != this) {
-				local_drv->_tick_local_idle_maintenance();
+		if (unlikely(reg.count.load(std::memory_order_acquire) != 0u)) {
+			MutexLock lock(reg.mutex);
+			for (RenderingDeviceDriverMetal *local_drv : reg.drivers) {
+				if (local_drv != nullptr && local_drv != this) {
+					local_drv->_tick_local_idle_maintenance();
+				}
 			}
 		}
 	}

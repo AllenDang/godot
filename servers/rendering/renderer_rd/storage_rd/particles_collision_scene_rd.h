@@ -349,6 +349,7 @@ private:
 	StandaloneNearestCopyPipeline standalone_copy;
 	SafeNumeric<uint32_t> active_lease_counter{ 0 };
 	SafeNumeric<uint32_t> live_rid_counter{ 0 };
+	SafeNumeric<uint32_t> depth_snapshot_slot_count{ 0 };
 	SafeNumeric<uint32_t> fb_first_free_counter{ 0 };
 	SafeNumeric<uint32_t> normal_fb_first_free_counter{ 0 };
 	SafeNumeric<uint32_t> simulate_fb_fail_once{ 0 };

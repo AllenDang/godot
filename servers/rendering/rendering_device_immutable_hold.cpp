@@ -278,6 +278,9 @@ bool RenderingDevice::native_immutable_is_render_thread() const {
 }
 
 bool RenderingDevice::native_immutable_resource_is_held(RID rid) const {
+	if (likely(native_immutable_hold_count_atomic.load(std::memory_order_acquire) == 0u)) {
+		return false;
+	}
 	MutexLock lock(_thread_safe_);
 	const auto *holds = const_cast<RenderingDevice *>(this)->_native_immutable_counter(rid);
 	if (holds && *holds) {
@@ -288,6 +291,9 @@ bool RenderingDevice::native_immutable_resource_is_held(RID rid) const {
 }
 
 bool RenderingDevice::native_immutable_resource_is_retiring(RID rid) const {
+	if (likely(native_immutable_retiring_count_atomic.load(std::memory_order_acquire) == 0u)) {
+		return false;
+	}
 	MutexLock lock(_thread_safe_);
 	bool *retiring = nullptr;
 	const auto *holds = const_cast<RenderingDevice *>(this)->_native_immutable_counter(rid, &retiring);
@@ -558,6 +564,7 @@ Error RenderingDevice::native_immutable_hold_acquire(const VectorView<RID> &root
 	out.device = this;
 	out.pins_returned = false;
 	++native_immutable_hold_count;
+	native_immutable_hold_count_atomic.store(native_immutable_hold_count, std::memory_order_release);
 	return OK;
 }
 
@@ -612,6 +619,7 @@ Error RenderingDevice::native_immutable_hold_release(NativeImmutableHold &hold) 
 	}
 	CRASH_COND(!native_immutable_hold_count);
 	--native_immutable_hold_count;
+	native_immutable_hold_count_atomic.store(native_immutable_hold_count, std::memory_order_release);
 	hold._clear_resources();
 	hold.material_origin = RID();
 	hold.material_origin_generation = 0;
@@ -1957,6 +1965,7 @@ Error RenderingDevice::_production_output_drop_step(GDExtensionDeviceExit::Produ
 				const uint32_t count = group.disposal_group_native_hold_count ? group.disposal_group_native_hold_count : 1;
 				CRASH_COND(native_immutable_hold_count < count);
 				native_immutable_hold_count -= count;
+				native_immutable_hold_count_atomic.store(native_immutable_hold_count, std::memory_order_release);
 			}
 			group.disposal_group_dropped = true;
 		}
@@ -3004,6 +3013,7 @@ Error RenderingDevice::_production_output_owned_seal_locked(GDExtensionDeviceExi
 		}
 	}
 	++native_immutable_hold_count;
+	native_immutable_hold_count_atomic.store(native_immutable_hold_count, std::memory_order_release);
 	group->disposal_group_native_hold = true;
 	group->disposal_group_native_hold_count = 1;
 	return OK;

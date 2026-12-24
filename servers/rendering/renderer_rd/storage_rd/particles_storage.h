@@ -46,6 +46,8 @@
 #include "servers/rendering/storage/particles_storage.h"
 #include "servers/rendering/storage/utilities.h"
 
+#include <atomic>
+
 namespace GDExtensionDeviceExit {
 enum class ProductionOutputOwnerKind : uint8_t;
 class ProductionOutputPin;
@@ -166,6 +168,7 @@ private:
 	ParticlesMeshLightSortRD *mesh_light_sort_rd = nullptr;
 	ParticlesCollisionSceneRD *collision_scene_rd = nullptr;
 	RID external_aux_zero_sentinel_buffer;
+	std::atomic<uint32_t> active_external_output_count{ 0 };
 
 	/* PARTICLES */
 
@@ -621,6 +624,7 @@ public:
 	const ParticlesExternalGuardIndexed144 *get_external_guard_indexed144() const { return external_guard_indexed144; }
 	Error get_external_guard_indexed144_preparation_error() const { return external_guard_indexed144_preparation_error; }
 	bool is_external_guard_indexed144_prepared() const;
+	bool has_active_external_outputs() const { return active_external_output_count.load(std::memory_order_acquire) != 0u; }
 	ParticlesMeshLightSortRD *get_mesh_light_sort_rd() { return mesh_light_sort_rd; }
 	const ParticlesMeshLightSortRD *get_mesh_light_sort_rd() const { return mesh_light_sort_rd; }
 	ParticlesDecalBridgeRD *get_decal_bridge_rd();

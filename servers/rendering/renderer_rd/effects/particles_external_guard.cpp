@@ -173,6 +173,9 @@ void ParticlesExternalGuard::request_cancel_and_wait_async() {
 
 bool ParticlesExternalGuard::is_bg_idle() const {
 	MutexLock lock(async_state_mutex);
+	if (group_compile_starting) {
+		return false;
+	}
 	if (active_phase == GroupPhase::PIPELINE_CREATING) {
 		return active_pipeline_job == nullptr || active_pipeline_job->finished.load(std::memory_order_acquire);
 	}
@@ -512,8 +515,13 @@ ParticlesExternalGuard::AsyncStepStatus ParticlesExternalGuard::step_async_prepa
 			MutexLock lock(async_state_mutex);
 			active_group = int(g);
 			active_phase = GroupPhase::SHADER_COMPILING;
+			group_compile_starting = true;
 		}
 		shader->version_start_group_compile(shader_version, int(g));
+		{
+			MutexLock lock(async_state_mutex);
+			group_compile_starting = false;
+		}
 		return AsyncStepStatus::IN_PROGRESS;
 	}
 

@@ -7066,6 +7066,16 @@ bool RenderingDeviceDriverVulkan::command_pool_reset(CommandPoolID p_cmd_pool) {
 	ERR_FAIL_COND_V_MSG(err, false, vformat("Couldn't reset Vulkan command pool (VkResult error %d).", err));
 
 	command_pool->bda_scratch_offset = 0;
+	for (uint32_t i = 0; i < command_pool->bda_retired_scratch_buffers.size(); ++i) {
+		CommandPool::RetiredBdaScratch &retired = command_pool->bda_retired_scratch_buffers[i];
+		if (retired.buffer.id != 0) {
+			if (retired.mapped != nullptr) {
+				buffer_unmap(retired.buffer);
+			}
+			buffer_free(retired.buffer);
+		}
+	}
+	command_pool->bda_retired_scratch_buffers.clear();
 
 	return true;
 }
@@ -7081,6 +7091,16 @@ void RenderingDeviceDriverVulkan::command_pool_free(CommandPoolID p_cmd_pool) {
 		}
 		VersatileResource::free(resources_allocator, command_buffer);
 	}
+	for (uint32_t i = 0; i < command_pool->bda_retired_scratch_buffers.size(); ++i) {
+		CommandPool::RetiredBdaScratch &retired = command_pool->bda_retired_scratch_buffers[i];
+		if (retired.buffer.id != 0) {
+			if (retired.mapped != nullptr) {
+				buffer_unmap(retired.buffer);
+			}
+			buffer_free(retired.buffer);
+		}
+	}
+	command_pool->bda_retired_scratch_buffers.clear();
 	if (command_pool->bda_scratch_buffer.id != 0) {
 		if (command_pool->bda_scratch_mapped != nullptr) {
 			buffer_unmap(command_pool->bda_scratch_buffer);
@@ -9553,10 +9573,31 @@ bool RenderingDeviceDriverVulkan::_bda_scratch_upload(CommandBufferInfo *p_cmd_b
 		return false;
 	}
 	CommandPool *pool = p_cmd_buffer->owner_pool;
-	constexpr uint32_t BDA_SCRATCH_CAPACITY = 8u * 1024u * 1024u; // 8 MiB per frame pool (~349k 24B descs = ~85 MiB of 256B chunks).
-	if (unlikely(pool->bda_scratch_buffer.id == 0)) {
+	constexpr uint32_t INITIAL_BDA_SCRATCH_CAPACITY = 256u * 1024u; // 256 KiB initial (grows on demand up to 8 MiB).
+	constexpr uint32_t MAX_BDA_SCRATCH_CAPACITY = 8u * 1024u * 1024u; // 8 MiB max per frame pool.
+	if (unlikely(p_bytes > MAX_BDA_SCRATCH_CAPACITY)) {
+		return false;
+	}
+	uint32_t aligned_off = (pool->bda_scratch_offset + 63u) & ~63u;
+	const bool need_alloc = (pool->bda_scratch_buffer.id == 0) ||
+			(p_bytes > pool->bda_scratch_capacity) ||
+			(aligned_off > pool->bda_scratch_capacity - p_bytes);
+	if (unlikely(need_alloc)) {
+		uint32_t next_cap = pool->bda_scratch_capacity > 0u
+				? MIN(MAX_BDA_SCRATCH_CAPACITY, pool->bda_scratch_capacity * 2u)
+				: INITIAL_BDA_SCRATCH_CAPACITY;
+		while (next_cap < p_bytes && next_cap < MAX_BDA_SCRATCH_CAPACITY) {
+			next_cap = MIN(MAX_BDA_SCRATCH_CAPACITY, next_cap * 2u);
+		}
+		if (next_cap < p_bytes) {
+			return false;
+		}
+		// Avoid unbounded per-frame growth once already at MAX_BDA_SCRATCH_CAPACITY.
+		if (pool->bda_scratch_buffer.id != 0 && pool->bda_scratch_capacity >= MAX_BDA_SCRATCH_CAPACITY) {
+			return false;
+		}
 		BufferID buf = buffer_create(
-				BDA_SCRATCH_CAPACITY,
+				next_cap,
 				BUFFER_USAGE_TRANSFER_FROM_BIT | BUFFER_USAGE_STORAGE_BIT | BUFFER_USAGE_DEVICE_ADDRESS_BIT,
 				MEMORY_ALLOCATION_TYPE_CPU,
 				UINT64_MAX);
@@ -9572,15 +9613,17 @@ bool RenderingDeviceDriverVulkan::_bda_scratch_upload(CommandBufferInfo *p_cmd_b
 			buffer_free(buf);
 			return false;
 		}
+		if (pool->bda_scratch_buffer.id != 0) {
+			// Keep the previous buffer alive until command_pool_reset() so already-recorded
+			// commands in this pool still read valid BDA descriptors.
+			pool->bda_retired_scratch_buffers.push_back({ pool->bda_scratch_buffer, pool->bda_scratch_mapped });
+		}
 		pool->bda_scratch_buffer = buf;
 		pool->bda_scratch_mapped = mapped;
 		pool->bda_scratch_address = bi->device_address;
-		pool->bda_scratch_capacity = BDA_SCRATCH_CAPACITY;
+		pool->bda_scratch_capacity = next_cap;
 		pool->bda_scratch_offset = 0;
-	}
-	const uint32_t aligned_off = (pool->bda_scratch_offset + 63u) & ~63u;
-	if (unlikely(p_bytes > pool->bda_scratch_capacity || aligned_off > pool->bda_scratch_capacity - p_bytes)) {
-		return false;
+		aligned_off = 0;
 	}
 	memcpy(pool->bda_scratch_mapped + aligned_off, p_data, p_bytes);
 	const BufferInfo *bi = (const BufferInfo *)pool->bda_scratch_buffer.id;

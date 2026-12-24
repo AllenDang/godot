@@ -631,6 +631,7 @@ void ParticlesCollisionSceneRD::shutdown() {
 			}
 		}
 		depth_snapshots_by_viewport.clear();
+		depth_snapshot_slot_count.set(0u);
 		for (uint32_t i = 0; i < retired_depth_snapshots.size(); ++i) {
 			if (retired_depth_snapshots[i].is_valid()) {
 				depth_to_drop.push_back(retired_depth_snapshots[i]);
@@ -784,6 +785,7 @@ Error ParticlesCollisionSceneRD::request_viewport_depth_snapshot(
 		return ERR_UNAVAILABLE;
 	}
 	ViewportDepthSlot &slot = depth_snapshots_by_viewport[p_viewport.get_id()];
+	depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 	slot.viewport = p_viewport;
 	slot.default_slab_thickness_m = (p_slab_thickness_m > 0.0f) ? p_slab_thickness_m : 0.50f;
 	slot.default_silhouette_jump_m = (p_silhouette_jump_m > 0.0f) ? p_silhouette_jump_m : 0.50f;
@@ -800,7 +802,7 @@ Error ParticlesCollisionSceneRD::request_viewport_depth_snapshot(
 
 bool ParticlesCollisionSceneRD::has_pending_depth_snapshot_request(RID p_viewport, uint64_t p_frame_number) const {
 	(void)p_frame_number;
-	if (p_viewport.is_null()) {
+	if (p_viewport.is_null() || likely(depth_snapshot_slot_count.get() == 0u)) {
 		return false;
 	}
 	MutexLock lock(snapshot_mutex);
@@ -813,7 +815,7 @@ bool ParticlesCollisionSceneRD::has_pending_depth_snapshot_request(RID p_viewpor
 
 bool ParticlesCollisionSceneRD::has_pending_depth_snapshot_normal_request(RID p_viewport, uint64_t p_frame_number) const {
 	(void)p_frame_number;
-	if (p_viewport.is_null()) {
+	if (p_viewport.is_null() || likely(depth_snapshot_slot_count.get() == 0u)) {
 		return false;
 	}
 	MutexLock lock(snapshot_mutex);
@@ -877,7 +879,7 @@ RID ParticlesCollisionSceneRD::get_depth_snapshot_normal_texture(RID p_viewport)
 }
 
 RID ParticlesCollisionSceneRD::find_viewport_by_render_target(RID p_render_target) {
-	if (p_render_target.is_null()) {
+	if (p_render_target.is_null() || likely(depth_snapshot_slot_count.get() == 0u)) {
 		return RID();
 	}
 	MutexLock lock(snapshot_mutex);
@@ -933,6 +935,7 @@ Error ParticlesCollisionSceneRD::query_and_arm_viewport_depth_pair(
 				ViewportDepthSlot *slot = depth_snapshots_by_viewport.getptr(p_viewport.get_id());
 				if (!slot && p_arm_capture) {
 					ViewportDepthSlot &created = depth_snapshots_by_viewport[p_viewport.get_id()];
+					depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 					created.viewport = p_viewport;
 					slot = &created;
 				}
@@ -995,6 +998,7 @@ Error ParticlesCollisionSceneRD::query_and_arm_viewport_depth_triple(
 				result_err = ERR_INVALID_PARAMETER;
 			} else {
 				ViewportDepthSlot &slot = depth_snapshots_by_viewport[p_viewport.get_id()];
+				depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 				slot.viewport = p_viewport;
 				slot.pending_capture = true;
 				if (p_want_normal) {
@@ -1060,6 +1064,7 @@ Error ParticlesCollisionSceneRD::acquire_depth_snapshot_read_lease(
 		reap_retired_depth_snapshots_locked(to_release);
 
 		ViewportDepthSlot &slot = depth_snapshots_by_viewport[p_viewport.get_id()];
+		depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 		slot.viewport = p_viewport;
 		slot.pending_capture = true;
 		if (slot.render_target.is_null() && RSG::viewport != nullptr && RSG::viewport->viewport_owner.owns(p_viewport)) {
@@ -1181,6 +1186,7 @@ Error ParticlesCollisionSceneRD::acquire_depth_snapshot_read_lease(
 		} else {
 			sample_viewport_id = p_viewport.get_id();
 			ViewportDepthSlot &slot = depth_snapshots_by_viewport[sample_viewport_id];
+			depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 			slot.viewport = p_viewport;
 			slot.default_slab_thickness_m = p_slab_thickness_m;
 			slot.default_silhouette_jump_m = p_silhouette_jump_m;
@@ -1280,6 +1286,7 @@ Error ParticlesCollisionSceneRD::prepare_viewport_depth_snapshot_target(
 		reap_retired_depth_snapshots_locked(to_release);
 
 		ViewportDepthSlot &slot = depth_snapshots_by_viewport[p_viewport.get_id()];
+		depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 		slot.viewport = p_viewport;
 		if (p_render_target.is_valid()) {
 			slot.render_target = p_render_target;
@@ -1386,6 +1393,7 @@ Error ParticlesCollisionSceneRD::finalize_viewport_depth_snapshot_target(
 		reap_retired_depth_snapshots_locked(to_release);
 
 		ViewportDepthSlot &slot = depth_snapshots_by_viewport[p_viewport.get_id()];
+		depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 		slot.viewport = p_viewport;
 		if (p_render_target.is_valid()) {
 			slot.render_target = p_render_target;
@@ -1818,6 +1826,7 @@ void ParticlesCollisionSceneRD::invalidate_viewport_depth_snapshot(RID p_viewpor
 					slot->unpopulated_sentinel.unref();
 				}
 				depth_snapshots_by_viewport.erase(p_viewport.get_id());
+				depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 			}
 		}
 	}

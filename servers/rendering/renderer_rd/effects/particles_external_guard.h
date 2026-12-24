@@ -206,6 +206,7 @@ private:
 	uint32_t completed_group_mask = 0;
 	int active_group = -1;
 	GroupPhase active_phase = GroupPhase::NONE;
+	bool group_compile_starting = false;
 	WorkerThreadPool::TaskID active_pipeline_task = WorkerThreadPool::INVALID_TASK_ID;
 	AsyncPipelineJob *active_pipeline_job = nullptr;
 	mutable Mutex async_state_mutex;
