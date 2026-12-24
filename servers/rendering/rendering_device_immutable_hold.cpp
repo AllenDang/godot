@@ -430,7 +430,12 @@ Error RenderingDevice::_native_immutable_resource_eligibility_locked(RID rid, ui
 				_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
 			buffer->transfer_worker_index = -1;
 		}
-		if (buffer->transfer_worker_index >= 0 || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT)) {
+		const bool readonly_mesh_as_input =
+				buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) &&
+				(buffer->usage.has_flag(RDD::BUFFER_USAGE_VERTEX_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_INDEX_BIT)) &&
+				!buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT);
+		if (buffer->transfer_worker_index >= 0 || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) ||
+				(buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT) && !readonly_mesh_as_input)) {
 			return ERR_UNAVAILABLE;
 		}
 	}
@@ -1364,10 +1369,14 @@ Error RenderingDevice::_production_output_resource_preflight_locked(GDExtensionD
 		// The already-admitted hold dependencies have their own strictly settled
 		// worker gate. A wider disposal-only entry acquires zero physical pins
 		// and may observe this original ordinary buffer's completed transfer.
+		const bool readonly_mesh_as_input =
+				buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) &&
+				(buffer->usage.has_flag(RDD::BUFFER_USAGE_VERTEX_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_INDEX_BIT)) &&
+				!buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT);
 		const bool ordinary_observer = !pins && !qualified && !buffer->native_external_access &&
 				!buffer->native_immutable_retire_requested && buffer->native_disposal.cell.is_null() &&
 				!buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) &&
-				!buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT);
+				(!buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT) || readonly_mesh_as_input);
 		if (!ordinary_observer || !_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
 #ifdef TESTS_ENABLED
 			trace_refusal("buffer_worker", ERR_BUSY, kind);

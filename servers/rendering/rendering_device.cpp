@@ -11901,9 +11901,14 @@ bool RenderingDevice::_transfer_worker_operation_completed_locked(uint32_t p_ind
 
 void RenderingDevice::_settle_completed_mesh_buffer_upload_locked(RID rid) {
 	Buffer *buffer = vertex_buffer_owner.owns(rid) ? vertex_buffer_owner.get_or_null(rid) : static_cast<Buffer *>(index_buffer_owner.get_or_null(rid));
+	const bool readonly_mesh_as_input = buffer &&
+			buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) &&
+			(buffer->usage.has_flag(RDD::BUFFER_USAGE_VERTEX_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_INDEX_BIT)) &&
+			!buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT);
 	if (!buffer || buffer->transfer_worker_index < 0 || !buffer->driver_id || buffer->native_external_access ||
 			buffer->native_immutable_retire_requested || buffer->qualification_return || buffer->native_disposal.cell.is_valid() ||
-			buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT)) {
+			buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) ||
+			(buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT) && !readonly_mesh_as_input)) {
 		return;
 	}
 	if (_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
