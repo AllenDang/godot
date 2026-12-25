@@ -37,6 +37,7 @@
 #import "drivers/apple_embedded/godot_view_controller.h"
 
 #import <UIKit/UIKit.h>
+#import <dispatch/dispatch.h>
 #import <sys/utsname.h>
 
 DisplayServerIOS *DisplayServerIOS::get_singleton() {
@@ -69,32 +70,45 @@ int DisplayServerIOS::screen_get_dpi(int p_screen) const {
 	int screen_count = get_screen_count();
 	ERR_FAIL_INDEX_V(p_screen, screen_count, 72);
 
-	struct utsname systemInfo;
-	uname(&systemInfo);
+	static int cached_dpi = 0;
+	static int cached_dpi_internal = 0;
+	static dispatch_once_t once_token;
+	dispatch_once(&once_token, ^{
+		struct utsname systemInfo;
+		uname(&systemInfo);
+		NSString *machine = [NSString stringWithCString:systemInfo.machine encoding:NSUTF8StringEncoding];
 
-	NSString *string = [NSString stringWithCString:systemInfo.machine encoding:NSUTF8StringEncoding];
-	print_line(String::utf8([string UTF8String]));
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
-	if (@available(iOS 27.1, *)) {
-		if (!GDTAppDelegateService.viewController.godotView.hingeClosed) {
-			NSDictionary *iOSModelToDPI = [GDTDeviceMetrics dpiListInternal];
-			for (NSArray *keyArray in iOSModelToDPI) {
-				if ([keyArray containsObject:string]) {
-					NSNumber *value = iOSModelToDPI[keyArray];
-					return [value intValue];
+		if (@available(iOS 27.1, *)) {
+			NSDictionary *iOSModelToDPIInternal = [GDTDeviceMetrics dpiListInternal];
+			for (NSArray *keyArray in iOSModelToDPIInternal) {
+				if ([keyArray containsObject:machine]) {
+					NSNumber *value = iOSModelToDPIInternal[keyArray];
+					cached_dpi_internal = [value intValue];
+					break;
 				}
 			}
 		}
-	}
 #endif
-	{
 		NSDictionary *iOSModelToDPI = [GDTDeviceMetrics dpiList];
 		for (NSArray *keyArray in iOSModelToDPI) {
-			if ([keyArray containsObject:string]) {
+			if ([keyArray containsObject:machine]) {
 				NSNumber *value = iOSModelToDPI[keyArray];
-				return [value intValue];
+				cached_dpi = [value intValue];
+				break;
 			}
 		}
+	});
+
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+	if (@available(iOS 27.1, *)) {
+		if (!GDTAppDelegateService.viewController.godotView.hingeClosed && cached_dpi_internal > 0) {
+			return cached_dpi_internal;
+		}
+	}
+#endif
+	if (cached_dpi > 0) {
+		return cached_dpi;
 	}
 
 	// If device wasn't found in dictionary
