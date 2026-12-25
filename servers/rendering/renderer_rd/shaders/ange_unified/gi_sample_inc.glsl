@@ -1,5 +1,6 @@
 // Zero-Bake Real-Time Hybrid GI + Multi-Bounce Colored AO + Bent-Normal Specular Occlusion + Kulla-Conty GGX
 
+#ifndef ANGE_GI_SCREEN_AO_ONLY
 // Activision Multi-Bounce Colored Ambient Occlusion (Jimenez et al., SIGGRAPH 2016):
 // Prevents muddy gray/black creases by simulating warm inter-reflection tinted by surface Albedo.
 vec3 ange_multi_bounce_ao(const float visibility, const vec3 surface_albedo) {
@@ -232,6 +233,7 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 	}
 	return mix(vec4(neutral), vec4(gi_sum) * inv_total, confidence);
 }
+#endif // !ANGE_GI_SCREEN_AO_ONLY
 
 // Scalar-only screen AO bilateral fetch for split direct-light passes (zero bent-normal / world-GI fetches).
 float ange_sample_screen_ao_only_clip(const vec3 world_pos, const vec4 clip) {
@@ -289,6 +291,7 @@ float ange_sample_screen_ao_only_clip(const vec3 world_pos, const vec4 clip) {
 	return clamp(1.0 - ange_unified.gi_params0.z * (1.0 - sr_a), 0.04, 1.0);
 }
 
+#ifndef ANGE_GI_SCREEN_AO_ONLY
 vec4 ange_sample_screen_gi_bilateral(const vec3 world_pos, out vec4 bent, out float confidence) {
 	if (!ange_screen_gi_enabled()) {
 		bent = vec4(0.0, 1.0, 0.0, 1.0);
@@ -501,3 +504,4 @@ vec3 ange_sky_irradiance(const vec3 native_ambient, const float sky_visibility, 
 	vec3 directional = mix(native_ambient * sky_visibility, aperture.rgb, aperture.a);
 	return 0.04 * native_ambient + 0.96 * directional;
 }
+#endif // !ANGE_GI_SCREEN_AO_ONLY

@@ -7429,13 +7429,11 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	MTL::PipelineOption options = MTL::PipelineOptionNone;
 	MTL::BinaryArchive *arc = local_archive.get();
 	NS::Error *error = nullptr;
-	bool arc_loaded_from_disk = false;
 	bool arc_probed_hit = false;
 	bool render_archive_reached_cap = false;
 	if (arc && !needs_frag_slot_remap) {
 		MutexLock lock(archive_mutex);
 		if (archive.get() == arc) {
-			arc_loaded_from_disk = archive_loaded_from_disk;
 			local_archive_layer_count = archive_readonly_count;
 			for (uint32_t li = 0; li < local_archive_layer_count; ++li) {
 				local_archive_layers[li] = archive_readonly_layers[li];
@@ -7469,7 +7467,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 				NS::SharedPtr<NS::Array> archives = NS::TransferPtr(NS::Array::array(arc_objs, arc_count)->retain());
 				desc->setBinaryArchives(archives.get());
 			}
-			if (arc_count > 0 && arc_loaded_from_disk && !archive_fail_on_miss) {
+			if (arc_count > 0 && !archive_fail_on_miss) {
 				NS::Error *probe_err = nullptr;
 				pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &probe_err));
 				if (probe_err == nullptr && pipeline->state) {
@@ -7477,11 +7475,17 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 				} else {
 					pipeline->state.reset();
 				}
-			}
-			if (!pipeline->state) {
+			} else if (archive_fail_on_miss) {
 				pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
-				arc_probed_hit = archive_fail_on_miss && error == nullptr && pipeline->state;
+				arc_probed_hit = error == nullptr && pipeline->state;
 			}
+		}
+		if (!pipeline->state && !archive_fail_on_miss) {
+			desc->setBinaryArchives(nullptr);
+#if defined(IOS_ENABLED)
+			MutexLock ios_compile_lock(ios_pso_compile_mutex);
+#endif
+			pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
 		}
 		const bool can_archive_render_pipeline =
 				desc->vertexFunction() != nullptr &&
@@ -7522,6 +7526,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		if (archive_fail_on_miss && !needs_frag_slot_remap) {
 			ERR_FAIL_V_MSG(PipelineID(), "Missing Metal render pipeline archive.");
 		}
+#if defined(IOS_ENABLED)
+		MutexLock ios_compile_lock(ios_pso_compile_mutex);
+#endif
 		pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
 	}
 	pipeline->shader = shader;
@@ -7798,7 +7805,6 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 	NS::SharedPtr<MTL::BinaryArchive> local_compute_layers[MAX_READONLY_ARCHIVE_LAYERS];
 	uint32_t local_compute_layer_count = 0;
 	bool already_in_compute_archive = false;
-	bool compute_arc_loaded_from_disk = false;
 	bool compute_arc_probed_hit = false;
 	bool compute_archive_reached_cap = false;
 	bool render_archive_reached_cap = false;
@@ -7806,7 +7812,6 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 		MutexLock lock(compute_archive_mutex);
 		if (compute_archive.get() == compute_arc) {
 			already_in_compute_archive = compute_archive_known_keys.has(cache_key);
-			compute_arc_loaded_from_disk = compute_archive_loaded_from_disk;
 			local_compute_layer_count = compute_archive_readonly_count;
 			for (uint32_t li = 0; li < local_compute_layer_count; ++li) {
 				local_compute_layers[li] = compute_archive_readonly_layers[li];
@@ -7850,7 +7855,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 				NS::SharedPtr<NS::Array> archives = NS::TransferPtr(NS::Array::array(arc_objs, arc_count)->retain());
 				desc->setBinaryArchives(archives.get());
 			}
-			if (arc_count > 0 && compute_arc && !already_in_compute_archive && compute_arc_loaded_from_disk && !archive_fail_on_miss) {
+			if (arc_count > 0 && !archive_fail_on_miss) {
 				NS::Error *probe_err = nullptr;
 				state = NS::TransferPtr(device->newComputePipelineState(desc.get(), MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &probe_err));
 				if (probe_err == nullptr && state) {
@@ -7858,11 +7863,17 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 				} else {
 					state.reset();
 				}
-			}
-			if (!state) {
+			} else if (archive_fail_on_miss) {
 				state = NS::TransferPtr(device->newComputePipelineState(desc.get(), options, nullptr, &error));
-				compute_arc_probed_hit = archive_fail_on_miss && error == nullptr && state;
+				compute_arc_probed_hit = error == nullptr && state;
 			}
+		}
+		if (!state && !archive_fail_on_miss) {
+			desc->setBinaryArchives(nullptr);
+#if defined(IOS_ENABLED)
+			MutexLock ios_compile_lock(ios_pso_compile_mutex);
+#endif
+			state = NS::TransferPtr(device->newComputePipelineState(desc.get(), options, nullptr, &error));
 		}
 
 		if (error == nullptr && state) {
@@ -7910,6 +7921,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 		if (archive_fail_on_miss) {
 			ERR_FAIL_V_MSG(PipelineID(), "Missing Metal compute pipeline archive.");
 		}
+#if defined(IOS_ENABLED)
+		MutexLock ios_compile_lock(ios_pso_compile_mutex);
+#endif
 		state = NS::TransferPtr(device->newComputePipelineState(desc.get(), options, nullptr, &error));
 	}
 	if (error != nullptr || !state) {
@@ -8741,6 +8755,9 @@ bool RenderingDeviceDriverMetal::has_feature(Features p_feature) {
 			return true;
 		case SUPPORTS_DUAL_SRC_BLEND:
 			return true;
+		case SUPPORTS_COLOR_INPUT_SELF_READ:
+			return device->supportsFamily(MTL::GPUFamilyApple2) &&
+					(OS::get_singleton() == nullptr || OS::get_singleton()->get_environment("GODOT_MTL_DISABLE_FBFETCH") != "1");
 		default:
 			return false;
 	}

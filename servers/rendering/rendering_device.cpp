@@ -5049,9 +5049,12 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 			} else {
 				ERR_FAIL_INDEX_V_MSG(attachment, p_attachments.size(), RDD::RenderPassID(), "Invalid framebuffer format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), input attachment (" + itos(j) + ").");
 				ERR_FAIL_COND_V_MSG(!(p_attachments[attachment].usage_flags & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT), RDD::RenderPassID(), "Invalid framebuffer format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it isn't marked as an input texture.");
-				ERR_FAIL_COND_V_MSG(attachment_last_pass[attachment] == i, RDD::RenderPassID(), "Invalid framebuffer format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it already was used for something else before in this pass.");
-				reference.attachment = attachment_remap[attachment];
 				const bool is_depth_stencil = (p_attachments[attachment].usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+				const bool allow_color_self_read = !is_depth_stencil &&
+						p_driver->has_feature(SUPPORTS_COLOR_INPUT_SELF_READ) &&
+						pass->color_attachments.has(attachment);
+				ERR_FAIL_COND_V_MSG(attachment_last_pass[attachment] == i && !allow_color_self_read, RDD::RenderPassID(), "Invalid framebuffer format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it already was used for something else before in this pass.");
+				reference.attachment = attachment_remap[attachment];
 				if (is_depth_stencil) {
 					ERR_FAIL_COND_V_MSG(!p_driver->has_feature(SUPPORTS_DEPTH_INPUT_ATTACHMENT), RDD::RenderPassID(), "The driver does not support depth input attachments.");
 					reference.layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;

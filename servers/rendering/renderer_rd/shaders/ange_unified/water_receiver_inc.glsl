@@ -1,3 +1,4 @@
+#ifndef ANGE_WATER_RECEIVER_WET_ONLY
 // Fast single-gather water surface elevation for caustic receivers (channel 0 only).
 float water_receiver_surface_y_above(vec3 wp) {
 	vec4 bounds = ange_unified.water_height_grid_bounds;
@@ -52,6 +53,7 @@ float water_receiver_surface_y(vec2 xz) {
 	}
 	return -65504.0;
 }
+#endif // !ANGE_WATER_RECEIVER_WET_ONLY
 
 // Grid texels store surface elevation and top of wet band. Filter valid
 // pairs together; the dry half-float sentinel must never enter a weighted sum.
@@ -86,6 +88,7 @@ vec2 water_receiver_heights_at(vec3 wp) {
 	return vec2(-65504.0);
 }
 
+#ifndef ANGE_WATER_RECEIVER_WET_ONLY
 vec2 water_receiver_heights(vec2 xz) {
 	vec4 bounds = ange_unified.water_height_grid_bounds;
 	vec2 uv = (xz - bounds.xy) * bounds.z;
@@ -107,6 +110,7 @@ vec2 water_receiver_heights(vec2 xz) {
 	}
 	return vec2(-65504.0);
 }
+#endif // !ANGE_WATER_RECEIVER_WET_ONLY
 
 float water_capillary_noise(vec2 p) {
 	vec2 cell = floor(p);
@@ -142,6 +146,7 @@ void water_wet_material(vec3 p, float abs_world_ny, vec2 heights, inout vec3 bas
 	rough = mix(rough, mix(mix(0.14, 0.12, film), 0.06, max(grain, trails)), wet);
 }
 
+#ifndef ANGE_WATER_RECEIVER_WET_ONLY
 vec3 water_receiver_sun(vec3 world, float surface, vec3 sun) {
 	float depth = surface - world.y;
 	if (surface <= -1e4 || depth <= 0.08 || sun.y <= 0.0) {
@@ -186,3 +191,4 @@ vec3 water_receiver_sun(vec3 world, float surface, vec3 sun) {
 	half gain = min(half(cp.z * cp.w), mix(half(0.28), half(0.36), focus));
 	return vec3(hvec3(1.0) + caustic * (gain * focus * half(exp2(-0.317393 * depth))));
 }
+#endif // !ANGE_WATER_RECEIVER_WET_ONLY

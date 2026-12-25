@@ -860,6 +860,8 @@ void SceneShaderAngeUnified::init(const String p_defines, bool p_disable_ubersha
 			for (uint32_t ubershader = 0; ubershader < 2; ubershader++) {
 				String base_define = fp16 ? "\n#define EXPLICIT_FP16\n" : "";
 				const int core_group = fp16 ? (ubershader ? SHADER_GROUP_FP16_UBERSHADER : SHADER_GROUP_FP16) : (ubershader ? SHADER_GROUP_FP32_UBERSHADER : SHADER_GROUP_FP32);
+				const int color_group = fp16 ? (ubershader ? SHADER_GROUP_FP16_UBERSHADER : SHADER_GROUP_COLOR_FP16) : (ubershader ? SHADER_GROUP_FP32_UBERSHADER : SHADER_GROUP_COLOR_FP32);
+				const int shadow_group = fp16 ? (ubershader ? SHADER_GROUP_FP16_UBERSHADER : SHADER_GROUP_SHADOW_FP16) : (ubershader ? SHADER_GROUP_FP32_UBERSHADER : SHADER_GROUP_SHADOW_FP32);
 				const int lightmap_group = fp16 ? SHADER_GROUP_LIGHTMAP_FP16 : SHADER_GROUP_LIGHTMAP_FP32;
 				const int shadow_dp_group = fp16 ? SHADER_GROUP_SHADOW_DP_FP16 : SHADER_GROUP_SHADOW_DP_FP32;
 				const int depth_material_group = fp16 ? SHADER_GROUP_DEPTH_MATERIAL_FP16 : SHADER_GROUP_DEPTH_MATERIAL_FP32;
@@ -879,11 +881,13 @@ void SceneShaderAngeUnified::init(const String p_defines, bool p_disable_ubersha
 					gbuf_define += "#define HAS_GBUF_DEPTH_OUT\n";
 				}
 
+				// Only GBUFFER_PASS is enabled eagerly; COLOR_PASS (heavy forward lighting)
+				// and SHADOW_PASS compile lazily per material via ShaderData::get_shader_variant().
 				const bool core_default_enabled = !ubershader && (uint32_t(use_fp16) == fp16);
 				shader_versions.push_back(ShaderRD::VariantDefine(core_group, gbuf_define, core_default_enabled)); // SHADER_VERSION_GBUFFER_PASS
-				shader_versions.push_back(ShaderRD::VariantDefine(core_group, base_define + "", core_default_enabled)); // SHADER_VERSION_COLOR_PASS
+				shader_versions.push_back(ShaderRD::VariantDefine(color_group, base_define + "", false)); // SHADER_VERSION_COLOR_PASS
 				shader_versions.push_back(ShaderRD::VariantDefine(lightmap_group, base_define + "\n#define USE_LIGHTMAP\n", false)); // SHADER_VERSION_LIGHTMAP_COLOR_PASS
-				shader_versions.push_back(ShaderRD::VariantDefine(core_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", core_default_enabled)); // SHADER_VERSION_SHADOW_PASS
+				shader_versions.push_back(ShaderRD::VariantDefine(shadow_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", false)); // SHADER_VERSION_SHADOW_PASS
 				shader_versions.push_back(ShaderRD::VariantDefine(shadow_dp_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_DUAL_PARABOLOID\n#define SHADOW_PASS\n", false)); // SHADER_VERSION_SHADOW_PASS_DP
 				shader_versions.push_back(ShaderRD::VariantDefine(depth_material_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_MATERIAL\n", false)); // SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL
 				shader_versions.push_back(ShaderRD::VariantDefine(rsm_group, base_define + "\n#define MODE_RSM\n", false)); // SHADER_VERSION_RSM_PASS

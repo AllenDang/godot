@@ -1633,17 +1633,35 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			eff_upscaler != ViewportPostFX::METALFX &&
 			(fx.profile == ViewportPostFX::AAA || fx.upscaler != ViewportPostFX::AUTO);
 	const bool compact_export = !is_reflection_probe && (scene_state.need_normal_roughness || temporal_normals);
-	// Dual-source blending needs a single color attachment and a common air path.
-	const bool dual_fog = use_dual_src_tile_fog && !compact_export && !is_reflection_probe && !use_msaa && !is_multiview &&
-			!prepare_deferred_fog && !p_render_data->transparent_bg && !camera_in_water &&
-			active_ubo_cpu.water_view.extinction[3] == 0.0f && active_ubo_cpu.water_reflection_params[3] == 0.0f &&
-			(NearVolumetricFog::mode(rb.ptr()) != 0 || p_render_data->scene_data->aerial_perspective_parameters.x > 0.0f);
-	p_render_data->scene_data->dual_source_fog = dual_fog;
-	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required || use_contact_shadows;
-	_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid(), false, radiance_texture);
 	RendererEnvironmentStorage::HeightFogData fog;
+	bool env_has_legacy_fog = false;
 	if (is_environment(p_render_data->environment)) {
 		fog = RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment);
+		env_has_legacy_fog = environment_get_fog_enabled(p_render_data->environment);
+	}
+	const bool tile_camera_water_active = camera_in_water || active_ubo_cpu.water_view.extinction[3] != 0.0f || active_ubo_cpu.water_reflection_params[3] != 0.0f;
+	const bool tile_fog_active = NearVolumetricFog::mode(rb.ptr()) != 0 ||
+			p_render_data->scene_data->aerial_perspective_parameters.x > 0.0f ||
+			p_render_data->scene_data->aerial_perspective_parameters.y > 0.0f ||
+			p_render_data->scene_data->aerial_perspective_parameters.z > 0.0f ||
+			fog.options[2] > 0.0f || fog.options[1] > 0.0f || env_has_legacy_fog;
+	const bool split_tile_eligible = !is_reflection_probe && !use_msaa && !is_multiview &&
+			!prepare_deferred_fog && !p_render_data->transparent_bg &&
+			!gbuffer_has_fractional_alpha && !tile_lights.has_negative_light;
+	AngeGpuDriverQuirks::TileFogComposeMode tile_fog_mode = AngeGpuDriverQuirks::TILE_FOG_INLINE;
+	if (split_tile_eligible && (tile_fog_active || tile_camera_water_active)) {
+		AngeGpuDriverQuirks::TileFogComposeMode chosen = driver_quirks.choose_tile_fog_mode(tile_camera_water_active);
+		// Transient lit_color subpass cannot preserve a pre-loaded canvas background on attachment 0.
+		if (chosen == AngeGpuDriverQuirks::TILE_FOG_TRANSIENT_SUBPASS && (load_color || copy_canvas)) {
+			chosen = AngeGpuDriverQuirks::TILE_FOG_INLINE;
+		}
+		tile_fog_mode = chosen;
+	}
+	const bool deferred_tile_fog = (tile_fog_mode != AngeGpuDriverQuirks::TILE_FOG_INLINE);
+	p_render_data->scene_data->dual_source_fog = deferred_tile_fog;
+	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required || use_contact_shadows;
+	_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid(), false, radiance_texture);
+	if (is_environment(p_render_data->environment)) {
 		if (fog.options[2] > 0.0f) {
 			base_forward_features |= SceneShaderAngeUnified::FWD_NATIVE_HEIGHT_FOG;
 		}
@@ -2015,7 +2033,23 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (profile) {
 			RD::get_singleton()->capture_timestamp(String(pass_profile) + "/begin");
 		}
-		RID main_fb = rb_data->get_main_multipass_fb(tile_target, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity, fused_water_layout);
+		uint32_t fog_subpass_mode = TILE_FOG_SUBPASS_NONE;
+		if (tile_fog_mode == AngeGpuDriverQuirks::TILE_FOG_METAL_FBFETCH) {
+			fog_subpass_mode = TILE_FOG_SUBPASS_METAL_FBFETCH;
+		} else if (tile_fog_mode == AngeGpuDriverQuirks::TILE_FOG_TRANSIENT_SUBPASS) {
+			fog_subpass_mode = TILE_FOG_SUBPASS_TRANSIENT_LIT;
+		} else if (tile_fog_mode == AngeGpuDriverQuirks::TILE_FOG_DUAL_SRC && compact_export) {
+			fog_subpass_mode = TILE_FOG_SUBPASS_DUAL_SRC;
+		}
+		// Guard against exceeding 8 color clear attachments on rare !hw_depth_input + flora + vel + compact + lit_color layouts.
+		const uint32_t base_clear_count = 4u + (hw_depth_input ? 0u : 1u) +
+				(use_flora_tile_vis ? (1u + (flora_has_velocity && !flora_desktop_compute ? 1u : 0u)) : 0u) +
+				(compact_export ? 1u : 0u) + (tile_output ? 1u : 0u);
+		const bool active_deferred_fog = deferred_tile_fog && !(fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT && base_clear_count >= 8u);
+		if (!active_deferred_fog) {
+			fog_subpass_mode = TILE_FOG_SUBPASS_NONE;
+		}
+		RID main_fb = rb_data->get_main_multipass_fb(tile_target, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity, fused_water_layout, fog_subpass_mode);
 		RD::FramebufferFormatID main_fb_fmt = RD::get_singleton()->framebuffer_get_format(main_fb);
 
 		if (hw_depth_input && copy_canvas && !is_multiview) {
@@ -2060,6 +2094,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			DEV_ASSERT(clears.size() < 8);
 			clear_flags |= uint32_t(RD::DRAW_IGNORE_COLOR_0) << clears.size();
 			clears.push_back(Color());
+		}
+		if (fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT) {
+			DEV_ASSERT(clears.size() < 8);
+			clear_flags |= uint32_t(RD::DRAW_CLEAR_COLOR_0) << clears.size();
+			clears.push_back(Color(0, 0, 0, 0));
 		}
 		const RID depth_ping = rb_data->get_depth_ping(rb_data->curr_depth_ping);
 		const bool discard_gbuf_depth = !hw_depth_input && (discard_tile_depth || discard_replaced_depth);
@@ -2265,10 +2304,22 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 
 			TilePipelineKey fog_key = tkey;
-			fog_key.variant = TILE_SHADER_FOG;
+			const bool fog_uses_compose = (fog_subpass_mode == TILE_FOG_SUBPASS_METAL_FBFETCH || fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT);
+			if (fog_uses_compose) {
+				fog_key.variant = tile_camera_water_active ? TILE_SHADER_FOG_WATER_COMPOSE : TILE_SHADER_FOG_COMPOSE;
+				fog_key.has_compact_attachment = false;
+			} else {
+				fog_key.variant = TILE_SHADER_FOG;
+				if (fog_subpass_mode == TILE_FOG_SUBPASS_DUAL_SRC) {
+					fog_key.has_compact_attachment = false;
+				}
+			}
 			const auto fog_spec = tile_spec;
-			if (dual_fog) {
-				tkey.view_features &= ~(TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_FOG_DEBUG);
+			const bool has_fog_pass_draw = active_deferred_fog &&
+					((fog_key.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_FOG_DEBUG | TILE_CAMERA_WATER)) != 0u ||
+							(!fog_spec.disable_fog && env_has_legacy_fog));
+			if (active_deferred_fog) {
+				tkey.view_features &= ~(TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_FOG_DEBUG | TILE_CAMERA_WATER | TILE_CAMERA_WATER_SUBMERGED);
 				tile_spec.disable_fog = true;
 			}
 			uint32_t tile_variant = compact_export ? TILE_SHADER_COMPACT_NORMAL : 0u;
@@ -2289,6 +2340,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 
 			tile_lighting_constants.probe_count = probe_count;
+			const RID fog_scene_color_in = (fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT)
+					? rb_data->lit_color
+					: (tile_output ? rb_data->tile_color : rb->get_internal_texture());
 			auto draw_tile = [&](TilePipelineKey p_key, const SceneShaderAngeUnified::ShaderSpecialization &p_spec) {
 				p_key.spec_packed_0 = p_spec.packed_0;
 				p_key.spec_packed_1 = p_spec.packed_1;
@@ -2296,13 +2350,24 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				const RID shader = _get_tile_lighting_shader(p_key.variant);
 				const RID pipeline = _get_tile_lighting_pipeline(p_key, shader);
 				const RID base_set = _get_tile_base_uniform_set(p_key.variant, shader);
-				const RID rp_set = resolve_main_rp_uset(shader, RENDER_LIST_OPAQUE, (p_key.variant < TILE_SHADER_LOCAL_FIRST || (p_key.variant >= TILE_SHADER_DIR_FIRST && p_key.variant < TILE_SHADER_FOG)) && p_render_data->directional_light_count > 0);
-				const uint32_t pass_slot = p_key.variant == TILE_SHADER_FOG ? 4u : p_key.variant >= TILE_SHADER_DIR_FIRST ? 3u
-						: p_key.variant >= TILE_SHADER_INDIRECT_FIRST													  ? 0u
-						: p_key.variant >= TILE_SHADER_SHARP_FIRST														  ? 2u
-						: p_key.variant >= TILE_SHADER_LOCAL_FIRST														  ? 1u
-																														  : 0u;
-				const RID gbuf_set = rb_data->get_gbuffer_input_uniform_set(shader, pass_slot);
+				const bool is_fog_compose_draw = (p_key.variant == TILE_SHADER_FOG_COMPOSE || p_key.variant == TILE_SHADER_FOG_WATER_COMPOSE);
+				const bool uses_dir_shadow = ((p_key.variant < TILE_SHADER_LOCAL_FIRST || (p_key.variant >= TILE_SHADER_DIR_FIRST && p_key.variant < TILE_SHADER_FOG)) && p_render_data->directional_light_count > 0);
+				const RID rp_set = resolve_main_rp_uset(shader, RENDER_LIST_OPAQUE, uses_dir_shadow);
+				uint32_t gbuf_slot = 0u;
+				if (p_key.variant == TILE_SHADER_FOG) {
+					gbuf_slot = 4u;
+				} else if (p_key.variant >= TILE_SHADER_DIR_FIRST) {
+					gbuf_slot = 3u;
+				} else if (p_key.variant >= TILE_SHADER_INDIRECT_FIRST) {
+					gbuf_slot = 0u;
+				} else if (p_key.variant >= TILE_SHADER_SHARP_FIRST) {
+					gbuf_slot = 2u;
+				} else if (p_key.variant >= TILE_SHADER_LOCAL_FIRST) {
+					gbuf_slot = 1u;
+				}
+				const RID gbuf_set = is_fog_compose_draw
+						? rb_data->get_fog_compose_input_uniform_set(shader, fog_scene_color_in)
+						: rb_data->get_gbuffer_input_uniform_set(shader, gbuf_slot);
 
 				RD *rd = RD::get_singleton();
 				rd->draw_list_bind_render_pipeline(draw_list, pipeline);
@@ -2323,51 +2388,78 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			const bool has_local_lights = tile_spec.omni_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE ||
 					tile_spec.spot_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE ||
 					tile_spec.area_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE;
-			// The water lens takes derivatives of the combined radiance, and RGB transmission cannot be stored in the scalar blend weight.
-			const bool split_common = (tkey.view_features & TILE_AERIAL_PERSPECTIVE) == 0u && (tkey.view_features & TILE_CAMERA_WATER) == 0u && !is_reflection_probe && !use_msaa && !is_multiview &&
-					!p_render_data->transparent_bg && !gbuffer_has_fractional_alpha &&
-					!tile_lights.has_negative_light &&
-					rb->get_base_data_format() == RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-			// Clearcoat attenuates the base lobe and traces a second reflection.
-			// ARM Mali Valhall stays on the same occupancy tier with GI active, so extra
-			// fullscreen draws outweigh the smaller shader (+1.54 ms on Mali-G615 MC6).
-			const bool split_sharp_refl = split_common &&
+			// Works on BOTH B10G11R11F (32 bpp) and RGBA16F across iOS Metal & Android Vulkan (Adreno/Mali/PowerVR).
+			// Split direct passes compute direct_ao inline, and tail Fog/AP/CameraWater runs after all lighting passes.
+			const bool split_common = split_tile_eligible &&
+					(active_deferred_fog || (!tile_fog_active && !tile_camera_water_active));
+			const bool is_mali_coarse = (driver_quirks.tile_split_policy == AngeGpuDriverQuirks::TILE_SPLIT_MALI_COARSE);
+			// ARM Mali Valhall stays on the same occupancy tier with GI active, so extra fullscreen
+			// draws outweigh the smaller shader (+1.54 ms on Mali-G615 MC6). Mali keeps Base(Indirect+Dir+SharpRefl)
+			// fused in 1 draw while still stripping Local/Area lights & Fog/AP/CameraWater out of the base shader.
+			const bool split_sharp_refl = split_common && !is_mali_coarse &&
 					(tile_variant & TILE_SHADER_WORLD_REFLECTIONS) != 0u &&
-					(tkey.view_features & TILE_HAS_CLEARCOAT) == 0u &&
-					RD::get_singleton()->get_device_vendor_name() != "ARM";
+					(tkey.view_features & TILE_HAS_CLEARCOAT) == 0u;
 			const bool split_local = split_common &&
-					active_ubo_cpu.capsule_and_zbin_counts[3] > 0u && has_local_lights &&
-					((tile_variant & TILE_SHADER_WORLD_REFLECTIONS) == 0u || split_sharp_refl);
-			if (split_sharp_refl || split_local) {
-				// 1A: Keep directional shadows, GI, fog and optional normal export.
-				// SceneColor alpha carries direct AO * fog transmittance only when Local follows.
+					active_ubo_cpu.capsule_and_zbin_counts[3] > 0u && has_local_lights;
+			const bool split_dir_and_indirect = split_common && !is_mali_coarse;
+			if (split_common) {
 				constexpr uint32_t local_features = TILE_OMNI_SHADOWS | TILE_SPOT_SHADOWS | TILE_PUNCTUAL_SHADOWS | TILE_AREA_TEXTURE;
+				constexpr uint32_t dir_only_features = TILE_DIRECTIONAL_SHADOWS | TILE_DIRECTIONAL_LIGHT_SIZE | TILE_CONTACT_SHADOWS |
+						TILE_SDSM_ACTIVE | TILE_DIR_SHADOW_MINMAX | TILE_WATER_RECEIVER | TILE_WATER_WAVE_FIELD | TILE_WATER_CAUSTIC_CHROMA;
 				TilePipelineKey tkey_base = tkey;
-				tkey_base.variant = _tile_base_variant(tile_variant);
 				tkey_base.view_features &= ~local_features;
-				tkey_base.preserve_alpha = !split_local;
+				tkey_base.preserve_alpha = true;
 				SceneShaderAngeUnified::ShaderSpecialization base_spec = tile_spec;
 				base_spec.omni_lights = base_spec.spot_lights = base_spec.area_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
 				base_spec.use_light_projector = false;
 				base_spec.use_light_soft_shadows = false;
 				base_spec.tile_area_shadows = false;
-				const bool split_dir = dual_fog && split_local && p_render_data->directional_light_count > 0;
-				const uint32_t extended = (tile_variant & TILE_SHADER_EXTENDED_SHADING) ? 1u : 0u;
-				if (split_dir) {
-					tkey_base.variant = TILE_SHADER_INDIRECT_FIRST + extended + (split_sharp_refl ? 2u : 0u);
-				}
-				draw_tile(tkey_base, base_spec);
-				if (split_dir) {
-					TilePipelineKey dir_key = tkey_base;
-					dir_key.variant = TILE_SHADER_DIR_FIRST + extended;
-					draw_tile(dir_key, base_spec);
+
+				if (split_dir_and_indirect) {
+					const uint32_t extended = (tile_variant & TILE_SHADER_EXTENDED_SHADING) ? 1u : 0u;
+					const uint32_t ind_base = compact_export ? TILE_SHADER_INDIRECT_MRT_FIRST : TILE_SHADER_INDIRECT_FIRST;
+					uint32_t refl_slot = 0u;
+					if (split_sharp_refl) {
+						refl_slot = 2u;
+					} else if ((tile_variant & TILE_SHADER_WORLD_REFLECTIONS) != 0u) {
+						refl_slot = 4u;
+					}
+					TilePipelineKey ind_key = tkey_base;
+					ind_key.variant = ind_base + extended + refl_slot;
+					ind_key.view_features &= ~(dir_only_features | TILE_CHECK_RECEIVER_MASK);
+					SceneShaderAngeUnified::ShaderSpecialization ind_spec = base_spec;
+					ind_spec.directional_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+					ind_spec.use_directional_soft_shadows = false;
+					ind_spec.directional_soft_shadow_samples = 0;
+					ind_spec.directional_penumbra_shadow_samples = 0;
+					draw_tile(ind_key, ind_spec);
+
+					if (p_render_data->directional_light_count > 0) {
+						const uint32_t dir_base = compact_export ? TILE_SHADER_DIR_MRT_FIRST : TILE_SHADER_DIR_FIRST;
+						TilePipelineKey dir_key = tkey_base;
+						dir_key.variant = dir_base + extended;
+						dir_key.view_features &= dir_only_features | TILE_HAS_FOLIAGE | TILE_HAS_CLEARCOAT | TILE_HAS_CHARACTER |
+								TILE_CHECK_RECEIVER_MASK | TILE_SCREEN_GI | TILE_CAPSULE_AO | TILE_NO_DEBUG_DISABLED |
+								TILE_WORKING_ACESCG | TILE_EARLY_STENCIL | TILE_ORTHO_CAMERA;
+						SceneShaderAngeUnified::ShaderSpecialization dir_spec = {};
+						dir_spec.directional_lights = base_spec.directional_lights;
+						dir_spec.use_directional_soft_shadows = base_spec.use_directional_soft_shadows;
+						dir_spec.directional_soft_shadow_samples = base_spec.directional_soft_shadow_samples;
+						dir_spec.directional_penumbra_shadow_samples = base_spec.directional_penumbra_shadow_samples;
+						dir_spec.luminance_multiplier = base_spec.luminance_multiplier;
+						draw_tile(dir_key, dir_spec);
+					}
+				} else {
+					// ARM Mali coarse path: 1 draw for Indirect + Dir (+ SharpRefl), with Local & Fog stripped.
+					tkey_base.variant = _tile_base_variant(tile_variant);
+					draw_tile(tkey_base, base_spec);
 				}
 
 				if (split_sharp_refl) {
-					// 1B: Add the complete glossy IBL lobe with its own fog transmittance.
+					// Add glossy world reflection lobe (pre-fog when tail fog pass is active).
 					TilePipelineKey tkey_sharp = tkey;
 					tkey_sharp.variant = _tile_sharp_variant(tile_variant, compact_export);
-					tkey_sharp.preserve_alpha = false;
+					tkey_sharp.preserve_alpha = true;
 					tkey_sharp.view_features &= TILE_WORLD_REFLECTIONS | TILE_HAS_FOLIAGE | TILE_HAS_CHARACTER |
 							TILE_WORLD_GI | TILE_VOXEL_LOBE_C0 | TILE_SCREEN_GI | TILE_CAPSULE_AO | TILE_NO_DEBUG_DISABLED |
 							TILE_SKY_CAPTURE_BLEND | TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_ORTHO_CAMERA | TILE_FOG_DEBUG | TILE_WORKING_ACESCG | TILE_EARLY_STENCIL;
@@ -2382,11 +2474,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				}
 
 				if (split_local) {
-					// 1C: Only local lights and shared material features affect this pipeline.
+					// Scissored Z-bin local lights (Omni/Spot/Area LTC) with inline direct_ao.
 					TilePipelineKey tkey_local = tkey;
 					tkey_local.variant = _tile_local_variant(tile_variant, compact_export);
 					tkey_local.view_features &= local_features | TILE_HAS_FOLIAGE | TILE_HAS_CLEARCOAT | TILE_HAS_CHARACTER |
-							TILE_CHECK_RECEIVER_MASK | TILE_WORKING_ACESCG | TILE_EARLY_STENCIL;
+							TILE_CHECK_RECEIVER_MASK | TILE_SCREEN_GI | TILE_CAPSULE_AO | TILE_NO_DEBUG_DISABLED |
+							TILE_WORKING_ACESCG | TILE_EARLY_STENCIL | TILE_ORTHO_CAMERA;
 					SceneShaderAngeUnified::ShaderSpecialization local_spec = {};
 					local_spec.omni_lights = tile_spec.omni_lights;
 					local_spec.spot_lights = tile_spec.spot_lights;
@@ -2404,8 +2497,91 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				tkey.variant = tile_variant;
 				draw_tile(tkey, tile_spec);
 			}
-			if (dual_fog) {
+			if (fog_subpass_mode == TILE_FOG_SUBPASS_NONE && has_fog_pass_draw) {
 				draw_tile(fog_key, fog_spec);
+			}
+		}
+		if (fog_subpass_mode != TILE_FOG_SUBPASS_NONE) {
+			draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+			if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
+				// Reconstruct tail fog/water draw in dedicated Subpass 1b (Metal FBFetch / Vulkan Dual-Src+MRT / Vulkan lit_color).
+				const uint32_t fog_subpass_idx = RD::get_singleton()->draw_list_get_current_pass();
+				const bool fog_uses_compose = (fog_subpass_mode == TILE_FOG_SUBPASS_METAL_FBFETCH || fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT);
+				TilePipelineKey fog_key;
+				fog_key.fb_format = main_fb_fmt;
+				fog_key.subpass = fog_subpass_idx;
+				fog_key.has_compact_attachment = false;
+				fog_key.variant = fog_uses_compose
+						? (tile_camera_water_active ? TILE_SHADER_FOG_WATER_COMPOSE : TILE_SHADER_FOG_COMPOSE)
+						: TILE_SHADER_FOG;
+				SceneShaderAngeUnified::ShaderSpecialization fog_spec = base_specialization;
+				const auto *scene = p_render_data->scene_data;
+				const bool ortho = scene->cam_projection.is_orthogonal();
+				if (ortho) {
+					fog_key.view_features |= TILE_ORTHO_CAMERA;
+				}
+				const bool native_height_fog = fog.options[2] > 0.0f;
+				const Vector4 &ap = scene->aerial_perspective_parameters;
+				const bool aerial = ap.x > 0.0f || ap.y > 0.0f;
+				const bool air_debug = ap.z > 0.0f || fog.options[1] > 0.0f;
+				if (air_debug) {
+					fog_key.view_features |= TILE_FOG_DEBUG;
+				}
+				if (native_height_fog) {
+					fog_spec.disable_fog = true;
+				}
+				constexpr float ap_start = 100.0f;
+				const float fog_start = native_height_fog ? fog.density[3] : 0.0f;
+				const float limit = aerial ? MAX(fog_start, ap_start) : fog_start;
+				const real_t max_opaque_dist = !air_debug && !ortho && !is_multiview ? _max_opaque_distance(scene->cam_transform.origin, limit) : Math::INF;
+				const bool before_fog = fog_start > 0.0f && max_opaque_dist <= fog_start;
+				if ((native_height_fog && !before_fog) || (!is_reflection_probe && NearVolumetricFog::mode(rb.ptr()) != 0)) {
+					fog_key.view_features |= TILE_NATIVE_HEIGHT_FOG;
+				}
+				const bool legacy_fog = aerial && !fog_spec.disable_fog && env_has_legacy_fog;
+				if (aerial && (max_opaque_dist > ap_start || legacy_fog)) {
+					fog_key.view_features |= TILE_AERIAL_PERSPECTIVE;
+				}
+				if (coverage_resolve) {
+					fog_key.view_features |= TILE_EARLY_STENCIL;
+				}
+				if (bool(post_state.get("working_acescg", false))) {
+					fog_key.view_features |= TILE_WORKING_ACESCG;
+				}
+				if (tile_camera_water_active) {
+					fog_key.view_features |= TILE_CAMERA_WATER;
+					if (active_ubo_cpu.water_reflection_params[2] > 0.5f) {
+						fog_key.view_features |= TILE_WATER_SHAFTS_PRECOMPUTED;
+					}
+					if (strictly_submerged && active_ubo_cpu.water_profile.control[0] < 0.5f) {
+						fog_key.view_features |= TILE_CAMERA_WATER_SUBMERGED;
+					}
+				}
+				const bool need_subpass_draw = (fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT) ||
+						(fog_key.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_FOG_DEBUG | TILE_CAMERA_WATER)) != 0u ||
+						(!fog_spec.disable_fog && env_has_legacy_fog);
+				if (need_subpass_draw) {
+					fog_key.spec_packed_0 = fog_spec.packed_0;
+					fog_key.spec_packed_1 = fog_spec.packed_1;
+					fog_key.spec_packed_2 = fog_spec.packed_2;
+					const RID fog_shader = _get_tile_lighting_shader(fog_key.variant);
+					const RID fog_pipeline = _get_tile_lighting_pipeline(fog_key, fog_shader);
+					const RID fog_base_set = _get_tile_base_uniform_set(fog_key.variant, fog_shader);
+					const RID fog_rp_set = resolve_main_rp_uset(fog_shader, RENDER_LIST_OPAQUE, false);
+					const RID fog_scene_color_in = (fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT)
+							? rb_data->lit_color
+							: (tile_output ? rb_data->tile_color : rb->get_internal_texture());
+					const RID fog_input_set = fog_uses_compose
+							? rb_data->get_fog_compose_input_uniform_set(fog_shader, fog_scene_color_in)
+							: rb_data->get_gbuffer_input_uniform_set(fog_shader, 4u);
+					RD *rd = RD::get_singleton();
+					rd->draw_list_bind_render_pipeline(draw_list, fog_pipeline);
+					rd->draw_list_bind_uniform_set(draw_list, fog_base_set, 0);
+					rd->draw_list_bind_uniform_set(draw_list, fog_rp_set, 1);
+					rd->draw_list_bind_uniform_set(draw_list, fog_input_set, 2);
+					rd->draw_list_set_push_constant(draw_list, &tile_lighting_constants, sizeof(tile_lighting_constants));
+					rd->draw_list_draw(draw_list, false, 1u, 3u);
+				}
 			}
 		}
 
@@ -3432,11 +3608,10 @@ void RenderAngeUnified::_ensure_tile_lighting_shader() {
 			}
 			tile_variants.write[v] = ShaderRD::VariantDefine(int(v), vdef, false);
 			if ((v & (TILE_SHADER_MULTIVIEW | TILE_SHADER_AREA_LIGHTS)) == 0) {
+				// Used by TILE_SPLIT_MALI_COARSE (1 draw for Indirect+Dir+SharpRefl with Local & Fog stripped):
+				// keep sharp world reflections inline so Mali avoids an extra fullscreen pass without dropping glossy lobes.
 				const uint32_t base = _tile_base_variant(v);
 				String base_def = vdef + "\n#define TILE_PASS_BASE\n";
-				if (v & TILE_SHADER_WORLD_REFLECTIONS) {
-					base_def += "#define TILE_DEFER_SHARP_WORLD_REFL\n";
-				}
 				tile_variants.write[base] = ShaderRD::VariantDefine(int(base), base_def, false);
 			}
 			if ((v & ~(TILE_SHADER_NATIVE_FOG | TILE_SHADER_EXTENDED_SHADING)) == 0) {
@@ -3467,17 +3642,26 @@ void RenderAngeUnified::_ensure_tile_lighting_shader() {
 		Vector<uint64_t> dyn_bufs;
 		dyn_bufs.push_back(ShaderRD::DynamicBuffer::encode(RENDER_PASS_UNIFORM_SET, 0));
 		dyn_bufs.push_back(ShaderRD::DynamicBuffer::encode(RENDER_PASS_UNIFORM_SET, 1));
-		for (uint32_t v = 0; v < 4; ++v) {
+		for (uint32_t v = 0; v < 6; ++v) {
 			const String extended = (v & 1u) ? "#define TILE_EXTENDED_SHADING\n" : "";
-			const String reflection = (v & 2u) ? "#define TILE_WORLD_REFLECTIONS_ENABLED\n#define TILE_DEFER_SHARP_WORLD_REFL\n" : "";
-			const uint32_t indirect = TILE_SHADER_INDIRECT_FIRST + v;
-			tile_variants.write[indirect] = ShaderRD::VariantDefine(int(indirect), fp16_def + "\n#define TILE_PASS_BASE\n#define TILE_PASS_INDIRECT\n" + extended + reflection, false);
+			String reflection;
+			if (v >= 4u) {
+				reflection = "#define TILE_WORLD_REFLECTIONS_ENABLED\n";
+			} else if (v >= 2u) {
+				reflection = "#define TILE_WORLD_REFLECTIONS_ENABLED\n#define TILE_DEFER_SHARP_WORLD_REFL\n";
+			}
+			const String indirect_def = fp16_def + "\n#define TILE_PASS_BASE\n#define TILE_PASS_INDIRECT\n" + extended + reflection;
+			tile_variants.write[TILE_SHADER_INDIRECT_FIRST + v] = ShaderRD::VariantDefine(int(TILE_SHADER_INDIRECT_FIRST + v), indirect_def, false);
+			tile_variants.write[TILE_SHADER_INDIRECT_MRT_FIRST + v] = ShaderRD::VariantDefine(int(TILE_SHADER_INDIRECT_MRT_FIRST + v), indirect_def + "#define EXPORT_NORMAL_ROUGHNESS\n", false);
 			if (v < 2u) {
-				const uint32_t dir = TILE_SHADER_DIR_FIRST + v;
-				tile_variants.write[dir] = ShaderRD::VariantDefine(int(dir), fp16_def + "\n#define TILE_PASS_BASE\n#define TILE_PASS_DIR\n" + extended, false);
+				const String dir_def = fp16_def + "\n#define TILE_PASS_BASE\n#define TILE_PASS_DIR\n" + extended;
+				tile_variants.write[TILE_SHADER_DIR_FIRST + v] = ShaderRD::VariantDefine(int(TILE_SHADER_DIR_FIRST + v), dir_def, false);
+				tile_variants.write[TILE_SHADER_DIR_MRT_FIRST + v] = ShaderRD::VariantDefine(int(TILE_SHADER_DIR_MRT_FIRST + v), dir_def + "#define TILE_LOCAL_MRT\n", false);
 			}
 		}
 		tile_variants.write[TILE_SHADER_FOG] = ShaderRD::VariantDefine(int(TILE_SHADER_FOG), fp16_def + "\n#define TILE_NATIVE_FOG\n#define TILE_PASS_FOG\n", false);
+		tile_variants.write[TILE_SHADER_FOG_COMPOSE] = ShaderRD::VariantDefine(int(TILE_SHADER_FOG_COMPOSE), fp16_def + "\n#define TILE_NATIVE_FOG\n#define TILE_PASS_FOG_COMPOSE\n", false);
+		tile_variants.write[TILE_SHADER_FOG_WATER_COMPOSE] = ShaderRD::VariantDefine(int(TILE_SHADER_FOG_WATER_COMPOSE), fp16_def + "\n#define TILE_NATIVE_FOG\n#define TILE_PASS_FOG_COMPOSE\n#define TILE_PASS_CAMERA_WATER\n", false);
 		tile_lighting_shader.initialize(tile_variants, tile_lighting_base_defines, imm, dyn_bufs);
 		tile_lighting_shader_initialized = true;
 	}

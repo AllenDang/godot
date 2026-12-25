@@ -24,6 +24,10 @@ void main() {
 
 #define ANGE_TILE_LIGHTING_PASS
 
+#if defined(TILE_PASS_FOG) || defined(TILE_PASS_FOG_COMPOSE)
+#define TILE_PASS_ANY_FOG
+#endif
+
 #include "../half_inc.glsl"
 #include "scene_ange_unified_inc.glsl"
 
@@ -42,27 +46,39 @@ void main() {
 #define inv_projection_matrix scene_data.inv_projection_matrix
 #endif
 
-#if defined(TILE_AREA_LIGHTS) && !defined(TILE_PASS_BASE) && !defined(TILE_PASS_SHARP_REFL)
+#if defined(TILE_AREA_LIGHTS) && !defined(TILE_PASS_BASE) && !defined(TILE_PASS_SHARP_REFL) && !defined(TILE_PASS_ANY_FOG)
 #include "../area_lights_inc.glsl"
 #endif
-#ifndef TILE_PASS_LOCAL
-#ifndef TILE_NATIVE_FOG
+#if !defined(TILE_PASS_LOCAL) && !defined(TILE_PASS_DIR)
+#if !defined(TILE_NATIVE_FOG) && !defined(TILE_PASS_ANY_FOG)
 #define SKY_RADIANCE_SAMPLE_ONLY
 #endif
 #include "../environment/mobile_fog_transport_inc.glsl"
 #undef SKY_RADIANCE_SAMPLE_ONLY
-#ifdef TILE_NATIVE_FOG
+#endif
+#if defined(TILE_PASS_ANY_FOG) || (defined(TILE_NATIVE_FOG) && !defined(TILE_PASS_LOCAL) && !defined(TILE_PASS_DIR) && !defined(TILE_PASS_INDIRECT))
 #include "native_local_fog_inc.glsl"
 #endif
+#if !defined(TILE_PASS_ANY_FOG)
+#if defined(TILE_PASS_DIR) || defined(TILE_PASS_LOCAL)
+#define ANGE_GI_SCREEN_AO_ONLY
+#endif
 #include "gi_sample_inc.glsl"
+#ifdef ANGE_GI_SCREEN_AO_ONLY
+#undef ANGE_GI_SCREEN_AO_ONLY
+#endif
+#endif
+#if !defined(TILE_PASS_ANY_FOG) && !defined(TILE_PASS_LOCAL) && !defined(TILE_PASS_DIR)
 #include "local_reflection_inc.glsl"
 #endif
+#if !defined(TILE_PASS_ANY_FOG)
 // Shadow filters use ange_shadow_ign. Both GI draws need capsule AO.
 #include "pvsc_sample_inc.glsl"
+#endif
 
 layout(early_fragment_tests) in;
 
-#ifndef TILE_PASS_LOCAL
+#ifndef TILE_PASS_ANY_FOG
 vec3 ange_inv_view_point(vec3 p) {
 	vec4 r0 = scene_data.inv_view_matrix[0];
 	vec4 r1 = scene_data.inv_view_matrix[1];
@@ -98,10 +114,16 @@ layout(push_constant, std430) uniform TileReflectionParams {
 }
 tile_lighting;
 
+#ifdef TILE_PASS_FOG_COMPOSE
+layout(input_attachment_index = 0, set = 2, binding = 0) uniform subpassInput scene_color_in;
+layout(input_attachment_index = 1, set = 2, binding = 1) uniform subpassInput gbuf2_in;
+layout(input_attachment_index = 2, set = 2, binding = 2) uniform subpassInput gbuf_depth_in;
+#else
 layout(input_attachment_index = 0, set = 2, binding = 0) uniform subpassInput gbuf0_in;
 layout(input_attachment_index = 1, set = 2, binding = 1) uniform subpassInput gbuf1_in;
 layout(input_attachment_index = 2, set = 2, binding = 2) uniform subpassInput gbuf2_in;
 layout(input_attachment_index = 3, set = 2, binding = 3) uniform subpassInput gbuf_depth_in;
+#endif
 
 #ifdef TILE_PASS_FOG
 layout(location = 0, index = 0) out vec4 frag_lighting;
@@ -129,13 +151,14 @@ vec4 ange_compact_normal(hvec3 world_normal, half roughness, uint flags) {
 }
 #endif
 
+#ifndef TILE_PASS_ANY_FOG
 half ange_schlick5_h(half u) {
 	half m = clamp(half(1.0) - u, half(0.0), half(1.0));
 	half m2 = m * m;
 	return m2 * m2 * m;
 }
 
-#ifndef TILE_PASS_SHARP_REFL
+#if !defined(TILE_PASS_SHARP_REFL) && !defined(TILE_PASS_INDIRECT)
 float ange_d_ggx_sin2(half sin2_x4096, half ndoth, half alpha) {
 	float a = float(ndoth) * float(alpha);
 	float denom = max(float(sin2_x4096) * (1.0 / 4096.0) + a * a, 1e-6);
@@ -205,7 +228,7 @@ float ange_sample_local_pcf(texture2D shadow_tex, vec2 filter_scale, vec3 coord,
 	}
 	mat2 rot_scaled = mat2(vec2(cr, -sr) * filter_scale, vec2(sr, cr) * filter_scale);
 	float sum = 0.0;
-	for (uint i = 0u; i < samples; i++) {
+	[[dont_unroll]] for (uint i = 0u; i < samples; i++) {
 		vec2 uv = clamp(coord.xy + rot_scaled * scene_data.soft_shadow_kernel[i].xy, lower, upper);
 		sum += textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth + dot(uv - coord.xy, depth_gradient)), 0.0);
 	}
@@ -221,7 +244,7 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, float blur_scale, vec2 coord
 	vec2 ofs_scale = blur_scale * 2.0 * scene_data.shadow_atlas_pixel_size / max(uv_rect.zw, vec2(1e-5));
 	mat2 rot_scaled = mat2(vec2(cr, -sr) * ofs_scale, vec2(sr, cr) * ofs_scale);
 	float sum = 0.0;
-	for (uint i = 0u; i < samples; i++) {
+	[[dont_unroll]] for (uint i = 0u; i < samples; i++) {
 		vec2 sc = coord + rot_scaled * scene_data.soft_shadow_kernel[i].xy;
 		float len2 = dot(sc, sc);
 		bool flip = len2 > 1.0;
@@ -524,9 +547,10 @@ void ange_eval_direct_brdf(
 		r_specular += (dg_scaled * F + spec_multi * spec_scale) * light_radiance;
 	}
 }
-#endif // !TILE_PASS_SHARP_REFL
+#endif // !TILE_PASS_SHARP_REFL && !TILE_PASS_INDIRECT
+#endif // !TILE_PASS_ANY_FOG
 
-#ifndef TILE_PASS_LOCAL
+#if !defined(TILE_PASS_LOCAL) && !defined(TILE_PASS_DIR)
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 // Compute the octahedral coordinates once for both roughness layers. During
 // capture transitions each sky needs its own orientation and fallback color.
@@ -544,6 +568,7 @@ void ange_sky_layers(vec3 direction, float layer, bool fetch_next, out vec3 low,
 }
 #endif
 
+#ifndef TILE_PASS_INDIRECT
 vec4 ange_legacy_fog_process(vec3 vertex) {
 #ifdef TILE_PASS_SHARP_REFL
 	const vec3 fog_color = vec3(0.0);
@@ -589,10 +614,13 @@ vec4 ange_legacy_fog_process(vec3 vertex) {
 	}
 	return vec4(fog_color, clamp(fog_amount, 0.0, 1.0));
 }
-#endif
+#endif // !TILE_PASS_INDIRECT
+#endif // !TILE_PASS_LOCAL && !TILE_PASS_DIR
 
-#ifndef TILE_PASS_LOCAL
+#if defined(TILE_PASS_CAMERA_WATER) || (!defined(TILE_PASS_ANY_FOG) && !defined(TILE_PASS_LOCAL) && !defined(TILE_PASS_DIR) && !defined(TILE_PASS_INDIRECT) && !defined(TILE_PASS_SHARP_REFL) && !defined(TILE_PASS_BASE))
 #include "camera_water_inc.glsl"
+#endif
+#if !defined(TILE_PASS_ANY_FOG) && !defined(TILE_PASS_LOCAL) && !defined(TILE_PASS_INDIRECT) && !defined(TILE_PASS_SHARP_REFL)
 #include "water_receiver_inc.glsl"
 #endif
 
@@ -705,6 +733,122 @@ void main() {
 	frag_lighting = vec4(0.0);
 	frag_transmittance = vec4(1.0);
 }
+#elif defined(TILE_PASS_FOG_COMPOSE)
+void main() {
+	vec4 prev_lit = subpassLoad(scene_color_in);
+	vec4 g2 = subpassLoad(gbuf2_in);
+	uint flags = uint(floor(g2.a * 255.0 + 0.5));
+	float raw_depth = subpassLoad(gbuf_depth_in).r;
+	bool valid_px = (flags & ANGE_GBUF_FLAG_VALID) != 0u && raw_depth > 1e-7;
+	vec3 out_rgb = prev_lit.rgb;
+	float inv_lum = view_pre_exposure(ViewIndex) / float(sc_luminance_multiplier());
+#ifdef TILE_PASS_CAMERA_WATER
+	vec2 wl_bounds = vec2(0.0);
+	bool full_underwater = (tile_view_features & TILE_CAMERA_WATER_SUBMERGED) != 0u;
+	if (!full_underwater && (tile_view_features & TILE_CAMERA_WATER) != 0u && ange_unified.water_extinction.w != 0.0) {
+		wl_bounds = camera_water_bounds();
+		full_underwater = water_view_fully_submerged_bounds(wl_bounds);
+	}
+	float water_d = 0.0;
+	bool apply_water_lens = false;
+#else
+	const bool full_underwater = false;
+#endif
+	if (valid_px) {
+		vec3 vertex = ange_tile_vertex(raw_depth);
+#ifdef USE_MULTIVIEW
+		vec3 view_origin = scene_data.eye_offset[ViewIndex].xyz;
+#else
+		vec3 view_origin = vec3(0.0);
+#endif
+		vec3 view_seg = vertex - view_origin;
+		float view_ray_len2 = dot(view_seg, view_seg);
+		float view_ray_inv = inversesqrt(max(view_ray_len2, 1e-20));
+		float view_ray_len = view_ray_len2 * view_ray_inv;
+		vec3 view_ray_dir = view_seg * view_ray_inv;
+		if ((flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u && !full_underwater) {
+			AirSegment native_hfog = air_identity();
+			bool use_native_hfog = false;
+			vec4 legacy_fog = vec4(0.0);
+			if (scene_data.air.froxel_params.x > 0.0 && scene_data.height_fog.control.w > 0.0) {
+				use_native_hfog = true;
+				native_hfog = scene_data.height_fog_view.x > 0.0
+						? native_near_fog(vertex)
+						: native_near_fog_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_origin, view_ray_dir, view_ray_len, -vertex.z);
+				if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+					legacy_fog = ange_legacy_fog_process(vertex);
+					native_hfog = air_compose(native_hfog, air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a)));
+				}
+			} else if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
+				use_native_hfog = true;
+				native_hfog = air_from_fog(scene_data.height_fog_view.x > 0.0
+								? native_height_fog_process(vertex)
+								: native_height_fog_process_ray(view_origin, view_ray_dir, view_ray_len));
+			} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+				legacy_fog = ange_legacy_fog_process(vertex);
+			}
+			if ((tile_view_features & TILE_AERIAL_PERSPECTIVE) != 0u && native_ap_enabled()) {
+				AirSegment ap = scene_data.height_fog_view.x > 0.0
+						? native_ap_process(vertex)
+						: native_ap_process_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_ray_len);
+				if (!use_native_hfog) {
+					native_hfog = air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a));
+				}
+				native_hfog = air_compose(native_hfog, ap);
+				if (scene_data.aerial_perspective.z > 0.0) {
+					native_hfog = ap;
+				}
+				use_native_hfog = true;
+			}
+			if (use_native_hfog) {
+				float air_debug = (tile_view_features & TILE_FOG_DEBUG) == 0u ? 0.0 : (scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y);
+				if (air_debug == 1.0) {
+					out_rgb = vec3(native_hfog.transmittance) * inv_lum;
+				} else if (air_debug == 2.0) {
+					out_rgb = scene_rec709_to_working(native_hfog.inscatter, scene_data.flags) * inv_lum;
+				} else {
+					vec3 fog_L = scene_rec709_to_working(native_hfog.inscatter, scene_data.flags) * scene_data.emissive_exposure_normalization * inv_lum;
+					out_rgb = prev_lit.rgb * clamp(native_hfog.transmittance, vec3(0.0), vec3(1.0)) + fog_L;
+				}
+			} else if (legacy_fog.a > 0.0) {
+				vec3 fog_L = scene_rec709_to_working(legacy_fog.rgb, scene_data.flags) * legacy_fog.a * inv_lum;
+				out_rgb = prev_lit.rgb * (1.0 - legacy_fog.a) + fog_L;
+			}
+		}
+#ifdef TILE_PASS_CAMERA_WATER
+		if ((tile_view_features & TILE_CAMERA_WATER) != 0u) {
+			if (ange_unified.water_extinction.w != 0.0) {
+				CameraWaterTransport w = camera_water_transport_ray_submerged(vertex, view_ray_dir, view_ray_len, (flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u, full_underwater);
+				if ((tile_view_features & TILE_WORKING_ACESCG) != 0u) {
+					w.inscatter = max(SCENE_REC709_TO_AP1 * w.inscatter, vec3(0.0));
+				}
+				vec3 wet_rgb = prev_lit.rgb * w.transmittance + w.inscatter * inv_lum;
+				if (full_underwater) {
+					out_rgb = wet_rgb;
+				} else if (w.coverage > 0.0) {
+					out_rgb = mix(out_rgb, wet_rgb, w.coverage);
+				}
+				water_d = w.water_d;
+				apply_water_lens = !full_underwater || ange_unified.water_reflection_params.w > 0.0;
+			} else {
+				apply_water_lens = true;
+			}
+		}
+#endif
+	}
+#ifdef TILE_PASS_CAMERA_WATER
+	if ((tile_view_features & TILE_CAMERA_WATER) != 0u) {
+		if (ange_unified.water_extinction.w != 0.0) {
+			if (apply_water_lens) {
+				out_rgb = camera_water_lens_with_d_bounds(out_rgb, water_d, wl_bounds);
+			}
+		} else if (valid_px) {
+			out_rgb = camera_water_lens(out_rgb);
+		}
+	}
+#endif
+	frag_lighting = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), prev_lit.a);
+}
 #else
 void main() {
 #ifdef TILE_LOCAL_MRT
@@ -726,6 +870,7 @@ void main() {
 #ifndef TILE_PASS_SHARP_REFL
 	float raw_depth = subpassLoad(gbuf_depth_in).r;
 	vec3 vertex = ange_tile_vertex(raw_depth);
+#ifndef TILE_PASS_INDIRECT
 	// Compute derivatives before any per-pixel exits. The split pipeline keys
 	// retain directional/contact shadows in base and spot/area shadows and projectors in local.
 	const bool need_geo_normal = (tile_view_features & (TILE_DIRECTIONAL_SHADOWS | TILE_CONTACT_SHADOWS | TILE_SPOT_SHADOWS)) != 0u || sc_tile_area_shadows();
@@ -739,6 +884,7 @@ void main() {
 		geo_raw_early = cross(dv_dx, dv_dy);
 		max_deriv2_early = max(dot(dv_dx, dv_dx), dot(dv_dy, dv_dy));
 	}
+#endif
 	float view_dist = max(-vertex.z, 1e-6);
 #ifdef TILE_PASS_LOCAL
 	if (view_dist > ange_unified.zbin_depth_params.w) {
@@ -903,7 +1049,7 @@ void main() {
 	hvec2 kc_ev_clamped = hvec2(1.0);
 	bool have_kc_ev = false;
 
-#ifndef TILE_PASS_SHARP_REFL
+#if !defined(TILE_PASS_SHARP_REFL) && !defined(TILE_PASS_INDIRECT)
 	float shadow_view_dist = max(view_dist, 0.05);
 
 	// Reconstruct unperturbed geometric triangle normal from R32_SFLOAT view-space position derivatives
@@ -947,7 +1093,7 @@ void main() {
 #if !defined(TILE_PASS_LOCAL) && !defined(TILE_PASS_INDIRECT)
 	// 1. Directional Lights + D32_SFLOAT 2048^2 PCSS Variable-Penumbra Shadows + Screen-Space Contact Shadows:
 	uint dir_count = sc_directional_lights(scene_data.directional_light_count);
-	for (uint i = 0u; i < dir_count; i++) {
+	[[dont_unroll]] for (uint i = 0u; i < dir_count; i++) {
 		if ((check_receiver_mask && (directional_lights.data[i].mask & receiver_mask) == 0u) || directional_lights.data[i].energy == 0.0) {
 			continue;
 		}
@@ -1293,11 +1439,28 @@ void main() {
 
 	// Fold direct diffuse & specular into one vector before GI to shrink live register footprint.
 	hvec3 direct_lit = diffuse_light * albedo * (half(1.0) - metallic) + direct_specular_light;
-#endif // !TILE_PASS_SHARP_REFL
+#endif // !TILE_PASS_SHARP_REFL && !TILE_PASS_INDIRECT
 
 #if defined(TILE_PASS_LOCAL) || defined(TILE_PASS_DIR)
-	// DST_ALPHA supplies direct AO and fog transmittance from the base draw.
-	vec3 local_out = (vec3(direct_lit) * (view_pre_exp_f * inv_direct_prescale)) / float(sc_luminance_multiplier());
+	// Evaluate exact direct_ao inline only for surfaces with ao_light_affect > 0 so split
+	// passes blend with plain ADD (ONE, ONE) on alpha-less B10G11R11F and RGBA16F alike.
+	half direct_ao = half(1.0);
+	if (ao_light_affect > half(0.001)) {
+		vec3 wp_ao = ange_inv_view_point(vertex);
+		float cap_ao = (tile_view_features & TILE_CAPSULE_AO) != 0u
+				? ange_eval_capsule_ambient_ao(wp_ao, vec3(ange_inv_view_dir_h(N)))
+				: 1.0;
+		float comb_ao = float(mat_ao) * cap_ao;
+		if ((flags & ANGE_GBUF_FLAG_AMBIENT_DISABLED) == 0u) {
+			if ((tile_view_features & TILE_SCREEN_GI) != 0u) {
+				vec4 clip_ao = ange_unified.view_to_prev_clip * vec4(vertex, 1.0);
+				comb_ao *= ange_sample_screen_ao_only_clip(wp_ao, clip_ao);
+			}
+			comb_ao = clamp(comb_ao, 0.04, 1.0);
+		}
+		direct_ao = mix(half(1.0), half(comb_ao), ao_light_affect);
+	}
+	vec3 local_out = (vec3(direct_lit) * (float(direct_ao) * view_pre_exp_f * inv_direct_prescale)) / float(sc_luminance_multiplier());
 	frag_lighting = vec4(clamp(local_out, vec3(0.0), vec3(65000.0)), 1.0);
 #else
 	// 3. Zero-Bake Real-Time Hybrid GI + Multi-Bounce Colored AO + Sky/Probe Specular IBL:
@@ -1413,7 +1576,7 @@ void main() {
 
 			vec4 local_reflection_f = vec4(0.0);
 			float ibl_lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
-			for (uint i = 0u; i < count && local_reflection_f.a < 1.0; i++) {
+			[[dont_unroll]] for (uint i = 0u; i < count && local_reflection_f.a < 1.0; i++) {
 				ange_accumulate_reflection(tile_lighting.probe_count - 1u - i, vertex, vec3(ref_vec), ibl_lod, local_reflection_f);
 			}
 			if (local_reflection_f.a > 0.0 && use_specular_occlusion) {
@@ -1477,7 +1640,7 @@ void main() {
 			half cc_roughness = mix(half(0.001), half(0.1), g2.g);
 			float cc_lod = float(sqrt(cc_roughness)) * MAX_ROUGHNESS_LOD;
 			vec4 local_coat_f = vec4(0.0);
-			for (uint i = 0u; i < count && local_coat_f.a < 1.0; i++) {
+			[[dont_unroll]] for (uint i = 0u; i < count && local_coat_f.a < 1.0; i++) {
 				ange_accumulate_reflection(tile_lighting.probe_count - 1u - i, vertex, vec3(cc_direction), cc_lod, local_coat_f);
 			}
 			if (local_coat_f.a > 0.0 && use_specular_occlusion) {
@@ -1512,20 +1675,30 @@ void main() {
 	}
 
 #ifndef TILE_PASS_SHARP_REFL
+#ifdef TILE_PASS_INDIRECT
+	vec3 lit_radiance = vec3(ambient_light + indirect_specular_light);
+	vec3 out_rgb = lit_radiance / float(sc_luminance_multiplier());
+#else
 	// Direct-light AO (preserves self-occlusion inside deep tree canopies & rock crevices!):
 	half direct_ao = mix(half(1.0), combined_ao, ao_light_affect);
 	vec3 lit_radiance = vec3(ambient_light + indirect_specular_light) + (vec3(direct_lit) * (float(direct_ao) * inv_direct_prescale));
 	vec3 out_rgb = lit_radiance / float(sc_luminance_multiplier());
 #endif
+#endif
 
+#if !defined(TILE_PASS_INDIRECT)
 	// 4. Unified Single-Pass Height Fog & Aerial Perspective Transport:
 	// A proven submerged view has no outer air path. Upward exits still integrate air in the medium.
+#if !defined(TILE_PASS_BASE) && !defined(TILE_PASS_SHARP_REFL)
 	vec2 wl_bounds = vec2(0.0);
 	bool full_underwater = (tile_view_features & TILE_CAMERA_WATER_SUBMERGED) != 0u;
 	if (!full_underwater && (tile_view_features & TILE_CAMERA_WATER) != 0u && ange_unified.water_extinction.w != 0.0) {
 		wl_bounds = camera_water_bounds();
 		full_underwater = water_view_fully_submerged_bounds(wl_bounds);
 	}
+#else
+	const bool full_underwater = false;
+#endif
 	float view_ray_len2 = dot(view_seg, view_seg);
 	float view_ray_inv = inversesqrt(max(view_ray_len2, 1e-20));
 	float view_ray_len = view_ray_len2 * view_ray_inv;
@@ -1599,7 +1772,7 @@ void main() {
 
 #ifdef TILE_PASS_SHARP_REFL
 	vec3 out_rgb = (vec3(indirect_specular_light) / float(sc_luminance_multiplier())) * fog_alpha;
-#else
+#elif !defined(TILE_PASS_BASE)
 	if ((tile_view_features & TILE_CAMERA_WATER) != 0u) {
 		if (ange_unified.water_extinction.w != 0.) {
 			CameraWaterTransport w = camera_water_transport_ray_submerged(vertex, view_ray_dir, view_ray_len, (flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u, full_underwater);
@@ -1620,15 +1793,16 @@ void main() {
 		}
 	}
 #endif
+#endif // !TILE_PASS_INDIRECT
 #ifdef EXPORT_NORMAL_ROUGHNESS
 	compact_normal = ange_compact_normal(world_normal, roughness, flags);
 #endif
-#ifdef TILE_PASS_BASE
+#if defined(TILE_PASS_BASE) && !defined(TILE_PASS_INDIRECT)
 	float out_alpha = clamp(float(direct_ao) * fog_alpha.x, 0.0, 1.0);
 #else
 	const float out_alpha = 0.0;
 #endif
 	frag_lighting = vec4(clamp(out_rgb * view_pre_exposure(ViewIndex), vec3(0.0), vec3(65000.0)), out_alpha);
-#endif // TILE_PASS_LOCAL
+#endif // TILE_PASS_LOCAL || TILE_PASS_DIR
 }
-#endif // TILE_PASS_FOG
+#endif // TILE_PASS_FOG / TILE_PASS_FOG_COMPOSE

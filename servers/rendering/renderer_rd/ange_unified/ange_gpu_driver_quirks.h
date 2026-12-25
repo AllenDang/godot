@@ -63,6 +63,36 @@ struct AngeGpuDriverQuirks {
 	// Imagination PowerVR Rogue has fragile shader cache mutex/cleanup behavior.
 	bool conservative_shader_cache = false;
 
+	// Cross-platform tile-lighting pass granularity:
+	// - FINE (Apple Metal, Qualcomm Adreno, PowerVR, Desktop): Indirect + Dir + [SharpRefl] + [Local] + Fog.
+	// - MALI_COARSE (ARM Mali Valhall): keeps Base(Indirect+Dir+SharpRefl) fused in 1 fullscreen draw
+	//   to avoid Valhall's +1.54ms extra fullscreen draw overhead, while still stripping Local & Fog.
+	enum TileSplitPolicy {
+		TILE_SPLIT_FINE,
+		TILE_SPLIT_MALI_COARSE,
+	};
+
+	enum TileFogComposeMode {
+		TILE_FOG_INLINE,
+		TILE_FOG_DUAL_SRC,
+		TILE_FOG_METAL_FBFETCH,
+		TILE_FOG_TRANSIENT_SUBPASS,
+	};
+
+	TileSplitPolicy tile_split_policy = TILE_SPLIT_FINE;
+	bool supports_color_input_self_read = false;
+	bool supports_dual_src_tile_fog = false;
+
+	TileFogComposeMode choose_tile_fog_mode(bool p_camera_water) const {
+		if (supports_color_input_self_read) {
+			return TILE_FOG_METAL_FBFETCH;
+		}
+		if (supports_dual_src_tile_fog && !p_camera_water) {
+			return TILE_FOG_DUAL_SRC;
+		}
+		return TILE_FOG_TRANSIENT_SUBPASS;
+	}
+
 	void detect(RenderingDevice *p_rd) {
 		if (!p_rd) {
 			return;
@@ -78,21 +108,25 @@ struct AngeGpuDriverQuirks {
 		is_adreno_740 = is_adreno && device_name.contains("740");
 		is_mali = is_vulkan && (vendor_name.contains("ARM") || device_name.contains("Mali"));
 		is_mali_g615 = is_mali && device_name.contains("Mali-G615");
-		is_imgtec = is_vulkan && (vendor_name.contains("Imagination") || device_name.contains("PowerVR"));
+		is_imgtec = is_vulkan && (vendor_name.contains("Imagination") || vendor_name.contains("ImgTec") || device_name.contains("PowerVR"));
 
-		prefer_compact_tile_variants = is_adreno;
+		prefer_compact_tile_variants = is_adreno || is_metal || is_imgtec;
 		avoid_frag_depth_less_raymarch = is_adreno_740;
 		avoid_mali_g615_single_sample_flora = is_mali_g615;
 		conservative_shader_cache = is_imgtec;
+		tile_split_policy = is_mali ? TILE_SPLIT_MALI_COARSE : TILE_SPLIT_FINE;
+		supports_color_input_self_read = p_rd->has_feature(RenderingDevice::SUPPORTS_COLOR_INPUT_SELF_READ);
+		supports_dual_src_tile_fog = p_rd->has_feature(RenderingDevice::SUPPORTS_DUAL_SRC_BLEND) && !is_metal;
 
-		if (avoid_frag_depth_less_raymarch || avoid_mali_g615_single_sample_flora || conservative_shader_cache) {
-			print_line(vformat("[ange_unified] GPU quirks active for %s (%s / %s): compact_tile=%s avoid_depth_less=%s mali_g615_flora=%s imgtec=%s",
-					device_name, vendor_name, api_name,
-					prefer_compact_tile_variants ? "true" : "false",
-					avoid_frag_depth_less_raymarch ? "true" : "false",
-					avoid_mali_g615_single_sample_flora ? "true" : "false",
-					conservative_shader_cache ? "true" : "false"));
-		}
+		print_line(vformat("[ange_unified] GPU quirks active for %s (%s / %s): split=%s fog_fbfetch=%s fog_dualsrc=%s compact_tile=%s avoid_depth_less=%s mali_g615_flora=%s imgtec=%s",
+				device_name, vendor_name, api_name,
+				tile_split_policy == TILE_SPLIT_MALI_COARSE ? "mali_coarse" : "fine",
+				supports_color_input_self_read ? "true" : "false",
+				supports_dual_src_tile_fog ? "true" : "false",
+				prefer_compact_tile_variants ? "true" : "false",
+				avoid_frag_depth_less_raymarch ? "true" : "false",
+				avoid_mali_g615_single_sample_flora ? "true" : "false",
+				conservative_shader_cache ? "true" : "false"));
 	}
 };
 
