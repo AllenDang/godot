@@ -33,6 +33,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
+#ifdef ANDROID_ENABLED
+#include <mutex>
+#endif
 #include <optional>
 /**************************************************************************/
 /*  rendering_device_driver_vulkan.cpp                                    */
@@ -8648,7 +8651,7 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 			}
 		}
 		if (has_non_empty_respv) {
-			MutexLock respv_lock(respv_shaders_mutex);
+			std::unique_lock<std::shared_mutex> respv_lock(respv_shaders_mutex);
 			respv_tracked_shaders.insert(shader_info_ptr);
 		}
 	}
@@ -9016,7 +9019,7 @@ void RenderingDeviceDriverVulkan::shader_free(ShaderID p_shader) {
 
 #ifdef ANDROID_ENABLED
 	{
-		MutexLock respv_lock(respv_shaders_mutex);
+		std::unique_lock<std::shared_mutex> respv_lock(respv_shaders_mutex);
 		respv_tracked_shaders.erase(shader_info);
 	}
 #endif
@@ -10926,7 +10929,7 @@ uint64_t RenderingDeviceDriverVulkan::shader_trim_cached_ir() {
 	uint64_t freed_bytes = 0;
 	LocalVector<ShaderInfo *> cleared_shaders;
 	{
-		MutexLock respv_lock(respv_shaders_mutex);
+		std::unique_lock<std::shared_mutex> respv_lock(respv_shaders_mutex);
 		if (pipeline_cache_has_active_compiles()) {
 			return 0;
 		}
@@ -11794,7 +11797,7 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 #endif
 			{
 #ifdef ANDROID_ENABLED
-				MutexLock respv_lock(respv_shaders_mutex);
+				std::shared_lock<std::shared_mutex> respv_lock(respv_shaders_mutex);
 #endif
 				if ((i < shader_info->respv_stage_shaders.size()) && !shader_info->respv_stage_shaders[i].empty()) {
 					respv_attempted = true;
@@ -12478,8 +12481,11 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 
 	// Vulkan §14.2.2 pipeline layout compatibility prefix: push constant ranges must match
 	// and descriptor set layouts 0..k-1 must be identical (canonical pooled handles).
+	const bool same_layout = (vk_layout != VK_NULL_HANDLE && command_buffer->bound_compute_layout == vk_layout);
 	uint32_t compat_prefix = 0u;
-	if (command_buffer->bound_compute_layout != VK_NULL_HANDLE && command_buffer->bound_compute_pc_hash == new_pc_hash) {
+	if (likely(same_layout)) {
+		compat_prefix = MIN(new_dsl_count, CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS);
+	} else if (command_buffer->bound_compute_layout != VK_NULL_HANDLE && command_buffer->bound_compute_pc_hash == new_pc_hash) {
 		const uint32_t max_check = MIN(command_buffer->bound_compute_dsl_count, MIN(new_dsl_count, CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS));
 		while (compat_prefix < max_check &&
 				command_buffer->bound_compute_dsl[compat_prefix] == shader_info->vk_descriptor_set_layouts[compat_prefix]) {
@@ -12489,6 +12495,7 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 
 	const bool can_track = (p_first_set_index + p_set_count) <= CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS;
 	uint32_t skip = 0u;
+	uint32_t bind_end = p_set_count;
 	if (can_track && curr_dynamic_offset == 0u && compat_prefix > p_first_set_index) {
 		while (skip < p_set_count) {
 			const uint32_t slot = p_first_set_index + skip;
@@ -12500,26 +12507,36 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 		if (skip == p_set_count) {
 			return;
 		}
+		while (bind_end > skip) {
+			const uint32_t idx = bind_end - 1u;
+			const uint32_t slot = p_first_set_index + idx;
+			if (slot >= compat_prefix || command_buffer->bound_compute_sets[slot] != sets[idx] || command_buffer->bound_compute_set_has_dynamic[slot]) {
+				break;
+			}
+			--bind_end;
+		}
 	}
 
-	// Only invalidate descriptor sets at or above the compatible prefix.
-	for (uint32_t s = compat_prefix; s < CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS; ++s) {
-		command_buffer->bound_compute_sets[s] = VK_NULL_HANDLE;
-		command_buffer->bound_compute_set_has_dynamic[s] = false;
-	}
-	command_buffer->bound_compute_layout = vk_layout;
-	command_buffer->bound_compute_pc_hash = new_pc_hash;
-	const uint32_t tracked_dsl_count = MIN(new_dsl_count, CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS);
-	command_buffer->bound_compute_dsl_count = tracked_dsl_count;
-	for (uint32_t s = 0; s < tracked_dsl_count; ++s) {
-		command_buffer->bound_compute_dsl[s] = shader_info->vk_descriptor_set_layouts[s];
-	}
-	for (uint32_t s = tracked_dsl_count; s < CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS; ++s) {
-		command_buffer->bound_compute_dsl[s] = VK_NULL_HANDLE;
+	if (unlikely(!same_layout)) {
+		// Only invalidate descriptor sets at or above the compatible prefix.
+		for (uint32_t s = compat_prefix; s < CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS; ++s) {
+			command_buffer->bound_compute_sets[s] = VK_NULL_HANDLE;
+			command_buffer->bound_compute_set_has_dynamic[s] = false;
+		}
+		command_buffer->bound_compute_layout = vk_layout;
+		command_buffer->bound_compute_pc_hash = new_pc_hash;
+		const uint32_t tracked_dsl_count = MIN(new_dsl_count, CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS);
+		command_buffer->bound_compute_dsl_count = tracked_dsl_count;
+		for (uint32_t s = 0; s < tracked_dsl_count; ++s) {
+			command_buffer->bound_compute_dsl[s] = shader_info->vk_descriptor_set_layouts[s];
+		}
+		for (uint32_t s = tracked_dsl_count; s < CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS; ++s) {
+			command_buffer->bound_compute_dsl[s] = VK_NULL_HANDLE;
+		}
 	}
 
 	const uint32_t bind_first = p_first_set_index + skip;
-	const uint32_t bind_count = p_set_count - skip;
+	const uint32_t bind_count = bind_end - skip;
 	for (uint32_t i = 0; i < bind_count; ++i) {
 		const uint32_t slot = bind_first + i;
 		if (slot < CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS) {
@@ -12543,35 +12560,49 @@ void RenderingDeviceDriverVulkan::command_compute_dispatch_indirect(CommandBuffe
 }
 
 void RenderingDeviceDriverVulkan::command_compute_memory_barrier(CommandBufferID p_cmd_buffer) {
-	MemoryAccessBarrier barrier;
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	// Per Vulkan spec, only SHADER_WRITE needs cache availability in srcAccessMask;
 	// including SHADER_READ triggers redundant read-cache flushes on mobile TBDR GPUs.
-	barrier.src_access = BARRIER_ACCESS_SHADER_WRITE_BIT;
-	barrier.dst_access = BARRIER_ACCESS_SHADER_READ_BIT | BARRIER_ACCESS_SHADER_WRITE_BIT | BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT;
-	command_pipeline_barrier(
-			p_cmd_buffer,
-			PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			PIPELINE_STAGE_COMPUTE_SHADER_BIT | PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-			VectorView<MemoryAccessBarrier>(&barrier, 1),
-			VectorView<BufferBarrier>(),
-			VectorView<TextureBarrier>(),
-			VectorView<AccelerationStructureBarrier>());
+	static constexpr VkMemoryBarrier kBarrier = {
+		VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		nullptr,
+		VK_ACCESS_SHADER_WRITE_BIT,
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+	};
+	vkCmdPipelineBarrier(
+			command_buffer->vk_command_buffer,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+			0,
+			1,
+			&kBarrier,
+			0,
+			nullptr,
+			0,
+			nullptr);
 }
 
 void RenderingDeviceDriverVulkan::command_compute_memory_barrier_compute_only(CommandBufferID p_cmd_buffer) {
-	MemoryAccessBarrier barrier;
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	// Narrow compute-to-compute barrier for wave levels with no indirect dispatches:
 	// omits DRAW_INDIRECT_BIT / INDIRECT_COMMAND_READ_BIT to avoid Adreno CP sync stalls.
-	barrier.src_access = BARRIER_ACCESS_SHADER_WRITE_BIT;
-	barrier.dst_access = BARRIER_ACCESS_SHADER_READ_BIT | BARRIER_ACCESS_SHADER_WRITE_BIT;
-	command_pipeline_barrier(
-			p_cmd_buffer,
-			PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			VectorView<MemoryAccessBarrier>(&barrier, 1),
-			VectorView<BufferBarrier>(),
-			VectorView<TextureBarrier>(),
-			VectorView<AccelerationStructureBarrier>());
+	static constexpr VkMemoryBarrier kBarrier = {
+		VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		nullptr,
+		VK_ACCESS_SHADER_WRITE_BIT,
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+	};
+	vkCmdPipelineBarrier(
+			command_buffer->vk_command_buffer,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			0,
+			1,
+			&kBarrier,
+			0,
+			nullptr,
+			0,
+			nullptr);
 }
 
 // ----- PIPELINE -----

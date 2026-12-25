@@ -647,6 +647,41 @@ TEST_CASE("[Vulkan] Descriptor pool floor uses 64 on mobile and 256 on desktop")
 }
 #endif // VULKAN_ENABLED
 
+TEST_CASE("[ForwardMobile] external_color_version_supported covers reactive and separate translucency versions") {
+	using ShaderData = RendererSceneRenderImplementation::SceneShaderForwardMobile::ShaderData;
+	using ShaderVersion = RendererSceneRenderImplementation::SceneShaderForwardMobile::ShaderVersion;
+
+	// Standard color pass versions: supported for both opaque and transparent.
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_COLOR_PASS, false));
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_COLOR_PASS, true));
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_LIGHTMAP_COLOR_PASS, false));
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_LIGHTMAP_COLOR_PASS, true));
+
+	// Fog-mask versions: opaque only.
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_COLOR_FOG_MASK, false));
+	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_COLOR_FOG_MASK, true));
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_LIGHTMAP_FOG_MASK, false));
+	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_LIGHTMAP_FOG_MASK, true));
+
+	// Reactive versions: supported for both opaque and transparent.
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_REACTIVE, false));
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_REACTIVE, true));
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_REACTIVE_LIGHTMAP, false));
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_REACTIVE_LIGHTMAP, true));
+
+	// Separate translucency versions: transparent only.
+	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_SEPARATE_TRANSLUCENCY, false));
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_SEPARATE_TRANSLUCENCY, true));
+	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP, false));
+	CHECK(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP, true));
+
+	// Non-color / multiview versions remain unsupported for external color-pass preparation.
+	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_SHADOW_PASS, false));
+	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_MOTION_VECTORS, true));
+	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_REACTIVE_MULTIVIEW, true));
+	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_SEPARATE_TRANSLUCENCY_MULTIVIEW, true));
+}
+
 } // namespace TestShaderRDAndCacheHardening
 
 #endif // RD_ENABLED

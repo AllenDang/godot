@@ -6399,9 +6399,11 @@ Error RenderingDevice::shader_prewarm_container_async(const Vector<uint8_t> &p_s
 				pipeline_cache_dirty_pipelines += prewarm_dirty;
 #ifdef ANDROID_ENABLED
 				_android_mark_pipeline_cache_dirty(this, frames_drawn);
-				pipeline_cache_ram_released = false;
 #else
 				should_update = (pipeline_cache_dirty_pipelines >= 16u);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
+				pipeline_cache_ram_released = false;
 #endif
 			}
 			if (should_update) {
@@ -7634,6 +7636,8 @@ RID RenderingDevice::_native_render_pipeline_create_internal(RID p_shader, Frame
 				pipeline_cache_dirty_pipelines += added_dirty;
 #ifdef ANDROID_ENABLED
 				_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 				pipeline_cache_ram_released = false;
 #endif
 			}
@@ -7772,6 +7776,8 @@ RID RenderingDevice::_qualification_pipeline_create(RID p_shader, const Vector<P
 				pipeline_cache_dirty_pipelines += added_dirty;
 #ifdef ANDROID_ENABLED
 				_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 				pipeline_cache_ram_released = false;
 #endif
 			}
@@ -11144,7 +11150,11 @@ void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
 	compute_list_barrier_pc_pending = compute_list_barrier_state.push_constant_size > 0;
 }
 
-void RenderingDevice::_compute_list_add_intra_pass_barrier(ComputeListID p_list) {
+void RenderingDevice::compute_list_add_intra_pass_barrier(ComputeListID p_list, bool p_compute_only) {
+	_compute_list_add_intra_pass_barrier(p_list, p_compute_only);
+}
+
+void RenderingDevice::_compute_list_add_intra_pass_barrier(ComputeListID p_list, bool p_compute_only) {
 	ERR_RENDER_THREAD_GUARD();
 	if (native_height_active_checked_range.is_valid() && native_height_active_checked_range->reader_scope) {
 		if (native_height_active_checked_range->append_error == OK) {
@@ -11155,7 +11165,11 @@ void RenderingDevice::_compute_list_add_intra_pass_barrier(ComputeListID p_list)
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
-	draw_graph.add_compute_list_memory_barrier();
+	if (p_compute_only) {
+		draw_graph.add_compute_list_memory_barrier_compute_only();
+	} else {
+		draw_graph.add_compute_list_memory_barrier();
+	}
 }
 
 void RenderingDevice::compute_list_end() {
@@ -19068,6 +19082,8 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 		pipeline_cache_dirty_pipelines += newly_dirty;
 #ifdef ANDROID_ENABLED
 		_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 		pipeline_cache_ram_released = false;
 #endif
 	}
@@ -19092,7 +19108,7 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
 
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	if (should_skip_post_release_pipeline_cache_save(
 				pipeline_cache_ever_released_ram.load(std::memory_order_acquire),
 				pipeline_cache_ram_released,
@@ -19237,7 +19253,7 @@ bool RenderingDevice::should_skip_post_release_pipeline_cache_overwrite(bool p_e
 }
 
 bool RenderingDevice::release_transition_memory(bool p_flush_pipeline_cache, bool p_release_pipeline_cache_ram, bool p_purge_compiler_heap, bool p_trim_cached_shader_ir) {
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	if (driver == nullptr) {
 		return false;
 	}
@@ -19252,7 +19268,9 @@ bool RenderingDevice::release_transition_memory(bool p_flush_pipeline_cache, boo
 			const uint64_t newly_dirty = driver->pipeline_cache_take_dirty_count();
 			if (newly_dirty > 0) {
 				pipeline_cache_dirty_pipelines += newly_dirty;
+#ifdef ANDROID_ENABLED
 				_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
 				pipeline_cache_ram_released = false;
 			}
 			should_flush = (pipeline_cache_dirty_pipelines > 0);
@@ -19330,7 +19348,7 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 		DirAccess::remove_absolute(self->pipeline_cache_file_path);
 		return;
 	}
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	if (self->pipeline_cache_ever_released_ram.load(std::memory_order_acquire)) {
 		uint64_t existing_size = 0;
 		{

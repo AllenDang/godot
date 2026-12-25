@@ -219,6 +219,8 @@ protected:
 	PipelineCacheMode pipeline_cache_mode = PipelineCacheMode::RELEASE_AFTER_WARMUP;
 	Mutex archive_task_mutex;
 	LocalVector<WorkerThreadPool::TaskID> pending_archive_release_tasks;
+	Mutex frag_compressed_shaders_mutex;
+	HashSet<MDRenderShader *> frag_compressed_shaders;
 	// DEV: When true, attempting to create a pipeline will fail if it cannot use the archive.
 	bool archive_fail_on_miss = false;
 
@@ -948,6 +950,9 @@ public:
 	virtual void pipeline_cache_free() override final;
 	virtual size_t pipeline_cache_query_size() override final;
 	virtual Vector<uint8_t> pipeline_cache_serialize() override final;
+	virtual bool pipeline_cache_has_active_compiles() const override final;
+	virtual bool pipeline_cache_release_ram() override final;
+	virtual uint64_t shader_trim_cached_ir() override final;
 	virtual void pipeline_cache_wait_pending_tasks() override final;
 
 #pragma mark Rendering

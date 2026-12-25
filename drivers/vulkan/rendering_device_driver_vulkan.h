@@ -52,6 +52,9 @@
 #include <drivers/vulkan/godot_vulkan.h>
 
 #include <atomic>
+#ifdef ANDROID_ENABLED
+#include <shared_mutex>
+#endif
 
 class FileAccess;
 
@@ -690,7 +693,7 @@ private:
 		VkPipelineLayout vk_pipeline_layout = VK_NULL_HANDLE;
 	};
 #ifdef ANDROID_ENABLED
-	Mutex respv_shaders_mutex;
+	std::shared_mutex respv_shaders_mutex;
 	HashSet<ShaderInfo *> respv_tracked_shaders;
 #endif
 

@@ -4318,7 +4318,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 								: (cur_level != prev_exec_level);
 						if (emit_barrier) {
 							if (likely(use_direct_dispatch_fast)) {
-								dg.add_compute_list_memory_barrier();
+								dg.add_compute_list_memory_barrier_compute_only();
 							} else {
 								device->_compute_list_add_intra_pass_barrier(list);
 							}

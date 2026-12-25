@@ -2322,7 +2322,7 @@ private:
 	size_t pipeline_cache_size = 0;
 	uint64_t pipeline_cache_dirty_pipelines = 0;
 	bool pipeline_cache_sync_saving = false;
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	bool pipeline_cache_ram_released = false;
 	std::atomic<bool> pipeline_cache_ever_released_ram{ false };
 #endif
@@ -2816,7 +2816,8 @@ public:
 	void compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads);
 	void compute_list_dispatch_indirect(ComputeListID p_list, RID p_buffer, uint32_t p_offset);
 	void compute_list_add_barrier(ComputeListID p_list);
-	void _compute_list_add_intra_pass_barrier(ComputeListID p_list);
+	void compute_list_add_intra_pass_barrier(ComputeListID p_list, bool p_compute_only = false);
+	void _compute_list_add_intra_pass_barrier(ComputeListID p_list, bool p_compute_only = false);
 
 	void compute_list_end();
 

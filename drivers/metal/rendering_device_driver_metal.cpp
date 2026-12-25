@@ -2606,6 +2606,10 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 			rs->frag_code_compression_flags = frag_code_compression_flags;
 			rs->frag_code_decompressed_size = frag_code_decompressed_size;
 			rs->frag_source_size = frag_source_size;
+			if (!rs->frag_compressed_code.is_empty()) {
+				MutexLock lock(frag_compressed_shaders_mutex);
+				frag_compressed_shaders.insert(rs);
+			}
 		}
 		shader = rs;
 	}
@@ -2673,6 +2677,10 @@ void RenderingDeviceDriverMetal::shader_free(ShaderID p_shader) {
 				}
 			}
 		}
+	}
+	if (MDRenderShader *rs = dynamic_cast<MDRenderShader *>(obj); rs != nullptr) {
+		MutexLock lock(frag_compressed_shaders_mutex);
+		frag_compressed_shaders.erase(rs);
 	}
 	if (should_evict_compute_pso) {
 		evict_compute_pso_for_library(evicted_compute_key);
@@ -2961,15 +2969,24 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 
 		GODOT_CLANG_WARNING_POP
 	}
-	Vector<BoundUniform> bound_uniforms;
-	bound_uniforms.resize(p_uniforms.size());
-	for (uint32_t i = 0; i < p_uniforms.size(); i += 1) {
-		bound_uniforms.write[i] = p_uniforms[i];
-		if (p_uniforms[i].type == UNIFORM_TYPE_ACCELERATION_STRUCTURE) {
-			set->acceleration_structures.push_back((MDAccelerationStructure *)p_uniforms[i].ids[0].id);
+	const bool retain_uniforms = !device_properties->features.argument_buffers_supported() || !shader->uses_argument_buffers || is_dynamic;
+	if (retain_uniforms) {
+		Vector<BoundUniform> bound_uniforms;
+		bound_uniforms.resize(p_uniforms.size());
+		for (uint32_t i = 0; i < p_uniforms.size(); i += 1) {
+			bound_uniforms.write[i] = p_uniforms[i];
+			if (p_uniforms[i].type == UNIFORM_TYPE_ACCELERATION_STRUCTURE) {
+				set->acceleration_structures.push_back((MDAccelerationStructure *)p_uniforms[i].ids[0].id);
+			}
+		}
+		set->uniforms = bound_uniforms;
+	} else {
+		for (uint32_t i = 0; i < p_uniforms.size(); i += 1) {
+			if (p_uniforms[i].type == UNIFORM_TYPE_ACCELERATION_STRUCTURE) {
+				set->acceleration_structures.push_back((MDAccelerationStructure *)p_uniforms[i].ids[0].id);
+			}
 		}
 	}
-	set->uniforms = bound_uniforms;
 
 	return UniformSetID(set);
 }
@@ -5877,6 +5894,138 @@ Vector<uint8_t> RenderingDeviceDriverMetal::pipeline_cache_serialize() {
 		archive_pending_flushes.fetch_sub(1u, std::memory_order_release);
 	}
 	return Vector<uint8_t>();
+}
+
+bool RenderingDeviceDriverMetal::pipeline_cache_has_active_compiles() const {
+	return compute_archive_active_compiles.load(std::memory_order_acquire) > 0u ||
+			archive_pending_flushes.load(std::memory_order_acquire) > 0u;
+}
+
+bool RenderingDeviceDriverMetal::pipeline_cache_release_ram() {
+	if (archive_tearing_down.load(std::memory_order_acquire) || pipeline_cache_has_active_compiles()) {
+		return false;
+	}
+	_wait_archive_release_task();
+	_wait_compute_archive_flush_task();
+
+	NS::SharedPtr<MTL::BinaryArchive> render_to_release;
+	NS::SharedPtr<MTL::BinaryArchive> render_layers_to_release[MAX_READONLY_ARCHIVE_LAYERS];
+	LocalVector<RecordedRenderArchiveEntry> dropped_entries;
+	NS::SharedPtr<MTL::BinaryArchive> compute_to_release;
+	NS::SharedPtr<MTL::BinaryArchive> compute_layers_to_release[MAX_READONLY_ARCHIVE_LAYERS];
+	bool released_any = false;
+	{
+		MutexLock lock(archive_mutex);
+		if (archive) {
+			render_to_release = std::move(archive);
+			released_any = true;
+		}
+		for (uint32_t li = 0; li < MAX_READONLY_ARCHIVE_LAYERS; ++li) {
+			if (archive_readonly_layers[li]) {
+				render_layers_to_release[li] = std::move(archive_readonly_layers[li]);
+				released_any = true;
+			}
+		}
+		if (!archive_recorded_entries.is_empty()) {
+			dropped_entries = std::move(archive_recorded_entries);
+			archive_recorded_entries.clear();
+			released_any = true;
+		}
+		archive_recorded_owner = nullptr;
+		archive_committed_entry_count = 0;
+		archive_committed_path = String();
+		archive_recorded_overflowed = false;
+		archive_readonly_count = 0;
+		archive_count = 0;
+		archive_added_pipelines = 0;
+		archive_added_compute_pipelines = 0;
+		archive_dirty = false;
+		archive_dirty_flag.store(false, std::memory_order_release);
+		archive_loaded_from_disk = false;
+		archive_activity_this_frame = false;
+		archive_idle_frames = 0;
+		archive_open_frames = 0;
+		archive_released_after_warmup.store(true, std::memory_order_release);
+		archive_active.store(false, std::memory_order_release);
+	}
+	{
+		MutexLock lock(compute_archive_mutex);
+		if (compute_archive) {
+			compute_to_release = std::move(compute_archive);
+			released_any = true;
+		}
+		for (uint32_t li = 0; li < MAX_READONLY_ARCHIVE_LAYERS; ++li) {
+			if (compute_archive_readonly_layers[li]) {
+				compute_layers_to_release[li] = std::move(compute_archive_readonly_layers[li]);
+				released_any = true;
+			}
+		}
+		compute_archive_readonly_count = 0;
+		compute_archive_known_keys.clear();
+		compute_archive_added_pipelines = 0;
+		compute_archive_idle_frames = 0;
+		compute_archive_open_frames = 0;
+		compute_archive_activity_this_frame = false;
+		compute_archive_dirty = false;
+		compute_archive_loaded_from_disk = false;
+		compute_archive_disk_backed = false;
+		compute_archive_released_after_warmup.store(true, std::memory_order_release);
+		compute_archive_active.store(false, std::memory_order_release);
+	}
+	if (released_any) {
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		render_to_release.reset();
+		compute_to_release.reset();
+		dropped_entries.clear();
+		for (uint32_t li = 0; li < MAX_READONLY_ARCHIVE_LAYERS; ++li) {
+			render_layers_to_release[li].reset();
+			compute_layers_to_release[li].reset();
+		}
+		print_verbose("Metal: released in-memory binary pipeline archives on demand.");
+	}
+	return released_any;
+}
+
+uint64_t RenderingDeviceDriverMetal::shader_trim_cached_ir() {
+	if (pipeline_cache_has_active_compiles()) {
+		return 0;
+	}
+	uint64_t freed_bytes = 0;
+	LocalVector<MDRenderShader *> cleared_shaders;
+	{
+		MutexLock list_lock(frag_compressed_shaders_mutex);
+		for (MDRenderShader *shader : frag_compressed_shaders) {
+			if (shader == nullptr) {
+				continue;
+			}
+			// Keep compressed fragment MSL for multi-MRT / framebuffer-fetch shaders
+			// (needed for subpass [[color(N)]] slot remapping) and for shaders that have
+			// not yet produced a cached PSO.
+			if (!shader->has_cached_pso.load(std::memory_order_acquire) ||
+					shader->uses_framebuffer_fetch ||
+					shader->fragment_output_mask > 1u) {
+				continue;
+			}
+			MutexLock shader_lock(shader->remapped_frag_mutex);
+			if (!shader->remapped_frag_slot_cache.is_empty()) {
+				continue;
+			}
+			if (!shader->frag_compressed_code.is_empty()) {
+				freed_bytes += uint64_t(shader->frag_compressed_code.size());
+				shader->frag_compressed_code.clear();
+				shader->frag_code_decompressed_size = 0;
+				shader->frag_source_size = 0;
+			}
+			cleared_shaders.push_back(shader);
+		}
+		for (uint32_t i = 0; i < cleared_shaders.size(); ++i) {
+			frag_compressed_shaders.erase(cleared_shaders[i]);
+		}
+	}
+	if (freed_bytes > 0) {
+		print_verbose(vformat("Metal: trimmed %d bytes of cached fragment MSL across %d shaders.", int64_t(freed_bytes), int64_t(cleared_shaders.size())));
+	}
+	return freed_bytes;
 }
 
 void RenderingDeviceDriverMetal::pipeline_cache_wait_pending_tasks() {

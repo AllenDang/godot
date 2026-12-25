@@ -1625,6 +1625,7 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 		uint32_t mask = 0;
 	};
 	constexpr uint32_t MAX_TRACKED_SET_BINDS = 32u;
+	const bool may_split = (driver_workarounds.max_barriers_per_command_buffer > 0 || driver_workarounds.max_dispatches_per_command_buffer > 0);
 	RDD::PipelineID bound_pipeline;
 	TrackedUniformSetBind tracked_set_binds[MAX_TRACKED_SET_BINDS];
 	uint32_t tracked_set_bind_count = 0u;
@@ -1639,7 +1640,7 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 			case ComputeListInstruction::TYPE_BIND_PIPELINE: {
 				const ComputeListBindPipelineInstruction *bind_pipeline_instruction = reinterpret_cast<const ComputeListBindPipelineInstruction *>(instruction);
 				driver->command_bind_compute_pipeline(r_command_buffer, bind_pipeline_instruction->pipeline);
-				if (bind_pipeline_instruction->pipeline != bound_pipeline) {
+				if (may_split && bind_pipeline_instruction->pipeline != bound_pipeline) {
 					bound_pipeline = bind_pipeline_instruction->pipeline;
 					bound_push_constant = nullptr;
 				}
@@ -1648,23 +1649,25 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 			case ComputeListInstruction::TYPE_BIND_UNIFORM_SETS: {
 				const ComputeListBindUniformSetsInstruction *bind_uniform_sets_instruction = reinterpret_cast<const ComputeListBindUniformSetsInstruction *>(instruction);
 				driver->command_bind_compute_uniform_sets(r_command_buffer, VectorView<RDD::UniformSetID>(bind_uniform_sets_instruction->uniform_set_ids(), bind_uniform_sets_instruction->set_count), bind_uniform_sets_instruction->shader, bind_uniform_sets_instruction->first_set_index, bind_uniform_sets_instruction->set_count, bind_uniform_sets_instruction->dynamic_offsets_mask);
-				const uint32_t first_set = bind_uniform_sets_instruction->first_set_index;
-				const uint32_t set_count = bind_uniform_sets_instruction->set_count;
-				if (set_count > 0u && first_set < 32u && set_count <= 32u - first_set) {
-					const uint32_t bind_mask = (set_count == 32u) ? UINT32_MAX : (((1u << set_count) - 1u) << first_set);
-					uint32_t write_idx = 0u;
-					for (uint32_t s = 0u; s < tracked_set_bind_count; ++s) {
-						tracked_set_binds[s].mask &= ~bind_mask;
-						if (tracked_set_binds[s].mask != 0u) {
-							tracked_set_binds[write_idx++] = tracked_set_binds[s];
+				if (may_split) {
+					const uint32_t first_set = bind_uniform_sets_instruction->first_set_index;
+					const uint32_t set_count = bind_uniform_sets_instruction->set_count;
+					if (set_count > 0u && first_set < 32u && set_count <= 32u - first_set) {
+						const uint32_t bind_mask = (set_count == 32u) ? UINT32_MAX : (((1u << set_count) - 1u) << first_set);
+						uint32_t write_idx = 0u;
+						for (uint32_t s = 0u; s < tracked_set_bind_count; ++s) {
+							tracked_set_binds[s].mask &= ~bind_mask;
+							if (tracked_set_binds[s].mask != 0u) {
+								tracked_set_binds[write_idx++] = tracked_set_binds[s];
+							}
 						}
-					}
-					if (write_idx < MAX_TRACKED_SET_BINDS) {
-						tracked_set_binds[write_idx].inst = bind_uniform_sets_instruction;
-						tracked_set_binds[write_idx].mask = bind_mask;
-						tracked_set_bind_count = write_idx + 1u;
-					} else {
-						tracked_set_bind_count = write_idx;
+						if (write_idx < MAX_TRACKED_SET_BINDS) {
+							tracked_set_binds[write_idx].inst = bind_uniform_sets_instruction;
+							tracked_set_binds[write_idx].mask = bind_mask;
+							tracked_set_bind_count = write_idx + 1u;
+						} else {
+							tracked_set_bind_count = write_idx;
+						}
 					}
 				}
 				instruction_data_cursor += sizeof(ComputeListBindUniformSetsInstruction) + sizeof(RDD::UniformSetID) * bind_uniform_sets_instruction->set_count;
@@ -1685,7 +1688,9 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 				const ComputeListSetPushConstantInstruction *set_push_constant_instruction = reinterpret_cast<const ComputeListSetPushConstantInstruction *>(instruction);
 				const VectorView push_constant_data_view(reinterpret_cast<const uint32_t *>(set_push_constant_instruction->data()), set_push_constant_instruction->size / sizeof(uint32_t));
 				driver->command_bind_push_constants(r_command_buffer, set_push_constant_instruction->shader, 0, push_constant_data_view);
-				bound_push_constant = set_push_constant_instruction;
+				if (may_split) {
+					bound_push_constant = set_push_constant_instruction;
+				}
 				instruction_data_cursor += sizeof(ComputeListSetPushConstantInstruction);
 				instruction_data_cursor += set_push_constant_instruction->size;
 			} break;
@@ -1697,7 +1702,7 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 			case ComputeListInstruction::TYPE_MEMORY_BARRIER:
 			case ComputeListInstruction::TYPE_MEMORY_BARRIER_COMPUTE_ONLY: {
 				const uint32_t next_cursor = GRAPH_ALIGN(instruction_data_cursor + sizeof(ComputeListInstruction));
-				if (_cb_exceeds_compute_budget() && next_cursor < p_instruction_data_size) {
+				if (may_split && _cb_exceeds_compute_budget() && next_cursor < p_instruction_data_size) {
 					// Intra-list wave-level command buffer split: keeps precompiled super-wave
 					// compute lists within the Adreno barrier/dispatch budget. Semaphore chaining
 					// across vkQueueSubmit provides a full execution + memory dependency, so the
@@ -3437,6 +3442,11 @@ void RenderingDeviceGraph::add_compute_list_uniform_set_prepare_for_use(RDD::Sha
 void RenderingDeviceGraph::add_compute_list_memory_barrier() {
 	ComputeListInstruction *instruction = _allocate_compute_list_instruction(sizeof(ComputeListInstruction));
 	instruction->type = ComputeListInstruction::TYPE_MEMORY_BARRIER;
+}
+
+void RenderingDeviceGraph::add_compute_list_memory_barrier_compute_only() {
+	ComputeListInstruction *instruction = _allocate_compute_list_instruction(sizeof(ComputeListInstruction));
+	instruction->type = ComputeListInstruction::TYPE_MEMORY_BARRIER_COMPUTE_ONLY;
 }
 
 void RenderingDeviceGraph::add_compute_list_usage(ResourceTracker *p_tracker, ResourceUsage p_usage) {
