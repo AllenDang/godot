@@ -12504,21 +12504,21 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 			}
 			++skip;
 		}
-		if (skip == p_set_count) {
-			return;
-		}
-		while (bind_end > skip) {
-			const uint32_t idx = bind_end - 1u;
-			const uint32_t slot = p_first_set_index + idx;
-			if (slot >= compat_prefix || command_buffer->bound_compute_sets[slot] != sets[idx] || command_buffer->bound_compute_set_has_dynamic[slot]) {
-				break;
+		if (likely(same_layout)) {
+			while (bind_end > skip) {
+				const uint32_t idx = bind_end - 1u;
+				const uint32_t slot = p_first_set_index + idx;
+				if (slot >= compat_prefix || command_buffer->bound_compute_sets[slot] != sets[idx] || command_buffer->bound_compute_set_has_dynamic[slot]) {
+					break;
+				}
+				--bind_end;
 			}
-			--bind_end;
 		}
 	}
 
 	if (unlikely(!same_layout)) {
-		// Only invalidate descriptor sets at or above the compatible prefix.
+		// Always update tracked pipeline layout & invalidate sets at or above compat_prefix
+		// BEFORE any early return, per Vulkan §14.2.2 pipeline layout compatibility rules.
 		for (uint32_t s = compat_prefix; s < CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS; ++s) {
 			command_buffer->bound_compute_sets[s] = VK_NULL_HANDLE;
 			command_buffer->bound_compute_set_has_dynamic[s] = false;
@@ -12533,6 +12533,10 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 		for (uint32_t s = tracked_dsl_count; s < CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS; ++s) {
 			command_buffer->bound_compute_dsl[s] = VK_NULL_HANDLE;
 		}
+	}
+
+	if (skip == p_set_count) {
+		return;
 	}
 
 	const uint32_t bind_first = p_first_set_index + skip;
