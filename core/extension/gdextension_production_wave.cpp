@@ -2724,7 +2724,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 				static uint32_t s_t2_ts_seq = 0u;
 				t2_ts_id = 32u + ((s_t2_ts_seq++) & 31u);
 				emit_t2_ts = true;
-				if (remaining_ts >= 3u) {
+				if (remaining_ts >= 4u) {
 					rd->_insert_recorded_timestamp("ange_vfx_xfer_b_" + itos(t2_ts_id));
 				}
 			}
@@ -2792,6 +2792,12 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 		rd->gpu_copy_count += sc_cnt;
 		scatter_recorded = sc_cnt;
 	}
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	if (emit_t2_ts && uint32_t(rd->frame) < rd->frames.size() &&
+			rd->frames[rd->frame].timestamp_count < rd->max_timestamp_query_elements) {
+		rd->_insert_recorded_timestamp("ange_vfx_xfer_e_" + itos(t2_ts_id));
+	}
+#endif
 
 	// Cmd 2: Single precompiled compute list with in-place patches + merged trackers.
 	if (bank.dispatch_count > 0u) {
