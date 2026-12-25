@@ -33,7 +33,10 @@
 #include "core/extension/gdextension_external_output_interface.h"
 #include "core/extension/gdextension_production_request.h" // IWYU pragma: keep
 #include "core/extension/gdextension_production_wave_abi.h"
+
+#ifdef ANDROID_ENABLED
 #include "servers/rendering/rendering_device.h"
+#endif
 
 #include <cstddef>
 #include <cstring>
