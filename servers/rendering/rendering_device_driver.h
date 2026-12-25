@@ -949,6 +949,8 @@ public:
 	virtual bool pipeline_cache_tracks_dirty_compiles() const { return false; }
 	virtual uint64_t pipeline_cache_take_dirty_count() { return 0; }
 	virtual bool pipeline_cache_release_ram() { return false; }
+	virtual void purge_compiler_heap() {}
+	virtual uint64_t shader_trim_cached_ir() { return 0; }
 	virtual bool pipeline_cache_take_load_rejected() { return false; }
 	virtual void pipeline_cache_wait_pending_tasks() {}
 

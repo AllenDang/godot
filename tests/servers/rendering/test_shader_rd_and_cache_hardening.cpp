@@ -41,6 +41,7 @@ TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
 #include "servers/rendering/renderer_rd/effects/particles_external_guard_indexed144.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/renderer_rd/shader_rd.h"
+#include "servers/rendering/rendering_device.h"
 #include "tests/test_utils.h"
 
 #include <zlib.h>
@@ -62,6 +63,10 @@ TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
 
 extern String metal_compute_pipeline_cache_fingerprint(const String &p_device_name, uint32_t p_api_major, uint32_t p_api_minor);
 extern bool metal_test_failed_pso_negative_cache_and_library_errors(String &r_error);
+#endif
+
+#ifdef VULKAN_ENABLED
+extern uint32_t vulkan_resolve_max_descriptor_sets_per_pool(uint32_t p_configured, bool p_is_mobile);
 #endif
 
 namespace TestShaderRDAndCacheHardening {
@@ -600,6 +605,47 @@ TEST_CASE("[Metal] failed PSO negative cache bounds/eviction and MDLazyLibrary e
 	CHECK(ok);
 }
 #endif
+
+TEST_CASE("[RenderingDevice] Post-RAM-release pipeline cache overwrite guard") {
+	// Before any RAM release, saves and overwrites are never blocked.
+	CHECK_FALSE(RenderingDevice::should_skip_post_release_pipeline_cache_save(false, false, 0u));
+	CHECK_FALSE(RenderingDevice::should_skip_post_release_pipeline_cache_save(false, true, 0u));
+	CHECK_FALSE(RenderingDevice::should_skip_post_release_pipeline_cache_save(false, false, 16u));
+	CHECK_FALSE(RenderingDevice::should_skip_post_release_pipeline_cache_overwrite(false, 64u, 8u * 1024u * 1024u));
+
+	// After RAM release: skip save if RAM is still released OR no new dirty pipelines accumulated.
+	CHECK(RenderingDevice::should_skip_post_release_pipeline_cache_save(true, true, 0u));
+	CHECK(RenderingDevice::should_skip_post_release_pipeline_cache_save(true, true, 12u));
+	CHECK(RenderingDevice::should_skip_post_release_pipeline_cache_save(true, false, 0u));
+	// Allow save check to proceed only when RAM is no longer released and new dirty pipelines exist.
+	CHECK_FALSE(RenderingDevice::should_skip_post_release_pipeline_cache_save(true, false, 1u));
+
+	// File-size overwrite guard: never shrink an existing larger on-disk cache after RAM release.
+	CHECK(RenderingDevice::should_skip_post_release_pipeline_cache_overwrite(true, 128u, 12u * 1024u * 1024u));
+	CHECK(RenderingDevice::should_skip_post_release_pipeline_cache_overwrite(true, 0u, 64u));
+	// Allow writing if no prior file exists on disk or the new blob is at least as large.
+	CHECK_FALSE(RenderingDevice::should_skip_post_release_pipeline_cache_overwrite(true, 128u, 0u));
+	CHECK_FALSE(RenderingDevice::should_skip_post_release_pipeline_cache_overwrite(true, 12u * 1024u * 1024u, 12u * 1024u * 1024u));
+	CHECK_FALSE(RenderingDevice::should_skip_post_release_pipeline_cache_overwrite(true, 16u * 1024u * 1024u, 12u * 1024u * 1024u));
+}
+
+#ifdef VULKAN_ENABLED
+TEST_CASE("[Vulkan] Descriptor pool floor uses 64 on mobile and 256 on desktop") {
+	// Mobile (Android / iOS) floor is 64u.
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(0u, true), 64u);
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(32u, true), 64u);
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(64u, true), 64u);
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(128u, true), 128u);
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(512u, true), 512u);
+
+	// Desktop floor remains 256u.
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(0u, false), 256u);
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(64u, false), 256u);
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(255u, false), 256u);
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(256u, false), 256u);
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(512u, false), 512u);
+}
+#endif // VULKAN_ENABLED
 
 } // namespace TestShaderRDAndCacheHardening
 

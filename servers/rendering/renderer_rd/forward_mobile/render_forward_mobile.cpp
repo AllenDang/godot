@@ -4371,7 +4371,7 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 	// BUG-227 Phase 1: Warm all external shader variants across every surface in the render list
 	// BEFORE committing any pipeline preparation row so cold multi-surface emitters (Surfaces 0..N)
 	// never stall mid-slot on shader compilation and strand Surfaces 1..N behind a stage deadline.
-	bool has_external = false;
+	prepared_external_pre_draw_items.clear();
 	for (int i = 0; i < p_params.element_count; i++) {
 		const auto &element = *p_params.elements[i];
 		const auto &surface = element.external_surface;
@@ -4379,7 +4379,6 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 				!(surface.get_pass_mask() & pass) || !(element.flags & surface_flag)) {
 			continue;
 		}
-		has_external = true;
 		NativeSurfacePipelineSelection selected;
 		if (!_select_native_surface_pipeline(p_params, i, {}, selected) || !selected.mesh_surface || !selected.shader) {
 			continue;
@@ -4388,66 +4387,51 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 		const bool use_ubershader = (request.color_flags & SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER) != 0;
 		const bool indexed144 = surface.get_profile() == RendererRD::ExternalOutputConfig::INDEXED_144;
 		const bool instance192 = RendererRD::ExternalOutputConfig::is_instance_profile(surface.get_profile());
-		if (!indexed144 && !(instance192 && selected.shader->instance192_shader_supported())) {
-			continue;
-		}
-		const auto version = selected.base_key.version;
-		RID native_shader;
-		uint64_t input_mask = 0;
-		Error ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
-		if (ready == OK) {
-			continue;
-		}
-		if (ready == ERR_UNAVAILABLE || ready == ERR_BUSY) {
-			RendererRD::ExternalPacketViewLease view;
-			if (particles_storage->particles_external_view_acquire(surface, p_params.external_prepared_render_data, view) != OK) {
-				continue;
-			}
-			if (particles_storage->particles_external_view_can_prepare_shader(view)) {
-				// Enable the real renderer's exact precision group before the paid
-				// preparation begins. Its backend still observes shader readiness.
-				const RID variant = selected.shader->get_shader_variant(version, use_ubershader, indexed144, instance192);
-				if (variant.is_valid()) {
-					ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
-					if (ready == ERR_BUSY) {
-						selected.shader->is_valid(); // Join any other outstanding groups of this version.
+		bool shader_ready = true;
+		if (indexed144 || (instance192 && selected.shader->instance192_shader_supported())) {
+			const auto version = selected.base_key.version;
+			RID native_shader;
+			uint64_t input_mask = 0;
+			Error ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
+			if (ready == ERR_UNAVAILABLE || ready == ERR_BUSY) {
+				RendererRD::ExternalPacketViewLease view;
+				if (particles_storage->particles_external_view_acquire(surface, p_params.external_prepared_render_data, view) == OK) {
+					if (particles_storage->particles_external_view_can_prepare_shader(view)) {
+						// Enable the real renderer's exact precision group before the paid
+						// preparation begins. Its backend still observes shader readiness.
+						const RID variant = selected.shader->get_shader_variant(version, use_ubershader, indexed144, instance192);
+						if (variant.is_valid()) {
+							ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
+							if (ready == ERR_BUSY) {
+								selected.shader->is_valid(); // Join any other outstanding groups of this version.
+								ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
+							}
+						}
 					}
+					ERR_FAIL_COND(view.release_checked() != OK);
 				}
 			}
-			ERR_FAIL_COND(view.release_checked() != OK);
+			shader_ready = (ready == OK);
 		}
+		prepared_external_pre_draw_items.push_back({ i, selected, request, shader_ready });
 	}
 
-	if (!has_external) {
+	if (prepared_external_pre_draw_items.is_empty()) {
 		return;
 	}
 
+	const bool has_pending_uploads = RD::get_singleton()->has_pending_material_transfer_uploads();
+
 	// BUG-227 Phase 2: All eligible shader variants are now warm; prepare pipeline rows back-to-back
 	// for every surface so multi-surface slots commit together without mid-slot shader stalls.
-	for (int i = 0; i < p_params.element_count; i++) {
-		const auto &element = *p_params.elements[i];
+	for (const PreparedExternalPreDrawItem &item : prepared_external_pre_draw_items) {
+		if (!item.shader_ready) {
+			continue;
+		}
+		const auto &element = *p_params.elements[item.element_index];
 		const auto &surface = element.external_surface;
-		if (element.external_surface_index == UINT32_MAX || surface.is_empty() ||
-				!(surface.get_pass_mask() & pass) || !(element.flags & surface_flag)) {
-			continue;
-		}
-		NativeSurfacePipelineSelection selected;
-		if (!_select_native_surface_pipeline(p_params, i, {}, selected) || !selected.mesh_surface || !selected.shader) {
-			continue;
-		}
-		const auto request = _external_pipeline_request(p_params, element, selected);
-		const bool use_ubershader = (request.color_flags & SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER) != 0;
-		const bool indexed144 = surface.get_profile() == RendererRD::ExternalOutputConfig::INDEXED_144;
-		const bool instance192 = RendererRD::ExternalOutputConfig::is_instance_profile(surface.get_profile());
-		if (indexed144 || (instance192 && selected.shader->instance192_shader_supported())) {
-			RID native_shader;
-			uint64_t input_mask = 0;
-			if (selected.shader->get_native_shader_if_ready(selected.base_key.version, use_ubershader, indexed144, instance192, native_shader, input_mask) != OK) {
-				continue;
-			}
-		}
-		if (selected.material_uniform_set.is_valid() &&
-				!RD::get_singleton()->settle_material_transfer_worker_uploads(selected.material_uniform_set)) {
+		if (has_pending_uploads && item.selected.material_uniform_set.is_valid() &&
+				!RD::get_singleton()->settle_material_transfer_worker_uploads(item.selected.material_uniform_set)) {
 			continue;
 		}
 		RendererRD::ExternalPacketViewLease view;
@@ -4457,9 +4441,10 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 		const RendererRD::ExternalPipelinePreparation *preparation = nullptr;
 		// The original row retains preparation errors and partial custody. Only
 		// the in-list resolver can accept a complete ready row for this key.
-		(void)external_pipeline_prepare_for_view(surface, view, request, preparation, true);
+		(void)external_pipeline_prepare_for_view(surface, view, item.request, preparation, true);
 		ERR_FAIL_COND(view.release_checked() != OK);
 	}
+	prepared_external_pre_draw_items.clear();
 }
 
 template <RenderForwardMobile::PassMode p_pass_mode>
