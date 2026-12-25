@@ -11901,9 +11901,14 @@ bool RenderingDevice::_transfer_worker_operation_completed_locked(uint32_t p_ind
 
 void RenderingDevice::_settle_completed_mesh_buffer_upload_locked(RID rid) {
 	Buffer *buffer = vertex_buffer_owner.owns(rid) ? vertex_buffer_owner.get_or_null(rid) : static_cast<Buffer *>(index_buffer_owner.get_or_null(rid));
+	const bool readonly_mesh_as_input = buffer &&
+			buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) &&
+			(buffer->usage.has_flag(RDD::BUFFER_USAGE_VERTEX_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_INDEX_BIT)) &&
+			!buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT);
 	if (!buffer || buffer->transfer_worker_index < 0 || !buffer->driver_id || buffer->native_external_access ||
 			buffer->native_immutable_retire_requested || buffer->qualification_return || buffer->native_disposal.cell.is_valid() ||
-			buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT)) {
+			buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) ||
+			(buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT) && !readonly_mesh_as_input)) {
 		return;
 	}
 	if (_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
@@ -16201,7 +16206,10 @@ void RenderingDevice::free_rid(RID p_rid) {
 	bool *retiring = nullptr;
 	if (auto *holds = _native_immutable_counter(p_rid, &retiring)) {
 		// Close future physical acquisition before dependency callbacks can run.
-		*retiring = true;
+		if (!*retiring) {
+			*retiring = true;
+			native_immutable_retiring_count_atomic.fetch_add(1u, std::memory_order_release);
+		}
 		if (*holds) {
 			immutable_lock.temp_unlock();
 			_native_immutable_retire_dependents(p_rid);
@@ -16231,6 +16239,13 @@ void RenderingDevice::free_rid(RID p_rid) {
 		}
 		return;
 	}
+	bool was_retiring_before_free = false;
+	{
+		bool *retiring_before_free = nullptr;
+		if (_native_immutable_counter(p_rid, &retiring_before_free) && retiring_before_free && *retiring_before_free) {
+			was_retiring_before_free = true;
+		}
+	}
 	_free_internal(p_rid, immutable_lock);
 	// Remove a deferred root only after its original RID owner actually freed it.
 	if (!uniform_buffer_owner.owns(p_rid) &&
@@ -16250,6 +16265,9 @@ void RenderingDevice::free_rid(RID p_rid) {
 			!raytracing_pipeline_owner.owns(p_rid) &&
 			!acceleration_structure_owner.owns(p_rid) &&
 			!hit_sbt_owner.owns(p_rid)) {
+		if (was_retiring_before_free) {
+			native_immutable_retiring_count_atomic.fetch_sub(1u, std::memory_order_release);
+		}
 		for (uint32_t i = 0; i < qualification_deferred_frees.size(); ++i) {
 			if (qualification_deferred_frees[i] == p_rid) {
 				qualification_deferred_frees.remove_at(i);

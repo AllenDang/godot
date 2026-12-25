@@ -82,7 +82,8 @@ Error Registry::device_created(Object *object) {
 	if (!object || device_epochs.exhausted) {
 		return ERR_PARAMETER_RANGE_ERROR;
 	}
-	for (auto &d : device_records) {
+	for (uint32_t i = 0; i < RECORD_CAPACITY; ++i) {
+		auto &d = device_records[i];
 		if (!d.epoch) {
 			uint64_t epoch;
 			if (!device_epochs.take(epoch)) {
@@ -191,7 +192,7 @@ void Registry::reclaim_device_locked(uint32_t slot) {
 void Registry::device_destroyed(Object *object) {
 	Lock lock(*this);
 	for (uint32_t i = 0; i < RECORD_CAPACITY; ++i) {
-		if (device_records[i].object == object && object) {
+		if (device_records.is_allocated(i) && device_records[i].object == object && object) {
 			auto &d = device_records[i];
 			auto *rd = Object::cast_to<RenderingDevice>(object);
 			CRASH_COND_MSG(rd && rd->production_entity_holds, "RenderingDevice destroyed with an original production entity obligation.");
@@ -223,7 +224,8 @@ Error Registry::issue_device_ref_locked(uint32_t device, uint32_t library, bool 
 	if (record.private_refs >= private_limit || device_ref_serials.exhausted) {
 		return ERR_PARAMETER_RANGE_ERROR;
 	}
-	for (auto &ref : device_refs) {
+	for (uint32_t i = 0; i < VIEW_CAPACITY; ++i) {
+		auto &ref = device_refs[i];
 		if (!ref.serial) {
 			if (!device_ref_serials.take(out)) {
 				return ERR_PARAMETER_RANGE_ERROR;
@@ -275,7 +277,7 @@ GDExtensionDeviceSessionResultV1 Registry::bind_device_session_in_frame(const GD
 
 	uint32_t index = INVALID_SLOT;
 	for (uint32_t i = 0; i < RECORD_CAPACITY; ++i) {
-		if (device_records[i].object == object && object) {
+		if (device_records.is_allocated(i) && device_records[i].object == object && object) {
 			index = i;
 			break;
 		}
@@ -289,10 +291,11 @@ GDExtensionDeviceSessionResultV1 Registry::bind_device_session_in_frame(const GD
 	}
 	// One original host association for each RD; attachments reuse it, including
 	// after library reload. No extension-supplied association or session number.
-	uint32_t free = 0;
+	uint32_t used_refs = 0;
 	for (const auto &ref : device_refs) {
-		free += !ref.serial;
+		used_refs += ref.serial != 0;
 	}
+	const uint32_t free = VIEW_CAPACITY - used_refs;
 	if (free < 2) {
 		return result(ERR_PARAMETER_RANGE_ERROR, 11, VIEW_CAPACITY, uint64_t(VIEW_CAPACITY - free) + 2);
 	}
@@ -360,7 +363,7 @@ GDExtensionDeviceSessionResultV1 Registry::bind_main_scene_ready_device_session(
 	}
 	uint32_t index = INVALID_SLOT;
 	for (uint32_t i = 0; i < RECORD_CAPACITY; ++i) {
-		if (device_records[i].object == rd && device_records[i].live && device_records[i].epoch) {
+		if (device_records.is_allocated(i) && device_records[i].object == rd && device_records[i].live && device_records[i].epoch) {
 			index = i;
 			break;
 		}
@@ -372,10 +375,11 @@ GDExtensionDeviceSessionResultV1 Registry::bind_main_scene_ready_device_session(
 	if (!device.execution_thread || device.execution_thread != rd->render_thread_id) {
 		return result(ERR_UNAUTHORIZED, 15);
 	}
-	uint32_t free = 0;
+	uint32_t used_refs = 0;
 	for (const auto &ref : device_refs) {
-		free += !ref.serial;
+		used_refs += ref.serial != 0;
 	}
+	const uint32_t free = VIEW_CAPACITY - used_refs;
 	if (free < 2 || private_limit < 2 || record.private_refs > private_limit - 2 || device_ref_serials.exhausted || device_ref_serials.next == UINT64_MAX || (!device.session && device.sessions.exhausted)) {
 		return result(ERR_PARAMETER_RANGE_ERROR, 19);
 	}

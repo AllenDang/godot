@@ -631,6 +631,7 @@ void ParticlesCollisionSceneRD::shutdown() {
 			}
 		}
 		depth_snapshots_by_viewport.clear();
+		depth_snapshot_slot_count.set(0u);
 		for (uint32_t i = 0; i < retired_depth_snapshots.size(); ++i) {
 			if (retired_depth_snapshots[i].is_valid()) {
 				depth_to_drop.push_back(retired_depth_snapshots[i]);
@@ -784,7 +785,9 @@ Error ParticlesCollisionSceneRD::request_viewport_depth_snapshot(
 		return ERR_UNAVAILABLE;
 	}
 	ViewportDepthSlot &slot = depth_snapshots_by_viewport[p_viewport.get_id()];
+	depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 	slot.viewport = p_viewport;
+	slot.idle_frames = 0u;
 	slot.default_slab_thickness_m = (p_slab_thickness_m > 0.0f) ? p_slab_thickness_m : 0.50f;
 	slot.default_silhouette_jump_m = (p_silhouette_jump_m > 0.0f) ? p_silhouette_jump_m : 0.50f;
 	slot.pending_capture = true;
@@ -800,7 +803,7 @@ Error ParticlesCollisionSceneRD::request_viewport_depth_snapshot(
 
 bool ParticlesCollisionSceneRD::has_pending_depth_snapshot_request(RID p_viewport, uint64_t p_frame_number) const {
 	(void)p_frame_number;
-	if (p_viewport.is_null()) {
+	if (p_viewport.is_null() || likely(depth_snapshot_slot_count.get() == 0u)) {
 		return false;
 	}
 	MutexLock lock(snapshot_mutex);
@@ -813,7 +816,7 @@ bool ParticlesCollisionSceneRD::has_pending_depth_snapshot_request(RID p_viewpor
 
 bool ParticlesCollisionSceneRD::has_pending_depth_snapshot_normal_request(RID p_viewport, uint64_t p_frame_number) const {
 	(void)p_frame_number;
-	if (p_viewport.is_null()) {
+	if (p_viewport.is_null() || likely(depth_snapshot_slot_count.get() == 0u)) {
 		return false;
 	}
 	MutexLock lock(snapshot_mutex);
@@ -877,7 +880,7 @@ RID ParticlesCollisionSceneRD::get_depth_snapshot_normal_texture(RID p_viewport)
 }
 
 RID ParticlesCollisionSceneRD::find_viewport_by_render_target(RID p_render_target) {
-	if (p_render_target.is_null()) {
+	if (p_render_target.is_null() || likely(depth_snapshot_slot_count.get() == 0u)) {
 		return RID();
 	}
 	MutexLock lock(snapshot_mutex);
@@ -933,11 +936,13 @@ Error ParticlesCollisionSceneRD::query_and_arm_viewport_depth_pair(
 				ViewportDepthSlot *slot = depth_snapshots_by_viewport.getptr(p_viewport.get_id());
 				if (!slot && p_arm_capture) {
 					ViewportDepthSlot &created = depth_snapshots_by_viewport[p_viewport.get_id()];
+					depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 					created.viewport = p_viewport;
 					slot = &created;
 				}
 				if (slot) {
 					slot->viewport = p_viewport;
+					slot->idle_frames = 0u;
 					if (p_arm_capture) {
 						if (std::isfinite(p_slab_thickness_m) && p_slab_thickness_m > 0.0f) {
 							slot->default_slab_thickness_m = p_slab_thickness_m;
@@ -995,7 +1000,9 @@ Error ParticlesCollisionSceneRD::query_and_arm_viewport_depth_triple(
 				result_err = ERR_INVALID_PARAMETER;
 			} else {
 				ViewportDepthSlot &slot = depth_snapshots_by_viewport[p_viewport.get_id()];
+				depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 				slot.viewport = p_viewport;
+				slot.idle_frames = 0u;
 				slot.pending_capture = true;
 				if (p_want_normal) {
 					slot.wants_normal_buffer = true;
@@ -1060,7 +1067,9 @@ Error ParticlesCollisionSceneRD::acquire_depth_snapshot_read_lease(
 		reap_retired_depth_snapshots_locked(to_release);
 
 		ViewportDepthSlot &slot = depth_snapshots_by_viewport[p_viewport.get_id()];
+		depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 		slot.viewport = p_viewport;
+		slot.idle_frames = 0u;
 		slot.pending_capture = true;
 		if (slot.render_target.is_null() && RSG::viewport != nullptr && RSG::viewport->viewport_owner.owns(p_viewport)) {
 			slot.render_target = RSG::viewport->viewport_get_render_target(p_viewport);
@@ -1181,7 +1190,9 @@ Error ParticlesCollisionSceneRD::acquire_depth_snapshot_read_lease(
 		} else {
 			sample_viewport_id = p_viewport.get_id();
 			ViewportDepthSlot &slot = depth_snapshots_by_viewport[sample_viewport_id];
+			depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 			slot.viewport = p_viewport;
+			slot.idle_frames = 0u;
 			slot.default_slab_thickness_m = p_slab_thickness_m;
 			slot.default_silhouette_jump_m = p_silhouette_jump_m;
 			slot.pending_capture = true;
@@ -1280,7 +1291,9 @@ Error ParticlesCollisionSceneRD::prepare_viewport_depth_snapshot_target(
 		reap_retired_depth_snapshots_locked(to_release);
 
 		ViewportDepthSlot &slot = depth_snapshots_by_viewport[p_viewport.get_id()];
+		depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 		slot.viewport = p_viewport;
+		slot.idle_frames = 0u;
 		if (p_render_target.is_valid()) {
 			slot.render_target = p_render_target;
 		}
@@ -1386,7 +1399,9 @@ Error ParticlesCollisionSceneRD::finalize_viewport_depth_snapshot_target(
 		reap_retired_depth_snapshots_locked(to_release);
 
 		ViewportDepthSlot &slot = depth_snapshots_by_viewport[p_viewport.get_id()];
+		depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 		slot.viewport = p_viewport;
+		slot.idle_frames = 0u;
 		if (p_render_target.is_valid()) {
 			slot.render_target = p_render_target;
 		}
@@ -1417,7 +1432,11 @@ Error ParticlesCollisionSceneRD::finalize_viewport_depth_snapshot_target(
 						slot.current_snapshot->texture_height == p_target_gen->texture_height &&
 						slot.current_snapshot->framebuffer_rid.is_valid() &&
 						(slot.current_snapshot->normal_texture.is_valid() == p_target_gen->normal_texture.is_valid());
+#if defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
+				constexpr uint32_t kMaxReusableDepthPool = 2u;
+#else
 				constexpr uint32_t kMaxReusableDepthPool = 4u;
+#endif
 				if (same_shape && slot.reusable_snapshots.size() < kMaxReusableDepthPool) {
 					slot.reusable_snapshots.push_back(slot.current_snapshot);
 				} else if (slot.current_snapshot->active_leases.get() > 0u) {
@@ -1436,6 +1455,7 @@ Error ParticlesCollisionSceneRD::finalize_viewport_depth_snapshot_target(
 			}
 			slot.current_snapshot = p_target_gen;
 			slot.last_captured_frame = p_frame_number;
+			slot.idle_frames = 0u;
 			slot.has_captured_frame = true;
 			slot.pending_capture = false;
 			slot.wants_normal_buffer = false;
@@ -1818,12 +1838,76 @@ void ParticlesCollisionSceneRD::invalidate_viewport_depth_snapshot(RID p_viewpor
 					slot->unpopulated_sentinel.unref();
 				}
 				depth_snapshots_by_viewport.erase(p_viewport.get_id());
+				depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 			}
 		}
 	}
 	if (can_release_gpu) {
 		release_retired_depth_snapshots(to_release);
 	}
+	to_release.clear();
+}
+
+void ParticlesCollisionSceneRD::sweep_idle_depth_snapshots(uint64_t p_frame_number, uint32_t p_idle_threshold) {
+	if (depth_snapshot_slot_count.get() == 0u) {
+		return;
+	}
+	LocalVector<Ref<DepthSnapshotGeneration>> to_release;
+	bool can_release_gpu = false;
+	{
+		MutexLock lock(snapshot_mutex);
+		if (p_frame_number != UINT64_MAX && p_frame_number == last_depth_sweep_frame) {
+			return;
+		}
+		last_depth_sweep_frame = p_frame_number;
+		can_release_gpu = device != nullptr && is_on_device_owner_thread(device, live_device_guard.ptr());
+		if (!can_release_gpu) {
+			return;
+		}
+		reap_retired_depth_snapshots_locked(to_release);
+		LocalVector<uint64_t> empty_keys;
+		for (KeyValue<uint64_t, ViewportDepthSlot> &kv : depth_snapshots_by_viewport) {
+			ViewportDepthSlot &slot = kv.value;
+			if (slot.pending_capture) {
+				slot.idle_frames = 0u;
+				continue;
+			}
+			bool any_leased = (slot.current_snapshot.is_valid() && slot.current_snapshot->active_leases.get() > 0u) ||
+					(slot.unpopulated_sentinel.is_valid() && slot.unpopulated_sentinel->active_leases.get() > 0u);
+			for (uint32_t ri = 0; !any_leased && ri < slot.reusable_snapshots.size(); ++ri) {
+				if (slot.reusable_snapshots[ri].is_valid() && slot.reusable_snapshots[ri]->active_leases.get() > 0u) {
+					any_leased = true;
+				}
+			}
+			if (any_leased) {
+				slot.idle_frames = 0u;
+				continue;
+			}
+			if (++slot.idle_frames < p_idle_threshold) {
+				continue;
+			}
+			if (slot.current_snapshot.is_valid()) {
+				to_release.push_back(slot.current_snapshot);
+				slot.current_snapshot.unref();
+			}
+			for (uint32_t ri = 0; ri < slot.reusable_snapshots.size(); ++ri) {
+				if (slot.reusable_snapshots[ri].is_valid()) {
+					to_release.push_back(slot.reusable_snapshots[ri]);
+				}
+			}
+			slot.reusable_snapshots.clear();
+			if (slot.unpopulated_sentinel.is_valid()) {
+				to_release.push_back(slot.unpopulated_sentinel);
+				slot.unpopulated_sentinel.unref();
+			}
+			empty_keys.push_back(kv.key);
+		}
+		for (uint32_t i = 0; i < empty_keys.size(); ++i) {
+			depth_snapshots_by_viewport.erase(empty_keys[i]);
+		}
+		depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
+	}
+	release_retired_depth_snapshots(to_release);
 	to_release.clear();
 }
 

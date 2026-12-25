@@ -113,9 +113,12 @@ private:
 
 		RID get_motion_vectors_fb();
 		RID ensure_half_res_alpha_fb(RID &r_color_texture, RID &r_depth_texture, RID &r_depth_fb, Size2i &r_half_size);
+		void tick_half_res_alpha_idle();
 
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;
+		bool half_res_alpha_used_this_frame = false;
+		uint32_t half_res_alpha_idle_frames = 0;
 	};
 
 	virtual void setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_render_buffers) override;

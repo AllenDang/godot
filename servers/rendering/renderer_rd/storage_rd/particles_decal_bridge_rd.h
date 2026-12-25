@@ -40,6 +40,7 @@
 #include "core/templates/rid.h"
 #include "servers/rendering/rendering_device.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -174,6 +175,7 @@ private:
 
 	mutable Mutex active_decals_mutex;
 	HashMap<uint64_t, ExternalOwnerDecalState> external_owner_decals;
+	std::atomic<uint32_t> active_external_decal_owners_count{ 0 };
 	RenderingDevice *decal_gpu_bridge_rd = nullptr;
 	RID decal_harvest_shader;
 	RID decal_harvest_pipeline;

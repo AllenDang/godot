@@ -1647,11 +1647,13 @@ void ParticlesStorage::_external_create_received(GDExtensionProductionPhysicalCo
 	particles_owner.initialize_rid(rid);
 	auto *particles = particles_owner.get_or_null(rid);
 	particles->external = owner;
+	active_external_output_count.fetch_add(1u, std::memory_order_release);
 	const Error installed = owner->install_generation_root(p_context, p_request, registry, *rd, rid, &p_metadata);
 	if (installed != OK) {
 		// install_generation_root returns its own unlinked pin on failure.
 		// No source/native append occurred and no public RID escaped.
 		particles->external = nullptr;
+		active_external_output_count.fetch_sub(1u, std::memory_order_release);
 		CRASH_COND(owner->return_reserved_cells() != OK);
 		owner->state = ExternalOutputOwner::GenerationState::RELEASED;
 		owner->~ExternalOutputOwner();

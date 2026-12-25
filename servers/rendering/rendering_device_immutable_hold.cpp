@@ -278,6 +278,9 @@ bool RenderingDevice::native_immutable_is_render_thread() const {
 }
 
 bool RenderingDevice::native_immutable_resource_is_held(RID rid) const {
+	if (likely(native_immutable_hold_count_atomic.load(std::memory_order_acquire) == 0u)) {
+		return false;
+	}
 	MutexLock lock(_thread_safe_);
 	const auto *holds = const_cast<RenderingDevice *>(this)->_native_immutable_counter(rid);
 	if (holds && *holds) {
@@ -288,6 +291,9 @@ bool RenderingDevice::native_immutable_resource_is_held(RID rid) const {
 }
 
 bool RenderingDevice::native_immutable_resource_is_retiring(RID rid) const {
+	if (likely(native_immutable_retiring_count_atomic.load(std::memory_order_acquire) == 0u)) {
+		return false;
+	}
 	MutexLock lock(_thread_safe_);
 	bool *retiring = nullptr;
 	const auto *holds = const_cast<RenderingDevice *>(this)->_native_immutable_counter(rid, &retiring);
@@ -424,7 +430,12 @@ Error RenderingDevice::_native_immutable_resource_eligibility_locked(RID rid, ui
 				_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
 			buffer->transfer_worker_index = -1;
 		}
-		if (buffer->transfer_worker_index >= 0 || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT)) {
+		const bool readonly_mesh_as_input =
+				buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) &&
+				(buffer->usage.has_flag(RDD::BUFFER_USAGE_VERTEX_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_INDEX_BIT)) &&
+				!buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT);
+		if (buffer->transfer_worker_index >= 0 || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) ||
+				(buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT) && !readonly_mesh_as_input)) {
 			return ERR_UNAVAILABLE;
 		}
 	}
@@ -558,6 +569,7 @@ Error RenderingDevice::native_immutable_hold_acquire(const VectorView<RID> &root
 	out.device = this;
 	out.pins_returned = false;
 	++native_immutable_hold_count;
+	native_immutable_hold_count_atomic.store(native_immutable_hold_count, std::memory_order_release);
 	return OK;
 }
 
@@ -612,6 +624,7 @@ Error RenderingDevice::native_immutable_hold_release(NativeImmutableHold &hold) 
 	}
 	CRASH_COND(!native_immutable_hold_count);
 	--native_immutable_hold_count;
+	native_immutable_hold_count_atomic.store(native_immutable_hold_count, std::memory_order_release);
 	hold._clear_resources();
 	hold.material_origin = RID();
 	hold.material_origin_generation = 0;
@@ -1356,10 +1369,14 @@ Error RenderingDevice::_production_output_resource_preflight_locked(GDExtensionD
 		// The already-admitted hold dependencies have their own strictly settled
 		// worker gate. A wider disposal-only entry acquires zero physical pins
 		// and may observe this original ordinary buffer's completed transfer.
+		const bool readonly_mesh_as_input =
+				buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) &&
+				(buffer->usage.has_flag(RDD::BUFFER_USAGE_VERTEX_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_INDEX_BIT)) &&
+				!buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT);
 		const bool ordinary_observer = !pins && !qualified && !buffer->native_external_access &&
 				!buffer->native_immutable_retire_requested && buffer->native_disposal.cell.is_null() &&
 				!buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) &&
-				!buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT);
+				(!buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT) || readonly_mesh_as_input);
 		if (!ordinary_observer || !_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
 #ifdef TESTS_ENABLED
 			trace_refusal("buffer_worker", ERR_BUSY, kind);
@@ -1957,6 +1974,7 @@ Error RenderingDevice::_production_output_drop_step(GDExtensionDeviceExit::Produ
 				const uint32_t count = group.disposal_group_native_hold_count ? group.disposal_group_native_hold_count : 1;
 				CRASH_COND(native_immutable_hold_count < count);
 				native_immutable_hold_count -= count;
+				native_immutable_hold_count_atomic.store(native_immutable_hold_count, std::memory_order_release);
 			}
 			group.disposal_group_dropped = true;
 		}
@@ -3004,6 +3022,7 @@ Error RenderingDevice::_production_output_owned_seal_locked(GDExtensionDeviceExi
 		}
 	}
 	++native_immutable_hold_count;
+	native_immutable_hold_count_atomic.store(native_immutable_hold_count, std::memory_order_release);
 	group->disposal_group_native_hold = true;
 	group->disposal_group_native_hold_count = 1;
 	return OK;

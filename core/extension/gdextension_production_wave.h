@@ -155,12 +155,16 @@ struct CompiledProductionWave {
 	LocalVector<RID> qual_pipeline_rids;
 	// Scene-depth read leases held alive for SceneDepth Set-1 bindings in this wave.
 	LocalVector<Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> scene_depth_leases;
+	// Deduplicated (viewport_rid << 1 | want_normal) keys pinned in ResidentWavePool::shared_depth_leases.
+	LocalVector<uint64_t> shared_depth_lease_keys;
 
 	std::shared_ptr<WaveStatusSharedState> shared_state;
 };
 
 struct ResidentWavePool {
 	HashMap<uint64_t, CompiledProductionWave *> waves;
+	// In-flight waves being compiled (protects pinned/reused shared_depth_leases across temporary unlocks).
+	LocalVector<CompiledProductionWave *> compiling_waves;
 	// Shared per-(viewport_rid, want_normal) DepthReadLeases deduplicated across all cached waves.
 	HashMap<uint64_t, Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> shared_depth_leases;
 };

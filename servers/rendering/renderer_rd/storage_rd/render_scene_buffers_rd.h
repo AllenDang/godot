@@ -75,6 +75,8 @@ private:
 	bool blur_used = false;
 	bool dof_used = false;
 	bool back_color_used = false;
+	bool back_depth_used = false;
+	uint32_t back_depth_idle_frames = 0;
 	bool separate_translucency_active = false;
 	Rect2i sep_trans_rect;
 	bool taau_history_direct = false;
@@ -316,6 +318,10 @@ public:
 	void allocate_blur_textures();
 	int allocate_glow_textures(Size2i p_source_size, int p_levels, bool p_physical);
 	void mark_back_color_used() { back_color_used = true; }
+	void mark_back_depth_used() {
+		back_depth_used = true;
+		back_depth_idle_frames = 0;
+	}
 	void release_unused_raster_buffers();
 	void mark_dof_used() { dof_used = true; }
 	void set_separate_translucency_active(bool p_active) {

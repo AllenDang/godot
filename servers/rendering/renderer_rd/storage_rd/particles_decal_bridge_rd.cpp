@@ -926,6 +926,7 @@ void ParticlesDecalBridgeRD::register_sealed_external_decal_slot(const ExternalD
 		st.pending_slot = p_slot;
 		st.has_pending_rd_slot = true;
 	}
+	active_external_decal_owners_count.store(external_owner_decals.size(), std::memory_order_release);
 }
 
 void ParticlesDecalBridgeRD::upsert_external_decal_slot(const ExternalDecalSlotRegistration &p_slot) {
@@ -954,6 +955,7 @@ void ParticlesDecalBridgeRD::upsert_external_decal_slot(const ExternalDecalSlotR
 	}
 	st.pending_slot = p_slot;
 	st.has_pending_rd_slot = true;
+	active_external_decal_owners_count.store(external_owner_decals.size(), std::memory_order_release);
 }
 
 void ParticlesDecalBridgeRD::upsert_external_decal_slots_batch(const ExternalDecalSlotRegistration *p_slots, uint32_t p_count) {
@@ -988,6 +990,7 @@ void ParticlesDecalBridgeRD::upsert_external_decal_slots_batch(const ExternalDec
 			st.has_pending_rd_slot = true;
 		}
 	}
+	active_external_decal_owners_count.store(external_owner_decals.size(), std::memory_order_release);
 }
 
 bool ParticlesDecalBridgeRD::update_external_decal_slot_present_seq(
@@ -1059,6 +1062,7 @@ void ParticlesDecalBridgeRD::unregister_external_decal_slot(uint64_t p_owner_key
 			(p_generation == 0 || it->value.pending_slot.generation == p_generation) &&
 			(p_slot_index == UINT32_MAX || it->value.pending_slot.slot_index == p_slot_index)) {
 		external_owner_decals.remove(it);
+		active_external_decal_owners_count.store(external_owner_decals.size(), std::memory_order_release);
 	}
 }
 
@@ -1066,13 +1070,18 @@ void ParticlesDecalBridgeRD::unregister_external_decal_owner(uint64_t p_owner_ke
 	if (p_owner_key == 0) {
 		return;
 	}
+	if (likely(active_external_decal_owners_count.load(std::memory_order_acquire) == 0u)) {
+		return;
+	}
 	MutexLock lock(active_decals_mutex);
 	external_owner_decals.erase(p_owner_key);
+	active_external_decal_owners_count.store(external_owner_decals.size(), std::memory_order_release);
 }
 
 void ParticlesDecalBridgeRD::clear_registered_external_decals() {
 	MutexLock lock(active_decals_mutex);
 	external_owner_decals.clear();
+	active_external_decal_owners_count.store(0u, std::memory_order_release);
 }
 
 Error ParticlesDecalBridgeRD::_ensure_decal_gpu_bridge(RenderingDevice *p_rd) {
@@ -1335,6 +1344,13 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 	if (!p_rd || p_decal_buffer.is_null() || p_base_decal_index >= p_max_decals) {
 		return 0u;
 	}
+	if (likely(active_external_decal_owners_count.load(std::memory_order_acquire) == 0u)) {
+		if (!pending_evicted_decal_uniform_sets.is_empty()) {
+			++decal_uniform_set_epoch;
+			_flush_evicted_decal_uniform_sets(p_rd, false);
+		}
+		return 0u;
+	}
 
 	const bool effective_reflection_probe = p_is_reflection_probe ||
 			(p_source_viewport.is_null() && active_cluster_context.active && !active_cluster_context.flip_y);
@@ -1383,9 +1399,16 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 		for (uint32_t i = 0; i < stale_owners.size(); ++i) {
 			external_owner_decals.erase(stale_owners[i]);
 		}
+		if (!stale_owners.is_empty()) {
+			active_external_decal_owners_count.store(external_owner_decals.size(), std::memory_order_release);
+		}
 	}
 
 	if (matched_slots.is_empty()) {
+		if (!pending_evicted_decal_uniform_sets.is_empty()) {
+			++decal_uniform_set_epoch;
+			_flush_evicted_decal_uniform_sets(p_rd, false);
+		}
 		return 0u;
 	}
 

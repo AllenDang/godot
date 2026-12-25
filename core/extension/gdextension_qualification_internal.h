@@ -881,18 +881,18 @@ struct Registry::QualificationBridge {
 	uint32_t allocate_ticket_slot_locked() {
 		while (!ticket_free_slots.is_empty()) {
 			const uint32_t slot = ticket_free_slots[ticket_free_slots.size() - 1];
-			if (slot < TICKET_CAPACITY && tickets[slot] == nullptr) {
+			if (slot < TICKET_CAPACITY && tickets.get_const(slot) == nullptr) {
 				return slot;
 			}
 			ticket_free_slots.resize(ticket_free_slots.size() - 1);
 		}
-		while (ticket_next_fresh_slot < TICKET_CAPACITY && tickets[ticket_next_fresh_slot] != nullptr) {
+		while (ticket_next_fresh_slot < TICKET_CAPACITY && tickets.get_const(ticket_next_fresh_slot) != nullptr) {
 			++ticket_next_fresh_slot;
 		}
 		return ticket_next_fresh_slot;
 	}
 	void track_ticket_locked(uint32_t p_slot, QualificationTicket *p_ticket) {
-		CRASH_COND(p_slot >= TICKET_CAPACITY || !p_ticket || tickets[p_slot] != nullptr || p_ticket->live_ticket_index != UINT32_MAX);
+		CRASH_COND(p_slot >= TICKET_CAPACITY || !p_ticket || tickets.get_const(p_slot) != nullptr || p_ticket->live_ticket_index != UINT32_MAX);
 		if (!ticket_free_slots.is_empty() && ticket_free_slots[ticket_free_slots.size() - 1] == p_slot) {
 			ticket_free_slots.resize(ticket_free_slots.size() - 1);
 		} else if (p_slot == ticket_next_fresh_slot) {
@@ -901,7 +901,7 @@ struct Registry::QualificationBridge {
 			ticket_free_slots.erase_unordered(p_slot);
 		} else {
 			for (uint32_t i = ticket_next_fresh_slot; i < p_slot; ++i) {
-				if (tickets[i] == nullptr) {
+				if (tickets.get_const(i) == nullptr) {
 					ticket_free_slots.push_back(i);
 				}
 			}
@@ -1018,18 +1018,18 @@ struct Registry::QualificationBridge {
 	uint32_t allocate_unit_slot_locked() {
 		while (!unit_free_slots.is_empty()) {
 			const uint32_t slot = unit_free_slots[unit_free_slots.size() - 1];
-			if (slot < UNIT_CHILD_CAPACITY && units[slot] == nullptr) {
+			if (slot < UNIT_CHILD_CAPACITY && units.get_const(slot) == nullptr) {
 				return slot;
 			}
 			unit_free_slots.resize(unit_free_slots.size() - 1);
 		}
-		while (unit_next_fresh_slot < UNIT_CHILD_CAPACITY && units[unit_next_fresh_slot] != nullptr) {
+		while (unit_next_fresh_slot < UNIT_CHILD_CAPACITY && units.get_const(unit_next_fresh_slot) != nullptr) {
 			++unit_next_fresh_slot;
 		}
 		return unit_next_fresh_slot;
 	}
 	void index_unit_slot_locked(uint32_t p_slot, NativeUnit *p_child) {
-		CRASH_COND(p_slot >= UNIT_CHILD_CAPACITY || !p_child || units[p_slot] != nullptr || p_child->live_unit_index != UINT32_MAX);
+		CRASH_COND(p_slot >= UNIT_CHILD_CAPACITY || !p_child || units.get_const(p_slot) != nullptr || p_child->live_unit_index != UINT32_MAX);
 		if (!unit_free_slots.is_empty() && unit_free_slots[unit_free_slots.size() - 1] == p_slot) {
 			unit_free_slots.resize(unit_free_slots.size() - 1);
 		} else if (p_slot == unit_next_fresh_slot) {
@@ -1038,7 +1038,7 @@ struct Registry::QualificationBridge {
 			unit_free_slots.erase_unordered(p_slot);
 		} else {
 			for (uint32_t i = unit_next_fresh_slot; i < p_slot; ++i) {
-				if (units[i] == nullptr) {
+				if (units.get_const(i) == nullptr) {
 					unit_free_slots.push_back(i);
 				}
 			}
@@ -1182,25 +1182,25 @@ struct Registry::QualificationBridge {
 		while (!storage_free_slots.is_empty()) {
 			const uint32_t slot = storage_free_slots[storage_free_slots.size() - 1];
 			storage_free_slots.resize(storage_free_slots.size() - 1);
-			if (slot < STORAGE_CHILD_CAPACITY && storage[slot] == nullptr) {
+			if (slot < STORAGE_CHILD_CAPACITY && storage.get_const(slot) == nullptr) {
 				return slot;
 			}
 		}
 		while (storage_next_fresh_slot < STORAGE_CHILD_CAPACITY) {
 			const uint32_t slot = storage_next_fresh_slot++;
-			if (storage[slot] == nullptr) {
+			if (storage.get_const(slot) == nullptr) {
 				return slot;
 			}
 		}
 		for (uint32_t i = 0; i < STORAGE_CHILD_CAPACITY; ++i) {
-			if (storage[i] == nullptr) {
+			if (storage.get_const(i) == nullptr) {
 				return i;
 			}
 		}
 		return STORAGE_CHILD_CAPACITY;
 	}
 	void index_storage_slot_locked(uint32_t p_slot, Storage *p_child) {
-		CRASH_COND(p_slot >= STORAGE_CHILD_CAPACITY || !p_child || storage[p_slot] != nullptr || p_child->live_storage_index != UINT32_MAX);
+		CRASH_COND(p_slot >= STORAGE_CHILD_CAPACITY || !p_child || storage.get_const(p_slot) != nullptr || p_child->live_storage_index != UINT32_MAX);
 		storage[p_slot] = p_child;
 		p_child->storage_slot = p_slot;
 		p_child->live_storage_index = live_storage.size();
@@ -1324,23 +1324,23 @@ struct Registry::QualificationBridge {
 #endif
 		return nullptr;
 	}
-	template <typename T>
-	static uint32_t allocate_resource_slot_impl(T *(&p_array)[RESOURCE_CAPACITY], LocalVector<uint32_t> &r_free_slots, uint32_t &r_next_fresh_slot) {
+	template <typename T, uint32_t BlockSize>
+	static uint32_t allocate_resource_slot_impl(PagedSlotArray<T *, RESOURCE_CAPACITY, BlockSize> &p_array, LocalVector<uint32_t> &r_free_slots, uint32_t &r_next_fresh_slot) {
 		while (!r_free_slots.is_empty()) {
 			const uint32_t slot = r_free_slots[r_free_slots.size() - 1];
-			if (slot < RESOURCE_CAPACITY && p_array[slot] == nullptr) {
+			if (slot < RESOURCE_CAPACITY && p_array.get_const(slot) == nullptr) {
 				return slot;
 			}
 			r_free_slots.resize(r_free_slots.size() - 1);
 		}
-		while (r_next_fresh_slot < RESOURCE_CAPACITY && p_array[r_next_fresh_slot] != nullptr) {
+		while (r_next_fresh_slot < RESOURCE_CAPACITY && p_array.get_const(r_next_fresh_slot) != nullptr) {
 			++r_next_fresh_slot;
 		}
 		return r_next_fresh_slot;
 	}
-	template <typename T>
-	void index_resource_slot_impl(T *(&p_array)[RESOURCE_CAPACITY], LocalVector<T *> &r_live, LocalVector<uint32_t> &r_free_slots, uint32_t &r_next_fresh_slot, uint32_t p_slot, T *p_child) {
-		CRASH_COND(p_slot >= RESOURCE_CAPACITY || !p_child || p_array[p_slot] != nullptr || p_child->live_resource_index != UINT32_MAX);
+	template <typename T, uint32_t BlockSize>
+	void index_resource_slot_impl(PagedSlotArray<T *, RESOURCE_CAPACITY, BlockSize> &p_array, LocalVector<T *> &r_live, LocalVector<uint32_t> &r_free_slots, uint32_t &r_next_fresh_slot, uint32_t p_slot, T *p_child) {
+		CRASH_COND(p_slot >= RESOURCE_CAPACITY || !p_child || p_array.get_const(p_slot) != nullptr || p_child->live_resource_index != UINT32_MAX);
 		if (!r_free_slots.is_empty() && r_free_slots[r_free_slots.size() - 1] == p_slot) {
 			r_free_slots.resize(r_free_slots.size() - 1);
 		} else if (p_slot == r_next_fresh_slot) {
@@ -1349,7 +1349,7 @@ struct Registry::QualificationBridge {
 			r_free_slots.erase_unordered(p_slot);
 		} else {
 			for (uint32_t i = r_next_fresh_slot; i < p_slot; ++i) {
-				if (p_array[i] == nullptr) {
+				if (p_array.get_const(i) == nullptr) {
 					r_free_slots.push_back(i);
 				}
 			}
@@ -1364,8 +1364,8 @@ struct Registry::QualificationBridge {
 			resources_by_serial.insert(p_child->serial, p_child);
 		}
 	}
-	template <typename T>
-	void unindex_resource_slot_impl(T *(&p_array)[RESOURCE_CAPACITY], LocalVector<T *> &r_live, LocalVector<uint32_t> &r_free_slots, uint32_t &r_next_fresh_slot, uint32_t p_slot, T *p_child) {
+	template <typename T, uint32_t BlockSize>
+	void unindex_resource_slot_impl(PagedSlotArray<T *, RESOURCE_CAPACITY, BlockSize> &p_array, LocalVector<T *> &r_live, LocalVector<uint32_t> &r_free_slots, uint32_t &r_next_fresh_slot, uint32_t p_slot, T *p_child) {
 		CRASH_COND(p_slot >= RESOURCE_CAPACITY || !p_child);
 		untrack_unacknowledged_child_locked(p_child);
 		if (p_child->live_resource_index != UINT32_MAX) {
@@ -1386,7 +1386,7 @@ struct Registry::QualificationBridge {
 				resources_by_serial.erase(p_child->serial);
 			}
 		}
-		if (p_array[p_slot] == p_child) {
+		if (p_array.is_allocated(p_slot) && p_array[p_slot] == p_child) {
 			p_array[p_slot] = nullptr;
 			if (p_slot + 1 == r_next_fresh_slot) {
 				--r_next_fresh_slot;
@@ -1537,12 +1537,12 @@ struct Registry::QualificationBridge {
 #endif
 		return false;
 	}
-	QualificationTicket *tickets[TICKET_CAPACITY] = {};
-	Storage *storage[STORAGE_CHILD_CAPACITY] = {};
-	Texture *textures[RESOURCE_CAPACITY] = {};
-	Sampler *samplers[RESOURCE_CAPACITY] = {};
-	UniformSet *sets[RESOURCE_CAPACITY] = {};
-	NativeUnit *units[UNIT_CHILD_CAPACITY] = {};
+	PagedSlotArray<QualificationTicket *, TICKET_CAPACITY, 256> tickets;
+	PagedSlotArray<Storage *, STORAGE_CHILD_CAPACITY, 256> storage;
+	PagedSlotArray<Texture *, RESOURCE_CAPACITY, 256> textures;
+	PagedSlotArray<Sampler *, RESOURCE_CAPACITY, 256> samplers;
+	PagedSlotArray<UniformSet *, RESOURCE_CAPACITY, 256> sets;
+	PagedSlotArray<NativeUnit *, UNIT_CHILD_CAPACITY, 256> units;
 };
 inline void Registry::QualificationBridge::collect_retired_children_locked(uint32_t p_max_retired_storage) {
 	auto *bridge = this;
@@ -1566,7 +1566,7 @@ inline void Registry::QualificationBridge::collect_retired_children_locked(uint3
 		// Synthetic unit tests may install a ticket directly into tickets[0..1]
 		// without going through track_ticket_locked.
 		for (uint32_t i = 0; i < 2; ++i) {
-			const auto *ticket = bridge->tickets[i];
+			const auto *ticket = bridge->tickets.get_const(i);
 			if (ticket && ticket->live_ticket_index == UINT32_MAX) {
 				for (const auto *forward : ticket->physical_uses) {
 					if (forward == &cell) {
@@ -1626,6 +1626,9 @@ inline void Registry::QualificationBridge::collect_retired_children_locked(uint3
 	}
 #ifdef TESTS_ENABLED
 	for (uint32_t s = 0; s < 2; ++s) {
+		if (!bridge->storage.is_allocated(s)) {
+			continue;
+		}
 		auto *&child = bridge->storage[s];
 		if (child && child->live_storage_index == UINT32_MAX && try_collect_storage(child)) {
 			memdelete(child);
@@ -1670,6 +1673,9 @@ inline void Registry::QualificationBridge::collect_retired_children_locked(uint3
 	}
 #ifdef TESTS_ENABLED
 	for (uint32_t i = 0; i < 2; ++i) {
+		if (!bridge->units.is_allocated(i)) {
+			continue;
+		}
 		auto *&child = bridge->units[i];
 		if (child && child->live_unit_index == UINT32_MAX && try_collect_unit(child)) {
 			memdelete(child);
@@ -1686,7 +1692,10 @@ inline Registry::QualificationBridge::ChildMetadataStats Registry::Qualification
 #else
 	constexpr uint64_t allocator_header = 0;
 #endif
-	stats.bridge_request_bytes = sizeof(*this) + allocator_header + (storage_frontiers ? uint64_t(storage_slot_count) * sizeof(StorageFrontier) + allocator_header : 0);
+	stats.bridge_request_bytes = sizeof(*this) + allocator_header +
+			(storage_frontiers ? uint64_t(storage_slot_count) * sizeof(StorageFrontier) + allocator_header : 0) +
+			tickets.allocated_bytes() + storage.allocated_bytes() + textures.allocated_bytes() +
+			samplers.allocated_bytes() + sets.allocated_bytes() + units.allocated_bytes();
 	stats.storage_origin_credits = storage_origins.used_count() + scene_depth_origins.used_count();
 	stats.unit_origin_credits = unit_origins.used_count() + raster_origins.used_count();
 	stats.storage_cold_origins = storage_origins.retired_count() + scene_depth_origins.retired_count();

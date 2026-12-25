@@ -820,6 +820,7 @@ Error ParticlesMeshLightSortRD::publish_active_particle_lights(
 	}
 	MutexLock lock(active_lights_mutex);
 	active_particle_lights = compacted;
+	active_light_sources_count.store(active_particle_lights.size() + external_owner_lights.size(), std::memory_order_release);
 	return OK;
 }
 
@@ -837,6 +838,8 @@ void ParticlesMeshLightSortRD::register_sealed_external_light_slot(const Externa
 		st.pending_slot = p_slot;
 		st.has_pending_rd_slot = true;
 	}
+	active_external_light_owners_count.store(external_owner_lights.size(), std::memory_order_release);
+	active_light_sources_count.store(active_particle_lights.size() + external_owner_lights.size(), std::memory_order_release);
 }
 
 void ParticlesMeshLightSortRD::upsert_external_light_slot(const ExternalLightSlotRegistration &p_slot) {
@@ -867,6 +870,8 @@ uint32_t ParticlesMeshLightSortRD::upsert_external_light_slots_batch(
 			++updated;
 		}
 	}
+	active_external_light_owners_count.store(external_owner_lights.size(), std::memory_order_release);
+	active_light_sources_count.store(active_particle_lights.size() + external_owner_lights.size(), std::memory_order_release);
 	return updated;
 }
 
@@ -944,14 +949,21 @@ void ParticlesMeshLightSortRD::unregister_external_light_slot(uint64_t p_owner_k
 			external_owner_lights.remove(it);
 		}
 	}
+	active_external_light_owners_count.store(external_owner_lights.size(), std::memory_order_release);
+	active_light_sources_count.store(active_particle_lights.size() + external_owner_lights.size(), std::memory_order_release);
 }
 
 void ParticlesMeshLightSortRD::unregister_external_light_owner(uint64_t p_owner_key) {
 	if (p_owner_key == 0) {
 		return;
 	}
+	if (likely(active_external_light_owners_count.load(std::memory_order_acquire) == 0u)) {
+		return;
+	}
 	MutexLock lock(active_lights_mutex);
 	external_owner_lights.erase(p_owner_key);
+	active_external_light_owners_count.store(external_owner_lights.size(), std::memory_order_release);
+	active_light_sources_count.store(active_particle_lights.size() + external_owner_lights.size(), std::memory_order_release);
 }
 
 Error ParticlesMeshLightSortRD::upsert_external_role8_packet(
@@ -970,6 +982,8 @@ Error ParticlesMeshLightSortRD::upsert_external_role8_packet(
 		ExternalOwnerLightState &st = external_owner_lights[p_owner_key];
 		st.has_pending_rd_slot = false;
 		st.compacted_lights.clear();
+		active_external_light_owners_count.store(external_owner_lights.size(), std::memory_order_release);
+		active_light_sources_count.store(active_particle_lights.size() + external_owner_lights.size(), std::memory_order_release);
 		return OK;
 	}
 	uint32_t meta_words[8] = {};
@@ -1002,6 +1016,8 @@ Error ParticlesMeshLightSortRD::upsert_external_role8_packet(
 	ExternalOwnerLightState &st = external_owner_lights[p_owner_key];
 	st.has_pending_rd_slot = false;
 	st.compacted_lights = compacted;
+	active_external_light_owners_count.store(external_owner_lights.size(), std::memory_order_release);
+	active_light_sources_count.store(active_particle_lights.size() + external_owner_lights.size(), std::memory_order_release);
 	return OK;
 }
 
@@ -2089,6 +2105,13 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	if (avail_omni == 0u && avail_spot == 0u) {
 		return result;
 	}
+	if (likely(active_external_light_owners_count.load(std::memory_order_acquire) == 0u)) {
+		if (!pending_evicted_light_uniform_sets.is_empty()) {
+			++light_uniform_set_epoch;
+			_flush_evicted_light_uniform_sets(p_rd, false);
+		}
+		return result;
+	}
 
 	LocalVector<ExternalLightSlotRegistration> matched_slots;
 	LocalVector<uint64_t> stale_owners;
@@ -2132,9 +2155,17 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 		for (uint32_t i = 0; i < stale_owners.size(); ++i) {
 			external_owner_lights.erase(stale_owners[i]);
 		}
+		if (!stale_owners.is_empty()) {
+			active_external_light_owners_count.store(external_owner_lights.size(), std::memory_order_release);
+			active_light_sources_count.store(active_particle_lights.size() + external_owner_lights.size(), std::memory_order_release);
+		}
 	}
 
 	if (matched_slots.is_empty()) {
+		if (!pending_evicted_light_uniform_sets.is_empty()) {
+			++light_uniform_set_epoch;
+			_flush_evicted_light_uniform_sets(p_rd, false);
+		}
 		return result;
 	}
 
@@ -2478,9 +2509,15 @@ void ParticlesMeshLightSortRD::clear_active_particle_lights() {
 	MutexLock lock(active_lights_mutex);
 	active_particle_lights.clear();
 	external_owner_lights.clear();
+	active_external_light_owners_count.store(0u, std::memory_order_release);
+	active_light_sources_count.store(0u, std::memory_order_release);
 }
 
 void ParticlesMeshLightSortRD::get_active_particle_lights(LocalVector<ParticleLightRecord64> &r_out) const {
+	if (likely(active_light_sources_count.load(std::memory_order_acquire) == 0u)) {
+		r_out.clear();
+		return;
+	}
 	MutexLock lock(active_lights_mutex);
 	if (external_owner_lights.is_empty()) {
 		r_out = active_particle_lights;

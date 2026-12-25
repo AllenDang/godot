@@ -259,6 +259,8 @@ void RenderForwardMobile::RenderBufferDataForwardMobile::free_data() {
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_MOBILE);
 	}
+	half_res_alpha_used_this_frame = false;
+	half_res_alpha_idle_frames = 0;
 }
 
 void RenderForwardMobile::RenderBufferDataForwardMobile::configure(RenderSceneBuffersRD *p_render_buffers) {
@@ -349,7 +351,33 @@ RID RenderForwardMobile::RenderBufferDataForwardMobile::ensure_half_res_alpha_fb
 	r_color_texture = color_tex;
 	r_depth_texture = depth_tex;
 	r_depth_fb = FramebufferCacheRD::get_singleton()->get_cache(depth_tex);
+	half_res_alpha_used_this_frame = true;
+	half_res_alpha_idle_frames = 0;
 	return FramebufferCacheRD::get_singleton()->get_cache(color_tex, depth_tex);
+}
+
+void RenderForwardMobile::RenderBufferDataForwardMobile::tick_half_res_alpha_idle() {
+	if (half_res_alpha_used_this_frame) {
+		half_res_alpha_used_this_frame = false;
+		half_res_alpha_idle_frames = 0;
+		return;
+	}
+	if (!render_buffers) {
+		return;
+	}
+	static const StringName kHalfColorName("half_res_alpha_color");
+	static const StringName kHalfDepthName("half_res_alpha_depth");
+	if (!render_buffers->has_texture(RB_SCOPE_MOBILE, kHalfColorName) &&
+			!render_buffers->has_texture(RB_SCOPE_MOBILE, kHalfDepthName)) {
+		half_res_alpha_idle_frames = 0;
+		return;
+	}
+	constexpr uint32_t kHalfResAlphaIdleReleaseFrames = 120u;
+	if (++half_res_alpha_idle_frames >= kHalfResAlphaIdleReleaseFrames) {
+		render_buffers->clear_texture(RB_SCOPE_MOBILE, kHalfColorName);
+		render_buffers->clear_texture(RB_SCOPE_MOBILE, kHalfDepthName);
+		half_res_alpha_idle_frames = 0;
+	}
 }
 
 RID RenderForwardMobile::RenderBufferDataForwardMobile::get_color_fbs(FramebufferConfigType p_config_type, bool p_resolve_depth) {
@@ -1367,7 +1395,8 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		// eligible for half-resolution transparent offload (signaled via owner->force_alpha <= 0.55f).
 		// Gate on empty render_region so half-res depth/composite UV alignment stays exact.
 		bool has_half_res_external_alpha = false;
-		const bool can_use_half_res_alpha = render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
+		const bool can_use_half_res_alpha = !temporal_coverage &&
+				render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
 				!is_reflection_probe && !is_multiview && !use_msaa && rb_data.is_valid() &&
 				p_render_data->scene_data->view_count == 1 && p_render_data->render_region == Rect2();
 		if (can_use_half_res_alpha) {
@@ -1809,7 +1838,8 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			// kMaxHalfResPasses; smallest excess runs demote cleanly back to full-res).
 			const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
 			const bool opaque_render_buffers = p_render_data->render_buffers.is_valid();
-			const bool can_use_half_res = p_prepare_external_color && render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
+			const bool can_use_half_res = !temporal_coverage && p_prepare_external_color &&
+					render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
 					!is_reflection_probe && !is_multiview && !use_msaa &&
 					rb_data.is_valid() && p_render_data->scene_data->view_count == 1 &&
 					p_render_data->render_region == Rect2();
@@ -1817,15 +1847,37 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			uint32_t half_res_count = 0;
 			LocalVector<uint8_t> half_flags;
 			if (can_use_half_res) {
-				for (uint32_t ai = 0; ai < alpha_total; ++ai) {
-					if (_is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai])) {
-						++half_res_count;
+				RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton();
+				auto is_active_half_res_alpha = [&](const GeometryInstanceSurfaceDataCache *p_el) -> bool {
+					if (!_is_half_res_alpha_surface(p_el)) {
+						return false;
 					}
-				}
-				if (half_res_count > 0) {
-					half_flags.resize(alpha_total);
-					for (uint32_t ai = 0; ai < alpha_total; ++ai) {
-						half_flags[ai] = _is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai]) ? 1u : 0u;
+					// Match the pre-opaque dormant/depth-read gate so zero-live volumetric
+					// emitters never allocate half-res buffers or run full-screen bilateral upsample.
+					if (p_el->owner && p_el->owner->instance_count == 0 &&
+							p_el->external_surface.get_profile() != RendererRD::ExternalOutputConfig::INDEXED_144) {
+						return false;
+					}
+					if ((p_el->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE) &&
+							ps && !p_el->external_surface.is_empty() && p_el->owner && p_el->owner->data &&
+							p_el->owner->data->base_type == RSE::INSTANCE_PARTICLES) {
+						bool ext_screen_tex = false;
+						bool ext_depth_tex = false;
+						ps->particles_external_query_owner_framebuffer_reads(p_el->owner->data->base, ext_screen_tex, ext_depth_tex);
+						if (!ext_depth_tex) {
+							return false;
+						}
+					}
+					return true;
+				};
+				for (uint32_t ai = 0; ai < alpha_total; ++ai) {
+					if (is_active_half_res_alpha(render_list[RENDER_LIST_ALPHA].elements[ai])) {
+						if (half_flags.is_empty()) {
+							half_flags.resize(alpha_total);
+							memset(half_flags.ptr(), 0, alpha_total);
+						}
+						half_flags[ai] = 1u;
+						++half_res_count;
 					}
 				}
 			}
@@ -1906,7 +1958,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					constexpr uint32_t kMaxHalfResPasses = 3u;
 #endif
 					copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
-					_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, opaque_render_buffers);
+					_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, opaque_render_buffers, false, radiance_texture);
 					half_res_alpha_modified_scene_ubo = true;
 					RID half_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 
@@ -2103,6 +2155,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					} else {
 						execute_half_res_aware_segment(0u, alpha_total, true);
 					}
+					// Always restore the full-resolution scene UBO immediately after half-res alpha
+					// finishes so subsequent passes (post-DOF separate translucency, motion vectors,
+					// compositor effects) never inherit half_size viewport_size.
+					_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, opaque_render_buffers, false, radiance_texture);
+					half_res_alpha_modified_scene_ubo = false;
 					executed_order_preserving_runs = true;
 				}
 			}
@@ -2230,14 +2287,13 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					}
 
 					bool depth_copied_this_frame = false;
-					if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
+					if (scene_state.used_depth_texture ||
+							(!is_reflection_probe && global_surface_data.depth_texture_used && !external_depth_texture_warmed)) {
 						_render_buffers_ensure_depth_texture(p_render_data);
-						if (scene_state.used_depth_texture || (!is_reflection_probe && !external_depth_texture_warmed)) {
-							external_depth_texture_warmed = true;
-							aerial_perspective.record_scene_depth_copy(false);
-							_render_buffers_copy_depth_texture(p_render_data, false);
-							depth_copied_this_frame = true;
-						}
+						external_depth_texture_warmed = true;
+						aerial_perspective.record_scene_depth_copy(false);
+						_render_buffers_copy_depth_texture(p_render_data, false);
+						depth_copied_this_frame = true;
 					}
 
 					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
@@ -2329,14 +2385,13 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						last_external_transparent_subpass = 0;
 					}
 					bool depth_copied_this_frame = false;
-					if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
+					if (scene_state.used_depth_texture ||
+							(!is_reflection_probe && global_surface_data.depth_texture_used && !external_depth_texture_warmed)) {
 						_render_buffers_ensure_depth_texture(p_render_data);
-						if (scene_state.used_depth_texture || (!is_reflection_probe && !external_depth_texture_warmed)) {
-							external_depth_texture_warmed = true;
-							aerial_perspective.record_scene_depth_copy(false);
-							_render_buffers_copy_depth_texture(p_render_data, false);
-							depth_copied_this_frame = true;
-						}
+						external_depth_texture_warmed = true;
+						aerial_perspective.record_scene_depth_copy(false);
+						_render_buffers_copy_depth_texture(p_render_data, false);
+						depth_copied_this_frame = true;
 					}
 					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
 					_append_late_generated_alpha_surfaces(p_render_data, generated_surfaces);
@@ -2527,16 +2582,14 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				}
 
 				bool depth_copied_this_frame = false;
-				if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
+				if (scene_state.used_depth_texture ||
+						(!is_reflection_probe && global_surface_data.depth_texture_used && !external_depth_texture_warmed)) {
 					_render_buffers_ensure_depth_texture(p_render_data);
-
-					if (scene_state.used_depth_texture || (!is_reflection_probe && !external_depth_texture_warmed)) {
-						external_depth_texture_warmed = true;
-						// Copy depth texture to backbuffer so we can read from it.
-						aerial_perspective.record_scene_depth_copy(use_msaa && !supports_depth_resolve);
-						_render_buffers_copy_depth_texture(p_render_data, use_msaa && !supports_depth_resolve); // Note, once fallback for has_depth_texture_override works, we also don't need to do our resolve here.
-						depth_copied_this_frame = true;
-					}
+					external_depth_texture_warmed = true;
+					// Copy depth texture to backbuffer so we can read from it.
+					aerial_perspective.record_scene_depth_copy(use_msaa && !supports_depth_resolve);
+					_render_buffers_copy_depth_texture(p_render_data, use_msaa && !supports_depth_resolve); // Note, once fallback for has_depth_texture_override works, we also don't need to do our resolve here.
+					depth_copied_this_frame = true;
 				}
 
 				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
@@ -2676,6 +2729,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	if (rb_data.is_valid()) {
 		texture_storage->render_target_set_use_ign(rb->get_render_target(), using_subpass_post_process);
 		_disable_clear_request(p_render_data);
+		if (!is_reflection_probe) {
+			rb_data->tick_half_res_alpha_idle();
+		}
 	}
 
 	_render_buffers_debug_draw(p_render_data);
@@ -5277,6 +5333,10 @@ RenderForwardMobile::GeometryInstanceSurfaceDataCache *RenderForwardMobile::_col
 
 void RenderForwardMobile::_append_late_generated_alpha_surfaces(const RenderDataRD *p_render_data, LocalVector<GeometryInstanceSurfaceDataCache *> &r_generated_surfaces) {
 	if (!p_render_data || !p_render_data->instances || !p_render_data->scene_data || p_render_data->reflection_probe.is_valid()) {
+		return;
+	}
+	RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton();
+	if (likely(!ps || !ps->has_active_external_outputs())) {
 		return;
 	}
 	const float z_max = p_render_data->scene_data->cam_projection.get_z_far() - p_render_data->scene_data->cam_projection.get_z_near();

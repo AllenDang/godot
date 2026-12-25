@@ -435,6 +435,7 @@ void RendererSceneRenderRD::_render_buffers_ensure_depth_texture(const RenderDat
 	}
 
 	// Note, this only creates our back depth texture if we haven't already created it.
+	rb->mark_back_depth_used();
 	// Avoid setting STORAGE_BIT on mobile/raster-only renderers (where _render_buffers_can_be_storage()
 	// is false) so Qualcomm Adreno UBWC / ARM AFBC lossless compression stays enabled on RB_TEX_BACK_DEPTH.
 	// Include CAN_COPY_FROM_BIT (UBWC/AFBC-safe transfer source) so capture_particle_scene_depth_snapshot
@@ -469,6 +470,7 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 		// We're likely rendering reflection probes where we can't use our backbuffers.
 		return;
 	}
+	rb->mark_back_depth_used();
 
 	RD::get_singleton()->draw_command_begin_label("Copy Depth Texture");
 
@@ -2055,6 +2057,14 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 	_render_scene(&render_data, clear_color);
 	if (rb.is_valid() && p_reflection_probe.is_null() && !rb->get_can_be_storage()) {
 		rb->release_unused_raster_buffers();
+	}
+	if (p_reflection_probe.is_null()) {
+		if (RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton()) {
+			if (RendererRD::ParticlesCollisionSceneRD *cs = ps->get_collision_scene_rd(); cs && cs->has_any_depth_snapshot_slots()) {
+				const uint64_t frame_num = RSG::rasterizer ? RSG::rasterizer->get_frame_number() : UINT64_MAX;
+				cs->sweep_idle_depth_snapshots(frame_num);
+			}
+		}
 	}
 }
 

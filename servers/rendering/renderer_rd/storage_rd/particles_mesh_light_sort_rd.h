@@ -41,6 +41,7 @@
 #include "core/templates/rid.h"
 #include "servers/rendering/renderer_rd/shaders/particles_translucent_seed_unlit.glsl.gen.h"
 
+#include <atomic>
 #include <cstdint>
 #include <type_traits>
 
@@ -399,6 +400,8 @@ private:
 	mutable Mutex active_lights_mutex;
 	LocalVector<ParticleLightRecord64> active_particle_lights;
 	HashMap<uint64_t, ExternalOwnerLightState> external_owner_lights;
+	std::atomic<uint32_t> active_light_sources_count{ 0 };
+	std::atomic<uint32_t> active_external_light_owners_count{ 0 };
 	RenderingDevice *light_gpu_bridge_rd = nullptr;
 	RID light_harvest_shader;
 	RID light_harvest_pipeline;

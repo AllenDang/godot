@@ -948,7 +948,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_accept(const GDExtensionDe
 		if (production_attachments[i] && production_attachments[i]->library == library && production_attachments[i]->device == device) {
 			return result(ERR_ALREADY_IN_USE, 16);
 		}
-		if (!production_attachments[i]) {
+		if (slot == INVALID_SLOT && !production_attachments[i]) {
 			slot = i;
 		}
 	}

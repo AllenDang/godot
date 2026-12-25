@@ -1575,6 +1575,10 @@ void RenderAngeUnified::_geometry_instance_update(RenderGeometryInstance *p_geom
 			}
 		} break;
 		case RSE::INSTANCE_PARTICLES: {
+			if (particles_storage->particles_is_external(ginstance->data->base)) {
+				ginstance->instance_count = 0;
+				break;
+			}
 			int draw_passes = particles_storage->particles_get_draw_passes(ginstance->data->base);
 			for (int j = 0; j < draw_passes; j++) {
 				RID mesh = particles_storage->particles_get_draw_pass_mesh(ginstance->data->base, j);
@@ -1614,17 +1618,24 @@ void RenderAngeUnified::_geometry_instance_update(RenderGeometryInstance *p_geom
 		}
 		ginstance->transforms_uniform_set = mesh_storage->multimesh_get_3d_uniform_set(ginstance->data->base, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET);
 	} else if (ginstance->data->base_type == RSE::INSTANCE_PARTICLES) {
-		ginstance->base_flags |= INSTANCE_DATA_FLAG_PARTICLES | INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR | INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA;
-		ginstance->base_flags |= (ginstance->trail_steps << INSTANCE_DATA_FLAGS_PARTICLE_TRAIL_SHIFT);
-		if (!particles_storage->particles_is_using_local_coords(ginstance->data->base)) {
-			store_transform = false;
-		}
-		if (particles_storage->particles_get_frame_counter(ginstance->data->base) == 0) {
-			particles_storage->update_particles();
-		}
-		ginstance->transforms_uniform_set = particles_storage->particles_get_instance_buffer_uniform_set(ginstance->data->base, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET);
-		if (ginstance->data->dirty_dependencies) {
-			particles_storage->particles_update_dependency(ginstance->data->base, &ginstance->data->dependency_tracker);
+		if (particles_storage->particles_is_external(ginstance->data->base)) {
+			ginstance->transforms_uniform_set = RID();
+			if (ginstance->data->dirty_dependencies) {
+				particles_storage->particles_update_dependency(ginstance->data->base, &ginstance->data->dependency_tracker);
+			}
+		} else {
+			ginstance->base_flags |= INSTANCE_DATA_FLAG_PARTICLES | INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR | INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA;
+			ginstance->base_flags |= (ginstance->trail_steps << INSTANCE_DATA_FLAGS_PARTICLE_TRAIL_SHIFT);
+			if (!particles_storage->particles_is_using_local_coords(ginstance->data->base)) {
+				store_transform = false;
+			}
+			if (particles_storage->particles_get_frame_counter(ginstance->data->base) == 0) {
+				particles_storage->update_particles();
+			}
+			ginstance->transforms_uniform_set = particles_storage->particles_get_instance_buffer_uniform_set(ginstance->data->base, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET);
+			if (ginstance->data->dirty_dependencies) {
+				particles_storage->particles_update_dependency(ginstance->data->base, &ginstance->data->dependency_tracker);
+			}
 		}
 	} else if (ginstance->data->base_type == RSE::INSTANCE_MESH) {
 		if (mesh_storage->skeleton_is_valid(ginstance->data->skeleton)) {

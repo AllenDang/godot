@@ -322,6 +322,7 @@ private:
 		float default_slab_thickness_m = 0.50f;
 		float default_silhouette_jump_m = 0.50f;
 		uint64_t last_captured_frame = 0;
+		uint32_t idle_frames = 0;
 		bool has_captured_frame = false;
 		bool pending_capture = false;
 		bool wants_normal_buffer = false;
@@ -349,6 +350,8 @@ private:
 	StandaloneNearestCopyPipeline standalone_copy;
 	SafeNumeric<uint32_t> active_lease_counter{ 0 };
 	SafeNumeric<uint32_t> live_rid_counter{ 0 };
+	SafeNumeric<uint32_t> depth_snapshot_slot_count{ 0 };
+	uint64_t last_depth_sweep_frame = UINT64_MAX;
 	SafeNumeric<uint32_t> fb_first_free_counter{ 0 };
 	SafeNumeric<uint32_t> normal_fb_first_free_counter{ 0 };
 	SafeNumeric<uint32_t> simulate_fb_fail_once{ 0 };
@@ -447,7 +450,9 @@ public:
 
 	void invalidate_viewport_depth_snapshot(RID p_viewport, bool p_preserve_armed_request = false);
 	void invalidate_render_target_depth_snapshot(RID p_render_target, bool p_preserve_armed_request = false);
+	void sweep_idle_depth_snapshots(uint64_t p_frame_number, uint32_t p_idle_threshold = 120u);
 	void reap_retired_depth_snapshots();
+	bool has_any_depth_snapshot_slots() const { return depth_snapshot_slot_count.get() > 0u; }
 
 	uint32_t get_active_lease_count() const { return active_lease_counter.get(); }
 	uint32_t get_live_rid_count() const { return live_rid_counter.get(); }
