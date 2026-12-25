@@ -34,6 +34,10 @@
 #include "core/extension/gdextension_production_request.h" // IWYU pragma: keep
 #include "core/extension/gdextension_production_wave_abi.h"
 
+#ifdef ANDROID_ENABLED
+#include "servers/rendering/rendering_device.h"
+#endif
+
 #include <cstddef>
 #include <cstring>
 #include <type_traits>
@@ -685,6 +689,24 @@ GDExtensionDeviceSessionResultV1 ange_production_copy_readbacks_batch_v1(
 	return Registry::get_singleton().production_copy_readbacks_batch_v1(p_request, p_revision, p_input, r_result);
 }
 static_assert(std::is_same_v<decltype(&ange_production_copy_readbacks_batch_v1), AngeProductionCopyReadbacksBatchFnV1>);
+
+int32_t ange_rendering_device_release_transition_memory_v1(uint32_t p_flags) {
+#ifdef ANDROID_ENABLED
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (rd == nullptr) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	const bool flush_cache = (p_flags & ANGE_RD_RELEASE_TRANSITION_FLUSH_PIPELINE_CACHE) != 0;
+	const bool release_ram = (p_flags & ANGE_RD_RELEASE_TRANSITION_RELEASE_PIPELINE_CACHE_RAM) != 0;
+	const bool purge_heap = (p_flags & ANGE_RD_RELEASE_TRANSITION_PURGE_COMPILER_HEAP) != 0;
+	const bool trim_ir = (p_flags & ANGE_RD_RELEASE_TRANSITION_TRIM_CACHED_SHADER_IR) != 0;
+	return rd->release_transition_memory(flush_cache, release_ram, purge_heap, trim_ir) ? int32_t(OK) : int32_t(ERR_BUSY);
+#else
+	(void)p_flags;
+	return int32_t(ERR_UNAVAILABLE);
+#endif
+}
+
 void register_production_interfaces() {
 	GDExtension::register_interface_function("device_session_production_stage_output_history_static_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_stage_output_history_static_v2));
 	GDExtension::register_interface_function("device_session_production_prepare_output_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_prepare_output_v2));
@@ -937,6 +959,8 @@ void register_production_interfaces() {
 	GDExtension::register_interface_function("ange_poll_completed_production_frames_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_poll_completed_production_frames_v1));
 	GDExtension::register_interface_function("ange_flush_command_queue_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_flush_command_queue_v1));
 	GDExtension::register_interface_function("ange_pump_compute_frame_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_pump_compute_frame_v1));
+	static_assert(std::is_same_v<decltype(&ange_rendering_device_release_transition_memory_v1), int32_t (*)(uint32_t)>);
+	GDExtension::register_interface_function("ange_rendering_device_release_transition_memory_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_rendering_device_release_transition_memory_v1));
 	static_assert(std::is_same_v<decltype(&ange_invoke_frame_start_camera_v1), int32_t (*)(uint64_t, uint64_t)>);
 	GDExtension::register_interface_function("ange_invoke_frame_start_camera_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_invoke_frame_start_camera_v1));
 	GDExtension::register_interface_function("ange_production_prepare_batch_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_production_prepare_batch_v1));

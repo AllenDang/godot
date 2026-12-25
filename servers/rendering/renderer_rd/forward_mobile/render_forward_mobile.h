@@ -227,6 +227,14 @@ private:
 		}
 	};
 
+	struct PreparedExternalPreDrawItem {
+		int element_index = 0;
+		NativeSurfacePipelineSelection selected;
+		RendererRD::ExternalPacketPipelineRequest request;
+		bool shader_ready = false;
+	};
+	LocalVector<PreparedExternalPreDrawItem> prepared_external_pre_draw_items;
+
 	static bool _select_native_surface_pipeline(const RenderListParameters &p_params, uint32_t p_element,
 			const NativeSurfacePipelineOverride &p_override, NativeSurfacePipelineSelection &r_selection);
 	static RendererRD::ExternalPacketPipelineRequest _external_pipeline_request(const RenderListParameters &, const GeometryInstanceSurfaceDataCache &, const NativeSurfacePipelineSelection &);

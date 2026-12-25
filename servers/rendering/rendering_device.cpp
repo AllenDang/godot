@@ -1224,7 +1224,7 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 	uint32_t transfer_worker_offset;
 	TransferWorker *transfer_worker = _acquire_transfer_worker(p_data.size(), p_required_align, transfer_worker_offset);
 	ERR_FAIL_NULL_V(transfer_worker, ERR_BUSY);
-	p_buffer->transfer_worker_index = transfer_worker->index;
+	_set_buffer_transfer_worker_index(p_buffer, int32_t(transfer_worker->index));
 
 	{
 		MutexLock lock(transfer_worker->operations_mutex);
@@ -1234,7 +1234,7 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 	// Copy to the worker's staging buffer.
 	uint8_t *data_ptr = driver->buffer_map(transfer_worker->staging_buffer);
 	if (data_ptr == nullptr) {
-		p_buffer->transfer_worker_index = -1;
+		_set_buffer_transfer_worker_index(p_buffer, -1);
 		p_buffer->transfer_worker_operation = 0;
 		_release_transfer_worker(transfer_worker);
 		return ERR_CANT_CREATE;
@@ -2991,6 +2991,7 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 				p_cell->rid = 0;
 			}
 			_production_disposal_enqueued(failed_texture->production_disposal_uses);
+			_set_texture_transfer_worker_index(failed_texture, -1);
 			frames[frame].textures_to_dispose_of.push_back(*failed_texture);
 			texture_owner.free(id);
 		};
@@ -3548,7 +3549,7 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 		if (copy_pass) {
 			transfer_worker = _acquire_transfer_worker(staging_local_offset, required_align, staging_worker_offset);
 			ERR_FAIL_NULL_V(transfer_worker, ERR_BUSY);
-			texture->transfer_worker_index = transfer_worker->index;
+			_set_texture_transfer_worker_index(texture, int32_t(transfer_worker->index));
 
 			{
 				MutexLock lock(transfer_worker->operations_mutex);
@@ -3559,7 +3560,7 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 
 			write_ptr = driver->buffer_map(transfer_worker->staging_buffer);
 			if (write_ptr == nullptr) {
-				texture->transfer_worker_index = -1;
+				_set_texture_transfer_worker_index(texture, -1);
 				texture->transfer_worker_operation = 0;
 				_release_transfer_worker(transfer_worker);
 				return ERR_CANT_CREATE;
@@ -11875,7 +11876,7 @@ Error RenderingDevice::_check_transfer_worker_buffer(Buffer *buffer) {
 	bool processed = false;
 	const Error error = _check_transfer_worker_operation(buffer->transfer_worker_index, buffer->transfer_worker_operation, &processed);
 	if (error == OK && processed) {
-		buffer->transfer_worker_index = -1;
+		_set_buffer_transfer_worker_index(buffer, -1);
 	}
 	return error;
 }
@@ -11912,7 +11913,7 @@ void RenderingDevice::_settle_completed_mesh_buffer_upload_locked(RID rid) {
 		return;
 	}
 	if (_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
-		buffer->transfer_worker_index = -1;
+		_set_buffer_transfer_worker_index(buffer, -1);
 	}
 }
 
@@ -11960,7 +11961,7 @@ Error RenderingDevice::_check_transfer_worker_texture(Texture *texture) {
 	bool processed = false;
 	const Error error = _check_transfer_worker_operation(texture->transfer_worker_index, texture->transfer_worker_operation, &processed);
 	if (error == OK && processed) {
-		texture->transfer_worker_index = -1;
+		_set_texture_transfer_worker_index(texture, -1);
 	}
 	return error;
 }
@@ -16327,6 +16328,7 @@ void RenderingDevice::_free_internal(RID p_id, const MutexLock<Mutex> &p_lock) {
 		}
 
 		_production_disposal_enqueued(texture->production_disposal_uses);
+		_set_texture_transfer_worker_index(texture, -1);
 		frames[frame].textures_to_dispose_of.push_back(*texture);
 		texture_owner.free(p_id);
 	} else if (framebuffer_owner.owns(p_id)) {
@@ -16362,6 +16364,7 @@ void RenderingDevice::_free_internal(RID p_id, const MutexLock<Mutex> &p_lock) {
 		ERR_FAIL_COND(!_native_disposal_enqueue(vertex_buffer->native_disposal, p_id.get_id(), vertex_buffer->backing_serial, vertex_buffer->driver_id.id));
 		RDG::resource_tracker_free(vertex_buffer->draw_tracker);
 		_production_disposal_enqueued(vertex_buffer->production_disposal_uses);
+		_set_buffer_transfer_worker_index(vertex_buffer, -1);
 		frames[frame].buffers_to_dispose_of.push_back(*vertex_buffer);
 #if defined(TESTS_ENABLED) && (defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED) || defined(MODULE_PARTICLES_RUNTIME_TESTS_ENABLED))
 		if (vertex_buffer->capture_test_allocation_serial) {
@@ -16393,6 +16396,7 @@ void RenderingDevice::_free_internal(RID p_id, const MutexLock<Mutex> &p_lock) {
 		ERR_FAIL_COND(!_native_disposal_enqueue(index_buffer->native_disposal, p_id.get_id(), index_buffer->backing_serial, index_buffer->driver_id.id));
 		RDG::resource_tracker_free(index_buffer->draw_tracker);
 		_production_disposal_enqueued(index_buffer->production_disposal_uses);
+		_set_buffer_transfer_worker_index(index_buffer, -1);
 		frames[frame].buffers_to_dispose_of.push_back(*index_buffer);
 #if defined(TESTS_ENABLED) && (defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED) || defined(MODULE_PARTICLES_RUNTIME_TESTS_ENABLED))
 		if (index_buffer->capture_test_allocation_serial) {
@@ -16432,6 +16436,7 @@ void RenderingDevice::_free_internal(RID p_id, const MutexLock<Mutex> &p_lock) {
 
 		RDG::resource_tracker_free(uniform_buffer->draw_tracker);
 		_production_disposal_enqueued(uniform_buffer->production_disposal_uses);
+		_set_buffer_transfer_worker_index(uniform_buffer, -1);
 		frames[frame].buffers_to_dispose_of.push_back(*uniform_buffer);
 		uniform_buffer_owner.free(p_id);
 	} else if (texture_buffer_owner.owns(p_id)) {
@@ -16445,6 +16450,7 @@ void RenderingDevice::_free_internal(RID p_id, const MutexLock<Mutex> &p_lock) {
 
 		RDG::resource_tracker_free(texture_buffer->draw_tracker);
 		_production_disposal_enqueued(texture_buffer->production_disposal_uses);
+		_set_buffer_transfer_worker_index(texture_buffer, -1);
 		frames[frame].buffers_to_dispose_of.push_back(*texture_buffer);
 		texture_buffer_owner.free(p_id);
 	} else if (storage_buffer_owner.owns(p_id)) {
@@ -16460,6 +16466,7 @@ void RenderingDevice::_free_internal(RID p_id, const MutexLock<Mutex> &p_lock) {
 
 		RDG::resource_tracker_free(storage_buffer->draw_tracker);
 		_production_disposal_enqueued(storage_buffer->production_disposal_uses);
+		_set_buffer_transfer_worker_index(storage_buffer, -1);
 		frames[frame].buffers_to_dispose_of.push_back(*storage_buffer);
 #if defined(TESTS_ENABLED) && (defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED) || defined(MODULE_PARTICLES_RUNTIME_TESTS_ENABLED))
 		if (storage_buffer->capture_test_allocation_serial) {
@@ -16519,12 +16526,14 @@ void RenderingDevice::_free_internal(RID p_id, const MutexLock<Mutex> &p_lock) {
 		acceleration_structure_owner.free(p_id);
 	} else if (raytracing_pipeline_owner.owns(p_id)) {
 		RaytracingPipeline *pipeline = raytracing_pipeline_owner.get_or_null(p_id);
+		_set_buffer_transfer_worker_index(&pipeline->sbt_buffer, -1);
 		frames[frame].raytracing_pipelines_to_dispose_of.push_back(*pipeline);
 		raytracing_pipeline_owner.free(p_id);
 	} else if (hit_sbt_owner.owns(p_id)) {
 		HitShaderBindingTable *hit_sbt = hit_sbt_owner.get_or_null(p_id);
 		RDG::resource_tracker_free(hit_sbt->draw_tracker);
 		_production_disposal_enqueued(hit_sbt->production_disposal_uses);
+		_set_buffer_transfer_worker_index(hit_sbt, -1);
 		frames[frame].buffers_to_dispose_of.push_back(*hit_sbt);
 		hit_sbt_owner.free(p_id);
 	} else if (aliasing_pool_owner.owns(p_id)) {
@@ -19080,6 +19089,15 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
 
+#ifdef ANDROID_ENABLED
+	if (should_skip_post_release_pipeline_cache_save(
+				pipeline_cache_ever_released_ram.load(std::memory_order_acquire),
+				pipeline_cache_ram_released,
+				pipeline_cache_dirty_pipelines)) {
+		return;
+	}
+#endif
+
 	if (!sync_save) {
 #if defined(ANDROID_ENABLED)
 		// On Android Vulkan, never call driver->pipeline_cache_query_size()
@@ -19207,6 +19225,91 @@ void RenderingDevice::wait_pipeline_cache_pending_tasks() {
 	}
 }
 
+bool RenderingDevice::should_skip_post_release_pipeline_cache_save(bool p_ever_released_ram, bool p_ram_released, uint64_t p_dirty_pipelines) {
+	return p_ever_released_ram && (p_ram_released || p_dirty_pipelines == 0);
+}
+
+bool RenderingDevice::should_skip_post_release_pipeline_cache_overwrite(bool p_ever_released_ram, uint64_t p_new_blob_bytes, uint64_t p_existing_file_bytes) {
+	return p_ever_released_ram && p_existing_file_bytes > p_new_blob_bytes;
+}
+
+bool RenderingDevice::release_transition_memory(bool p_flush_pipeline_cache, bool p_release_pipeline_cache_ram, bool p_purge_compiler_heap, bool p_trim_cached_shader_ir) {
+#ifdef ANDROID_ENABLED
+	if (driver == nullptr) {
+		return false;
+	}
+	bool should_flush = false;
+	bool has_pending_save = false;
+	{
+		MutexLock lock(_thread_safe_);
+		if (draw_list.active || compute_list.active || raytracing_list.active || production_finalization_started.load(std::memory_order_acquire)) {
+			return false;
+		}
+		if (p_flush_pipeline_cache && pipeline_cache_enabled) {
+			const uint64_t newly_dirty = driver->pipeline_cache_take_dirty_count();
+			if (newly_dirty > 0) {
+				pipeline_cache_dirty_pipelines += newly_dirty;
+				_android_mark_pipeline_cache_dirty(this, frames_drawn);
+				pipeline_cache_ram_released = false;
+			}
+			should_flush = (pipeline_cache_dirty_pipelines > 0);
+			has_pending_save = (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID);
+		}
+	}
+
+	bool did_work = false;
+	if (should_flush) {
+		update_pipeline_cache(false, true);
+		wait_pipeline_cache_pending_tasks();
+		did_work = true;
+	} else if (p_flush_pipeline_cache && has_pending_save) {
+		wait_pipeline_cache_pending_tasks();
+		did_work = true;
+	}
+
+	if (p_release_pipeline_cache_ram) {
+		bool can_release_ram = false;
+		{
+			MutexLock lock(_thread_safe_);
+			if (!draw_list.active && !compute_list.active && !raytracing_list.active &&
+					!production_finalization_started.load(std::memory_order_acquire) &&
+					pipeline_cache_enabled && !pipeline_cache_ram_released &&
+					pipeline_cache_save_task == WorkerThreadPool::INVALID_TASK_ID &&
+					!pipeline_cache_sync_saving &&
+					!driver->pipeline_cache_has_active_compiles()) {
+				can_release_ram = true;
+			}
+		}
+		if (can_release_ram && driver->pipeline_cache_release_ram()) {
+			MutexLock lock(_thread_safe_);
+			pipeline_cache_ram_released = true;
+			pipeline_cache_size = 0;
+			pipeline_cache_ever_released_ram.store(true, std::memory_order_release);
+			did_work = true;
+		}
+	}
+
+	if (p_trim_cached_shader_ir && !driver->pipeline_cache_has_active_compiles()) {
+		if (driver->shader_trim_cached_ir() > 0) {
+			did_work = true;
+		}
+	}
+
+	if (p_purge_compiler_heap) {
+		driver->purge_compiler_heap();
+		did_work = true;
+	}
+
+	return did_work;
+#else
+	(void)p_flush_pipeline_cache;
+	(void)p_release_pipeline_cache_ram;
+	(void)p_purge_compiler_heap;
+	(void)p_trim_cached_shader_ir;
+	return false;
+#endif
+}
+
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
 
@@ -19224,6 +19327,21 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 		DirAccess::remove_absolute(self->pipeline_cache_file_path);
 		return;
 	}
+#ifdef ANDROID_ENABLED
+	if (self->pipeline_cache_ever_released_ram.load(std::memory_order_acquire)) {
+		uint64_t existing_size = 0;
+		{
+			Ref<FileAccess> existing_file = FileAccess::open(self->pipeline_cache_file_path, FileAccess::READ);
+			if (existing_file.is_valid()) {
+				existing_size = existing_file->get_length();
+			}
+		}
+		if (should_skip_post_release_pipeline_cache_overwrite(true, static_cast<uint64_t>(cache_blob.size()), existing_size)) {
+			print_verbose(vformat("Skipping post-RAM-release PSO cache overwrite (%d bytes < existing %d bytes on disk).", int64_t(cache_blob.size()), int64_t(existing_size)));
+			return;
+		}
+	}
+#endif
 	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
 
 	DirAccess::make_dir_recursive_absolute(self->pipeline_cache_file_path.get_base_dir());

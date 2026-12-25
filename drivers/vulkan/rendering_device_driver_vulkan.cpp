@@ -146,7 +146,32 @@ static void _android_maybe_purge_vendor_compiler_heap(uint64_t p_elapsed_usec) {
 		}
 	}
 }
+static uint64_t _vulkan_respv_shader_bytes(const respv::Shader &p_shader) {
+	return uint64_t(p_shader.inlinedSpirvWords.capacity()) * sizeof(uint32_t) +
+			uint64_t(p_shader.instructions.capacity()) * sizeof(respv::Instruction) +
+			uint64_t(p_shader.instructionAdjacentListIndices.capacity()) * sizeof(uint32_t) +
+			uint64_t(p_shader.instructionInDegrees.capacity()) * sizeof(uint32_t) +
+			uint64_t(p_shader.instructionOutDegrees.capacity()) * sizeof(uint32_t) +
+			uint64_t(p_shader.instructionOrder.capacity()) * sizeof(uint32_t) +
+			uint64_t(p_shader.blocks.capacity()) * sizeof(respv::Block) +
+			uint64_t(p_shader.blockPreOrderIndices.capacity()) * sizeof(uint32_t) +
+			uint64_t(p_shader.blockPostOrderIndices.capacity()) * sizeof(uint32_t) +
+			uint64_t(p_shader.functions.capacity()) * sizeof(respv::Function) +
+			uint64_t(p_shader.variableOrder.capacity()) * sizeof(uint32_t) +
+			uint64_t(p_shader.results.capacity()) * sizeof(respv::Result) +
+			uint64_t(p_shader.specializations.capacity()) * sizeof(respv::Specialization) +
+			uint64_t(p_shader.decorations.capacity()) * sizeof(respv::Decoration) +
+			uint64_t(p_shader.phis.capacity()) * sizeof(respv::Phi) +
+			uint64_t(p_shader.loopHeaders.capacity()) * sizeof(respv::LoopHeader) +
+			uint64_t(p_shader.listNodes.capacity()) * sizeof(respv::ListNode);
+}
 #endif
+
+uint32_t vulkan_resolve_max_descriptor_sets_per_pool(uint32_t p_configured, bool p_is_mobile) {
+	constexpr uint32_t kMobileMinDescriptorSetsPerPool = 64u;
+	constexpr uint32_t kDesktopMinDescriptorSetsPerPool = 256u;
+	return MAX<uint32_t>(p_configured, p_is_mobile ? kMobileMinDescriptorSetsPerPool : kDesktopMinDescriptorSetsPerPool);
+}
 
 #include <thirdparty/misc/smolv.h>
 
@@ -4208,7 +4233,12 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 	// accurately; defer actual SPIR-V/compute pipeline creation until first batch transfer.
 	_probe_bda_transfer_capability();
 
-	max_descriptor_sets_per_pool = MAX<uint32_t>(GLOBAL_GET("rendering/rendering_device/vulkan/max_descriptors_per_pool"), 256u);
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	constexpr bool kIsMobileDescriptorPoolFloor = true;
+#else
+	constexpr bool kIsMobileDescriptorPoolFloor = false;
+#endif
+	max_descriptor_sets_per_pool = vulkan_resolve_max_descriptor_sets_per_pool(uint32_t(GLOBAL_GET("rendering/rendering_device/vulkan/max_descriptors_per_pool")), kIsMobileDescriptorPoolFloor);
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	breadcrumb_buffer = buffer_create(2u * sizeof(uint32_t) * BREADCRUMB_BUFFER_ENTRIES, BufferUsageBits::BUFFER_USAGE_TRANSFER_TO_BIT, MemoryAllocationType::MEMORY_ALLOCATION_TYPE_CPU, UINT64_MAX);
@@ -8608,6 +8638,21 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 	// Bookkeep.
 	ShaderInfo *shader_info_ptr = VersatileResource::allocate<ShaderInfo>(resources_allocator);
 	*shader_info_ptr = shader_info;
+#ifdef ANDROID_ENABLED
+	if (!shader_info_ptr->respv_stage_shaders.is_empty()) {
+		bool has_non_empty_respv = false;
+		for (uint32_t i = 0; i < shader_info_ptr->respv_stage_shaders.size(); i++) {
+			if (!shader_info_ptr->respv_stage_shaders[i].empty()) {
+				has_non_empty_respv = true;
+				break;
+			}
+		}
+		if (has_non_empty_respv) {
+			MutexLock respv_lock(respv_shaders_mutex);
+			respv_tracked_shaders.insert(shader_info_ptr);
+		}
+	}
+#endif
 	return ShaderID(shader_info_ptr);
 }
 
@@ -8968,6 +9013,13 @@ Error RenderingDeviceDriverVulkan::shader_prewarm_container_async(const Ref<Rend
 
 void RenderingDeviceDriverVulkan::shader_free(ShaderID p_shader) {
 	ShaderInfo *shader_info = (ShaderInfo *)p_shader.id;
+
+#ifdef ANDROID_ENABLED
+	{
+		MutexLock respv_lock(respv_shaders_mutex);
+		respv_tracked_shaders.erase(shader_info);
+	}
+#endif
 
 	// Descriptor set layouts and pipeline layouts are device-lifetime pooled and destroyed in ~RenderingDeviceDriverVulkan().
 	shader_destroy_modules(p_shader);
@@ -10859,6 +10911,53 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_release_ram() {
 #endif
 }
 
+void RenderingDeviceDriverVulkan::purge_compiler_heap() {
+#ifdef ANDROID_ENABLED
+	_android_purge_scudo_now();
+#endif
+}
+
+uint64_t RenderingDeviceDriverVulkan::shader_trim_cached_ir() {
+#ifdef ANDROID_ENABLED
+	if (pipeline_cache_has_active_compiles()) {
+		return 0;
+	}
+	const bool is_qualcomm = (physical_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM);
+	uint64_t freed_bytes = 0;
+	LocalVector<ShaderInfo *> cleared_shaders;
+	{
+		MutexLock respv_lock(respv_shaders_mutex);
+		if (pipeline_cache_has_active_compiles()) {
+			return 0;
+		}
+		for (ShaderInfo *shader_info : respv_tracked_shaders) {
+			if (shader_info == nullptr) {
+				continue;
+			}
+			if (is_qualcomm && shader_info->name.begins_with("TileLightingPassShaderRD:")) {
+				continue;
+			}
+			for (uint32_t i = 0; i < shader_info->respv_stage_shaders.size(); i++) {
+				if (!shader_info->respv_stage_shaders[i].empty()) {
+					freed_bytes += _vulkan_respv_shader_bytes(shader_info->respv_stage_shaders[i]);
+				}
+			}
+			shader_info->respv_stage_shaders.reset();
+			cleared_shaders.push_back(shader_info);
+		}
+		for (uint32_t i = 0; i < cleared_shaders.size(); i++) {
+			respv_tracked_shaders.erase(cleared_shaders[i]);
+		}
+	}
+	if (freed_bytes > 0) {
+		print_verbose(vformat("Trimmed %d bytes of cached re-spirv IR across %d Vulkan shaders.", int64_t(freed_bytes), int64_t(cleared_shaders.size())));
+	}
+	return freed_bytes;
+#else
+	return 0;
+#endif
+}
+
 /*******************/
 /**** RENDERING ****/
 /*******************/
@@ -11688,68 +11787,82 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 
 		if (p_specialization_constants.size()) {
 			bool use_pipeline_spec_constants = true;
-			if ((i < shader_info->respv_stage_shaders.size()) && !shader_info->respv_stage_shaders[i].empty()) {
+			bool respv_attempted = false;
+			bool respv_succeeded = false;
 #if RECORD_PIPELINE_STATISTICS
-				uint64_t respv_start_time = OS::get_singleton()->get_ticks_usec();
+			uint64_t respv_start_time = 0;
 #endif
-				// Attempt to optimize the shader using re-spirv before relying on the driver.
-				respv_spec_constants.resize(p_specialization_constants.size());
-				for (uint32_t j = 0; j < p_specialization_constants.size(); j++) {
-					respv_spec_constants[j].specId = p_specialization_constants[j].constant_id;
-					respv_spec_constants[j].values.resize(1);
-					respv_spec_constants[j].values[0] = p_specialization_constants[j].int_value;
-				}
-
-				respv::Options respv_options;
-#if RESPV_DONT_REMOVE_DEAD_CODE
-				respv_options.removeDeadCode = false;
+			{
+#ifdef ANDROID_ENABLED
+				MutexLock respv_lock(respv_shaders_mutex);
 #endif
-				// Inlining PCSS, local fog, or ubershader branches can make a specialized module
-				// larger than the Adreno 730 compiler accepts. Keep the compact module and
-				// Vulkan specialization constants when inlining exceeds its budget.
-				if (respv::Optimizer::run(shader_info->respv_stage_shaders[i], respv_spec_constants.ptr(), respv_spec_constants.size(), respv_optimized_data, respv_options) &&
-						(respv_optimized_data.size() < 255 * 1024 ||
-								(!shader_info->name.begins_with("TileLightingPassShaderRD:") &&
-										physical_device_properties.vendorID != RenderingContextDriver::Vendor::VENDOR_QUALCOMM))) {
-#if RESPV_VERBOSE
-					String spec_constants;
+				if ((i < shader_info->respv_stage_shaders.size()) && !shader_info->respv_stage_shaders[i].empty()) {
+					respv_attempted = true;
+#if RECORD_PIPELINE_STATISTICS
+					respv_start_time = OS::get_singleton()->get_ticks_usec();
+#endif
+					// Attempt to optimize the shader using re-spirv before relying on the driver.
+					respv_spec_constants.resize(p_specialization_constants.size());
 					for (uint32_t j = 0; j < p_specialization_constants.size(); j++) {
-						spec_constants += vformat("%d: %d", p_specialization_constants[j].constant_id, p_specialization_constants[j].int_value);
-						if (j < p_specialization_constants.size() - 1) {
-							spec_constants += ", ";
-						}
+						respv_spec_constants[j].specId = p_specialization_constants[j].constant_id;
+						respv_spec_constants[j].values.resize(1);
+						respv_spec_constants[j].values[0] = p_specialization_constants[j].int_value;
 					}
 
-					print_line(vformat("re-spirv transformed the shader from %d bytes to %d bytes with constants %s (%d).", shader_info->respv_stage_shaders[i].inlinedSpirvWords.size() * sizeof(uint32_t), respv_optimized_data.size(), spec_constants, p_shader.id));
+					respv::Options respv_options;
+#if RESPV_DONT_REMOVE_DEAD_CODE
+					respv_options.removeDeadCode = false;
 #endif
+					// Inlining PCSS, local fog, or ubershader branches can make a specialized module
+					// larger than the Adreno 730 compiler accepts. Keep the compact module and
+					// Vulkan specialization constants when inlining exceeds its budget.
+					if (respv::Optimizer::run(shader_info->respv_stage_shaders[i], respv_spec_constants.ptr(), respv_spec_constants.size(), respv_optimized_data, respv_options) &&
+							(respv_optimized_data.size() < 255 * 1024 ||
+									(!shader_info->name.begins_with("TileLightingPassShaderRD:") &&
+											physical_device_properties.vendorID != RenderingContextDriver::Vendor::VENDOR_QUALCOMM))) {
+						respv_succeeded = true;
+#if RESPV_VERBOSE
+						String spec_constants;
+						for (uint32_t j = 0; j < p_specialization_constants.size(); j++) {
+							spec_constants += vformat("%d: %d", p_specialization_constants[j].constant_id, p_specialization_constants[j].int_value);
+							if (j < p_specialization_constants.size() - 1) {
+								spec_constants += ", ";
+							}
+						}
 
-					// Create the shader module with the optimized output.
-					VkShaderModule shader_module = VK_NULL_HANDLE;
-					VkShaderModuleCreateInfo shader_module_create_info = {};
-					shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-					shader_module_create_info.pCode = (const uint32_t *)(respv_optimized_data.data());
-					shader_module_create_info.codeSize = respv_optimized_data.size();
-
-					POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
-					VkResult err = vkCreateShaderModule(vk_device, &shader_module_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE), &shader_module);
-					POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
-
-					if (err == VK_SUCCESS) {
-						// Replace the module used in the creation info.
-						vk_pipeline_stages[i].module = shader_module;
-						respv_shader_modules.push_back(shader_module);
-						use_pipeline_spec_constants = false;
+						print_line(vformat("re-spirv transformed the shader from %d bytes to %d bytes with constants %s (%d).", shader_info->respv_stage_shaders[i].inlinedSpirvWords.size() * sizeof(uint32_t), respv_optimized_data.size(), spec_constants, p_shader.id));
+#endif
 					}
+				}
+			}
+
+			if (respv_succeeded) {
+				// Create the shader module with the optimized output.
+				VkShaderModule shader_module = VK_NULL_HANDLE;
+				VkShaderModuleCreateInfo shader_module_create_info = {};
+				shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+				shader_module_create_info.pCode = (const uint32_t *)(respv_optimized_data.data());
+				shader_module_create_info.codeSize = respv_optimized_data.size();
+
+				POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
+				VkResult err = vkCreateShaderModule(vk_device, &shader_module_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE), &shader_module);
+				POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
+
+				if (err == VK_SUCCESS) {
+					// Replace the module used in the creation info.
+					vk_pipeline_stages[i].module = shader_module;
+					respv_shader_modules.push_back(shader_module);
+					use_pipeline_spec_constants = false;
+				}
 
 #if RECORD_PIPELINE_STATISTICS
-					respv_run_time[i] = OS::get_singleton()->get_ticks_usec() - respv_start_time;
-					respv_size[i] = respv_optimized_data.size();
+				respv_run_time[i] = OS::get_singleton()->get_ticks_usec() - respv_start_time;
+				respv_size[i] = respv_optimized_data.size();
 #endif
-				} else {
+			} else if (respv_attempted) {
 #if RESPV_VERBOSE
-					print_line("re-spirv failed to optimize the shader.");
+				print_line("re-spirv failed to optimize the shader.");
 #endif
-				}
 			}
 
 			if (use_pipeline_spec_constants) {
@@ -13325,7 +13438,12 @@ RenderingDeviceDriverVulkan::RenderingDeviceDriverVulkan(RenderingContextDriverV
 	DEV_ASSERT(p_context_driver != nullptr);
 
 	context_driver = p_context_driver;
-	max_descriptor_sets_per_pool = MAX(uint32_t(GLOBAL_GET("rendering/rendering_device/vulkan/max_descriptors_per_pool")), 256u);
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	constexpr bool kIsMobileDescriptorPoolFloor = true;
+#else
+	constexpr bool kIsMobileDescriptorPoolFloor = false;
+#endif
+	max_descriptor_sets_per_pool = vulkan_resolve_max_descriptor_sets_per_pool(uint32_t(GLOBAL_GET("rendering/rendering_device/vulkan/max_descriptors_per_pool")), kIsMobileDescriptorPoolFloor);
 }
 
 RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {

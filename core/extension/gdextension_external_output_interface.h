@@ -113,6 +113,13 @@ enum {
 	GDEXTENSION_FAST_REFRESH_END_FLAG_TRUSTED_TIER2 = 0x1u,
 };
 
+enum {
+	ANGE_RD_RELEASE_TRANSITION_FLUSH_PIPELINE_CACHE = 1u << 0,
+	ANGE_RD_RELEASE_TRANSITION_RELEASE_PIPELINE_CACHE_RAM = 1u << 1,
+	ANGE_RD_RELEASE_TRANSITION_PURGE_COMPILER_HEAP = 1u << 2,
+	ANGE_RD_RELEASE_TRANSITION_TRIM_CACHED_SHADER_IR = 1u << 3,
+};
+
 typedef struct AngeProductionUnitImportItemV1 {
 	uint32_t resource_slot;
 	uint32_t reserved;
@@ -316,6 +323,7 @@ int32_t ange_external_guard_warmup_step_v1(uint32_t p_high_priority);
 int32_t ange_poll_completed_production_frames_v1();
 int32_t ange_flush_command_queue_v1();
 int32_t ange_pump_compute_frame_v1(uint64_t p_wait_budget_usec);
+int32_t ange_rendering_device_release_transition_memory_v1(uint32_t p_flags);
 GDExtensionDeviceSessionResultV1 ange_production_prepare_batch_v1(
 		const AngeProductionPrepareBatchInputV1 *p_input,
 		AngeProductionPrepareBatchResultV1 *r_result);

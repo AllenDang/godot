@@ -2395,6 +2395,9 @@ public:
 	void update_pipeline_cache(bool p_closing = false, bool p_force_sync_flush = false);
 	void flush_and_stall_for_background();
 	void wait_pipeline_cache_pending_tasks();
+	bool release_transition_memory(bool p_flush_pipeline_cache = true, bool p_release_pipeline_cache_ram = true, bool p_purge_compiler_heap = true, bool p_trim_cached_shader_ir = false);
+	static bool should_skip_post_release_pipeline_cache_save(bool p_ever_released_ram, bool p_ram_released, uint64_t p_dirty_pipelines);
+	static bool should_skip_post_release_pipeline_cache_overwrite(bool p_ever_released_ram, uint64_t p_new_blob_bytes, uint64_t p_existing_file_bytes);
 
 	_FORCE_INLINE_ bool is_pipeline_cache_enabled() const { return pipeline_cache_enabled; }
 
@@ -2872,6 +2875,24 @@ private:
 	BinaryMutex transfer_worker_pool_mutex;
 	BinaryMutex transfer_worker_pool_texture_barriers_mutex;
 	ConditionVariable transfer_worker_pool_condition;
+	std::atomic<uint32_t> pending_material_transfer_uploads{ 0 };
+
+	_FORCE_INLINE_ void _set_buffer_transfer_worker_index(Buffer *p_buffer, int32_t p_index) {
+		if (p_buffer->transfer_worker_index < 0 && p_index >= 0) {
+			pending_material_transfer_uploads.fetch_add(1u, std::memory_order_acq_rel);
+		} else if (p_buffer->transfer_worker_index >= 0 && p_index < 0) {
+			pending_material_transfer_uploads.fetch_sub(1u, std::memory_order_acq_rel);
+		}
+		p_buffer->transfer_worker_index = p_index;
+	}
+	_FORCE_INLINE_ void _set_texture_transfer_worker_index(Texture *p_texture, int32_t p_index) {
+		if (p_texture->transfer_worker_index < 0 && p_index >= 0) {
+			pending_material_transfer_uploads.fetch_add(1u, std::memory_order_acq_rel);
+		} else if (p_texture->transfer_worker_index >= 0 && p_index < 0) {
+			pending_material_transfer_uploads.fetch_sub(1u, std::memory_order_acq_rel);
+		}
+		p_texture->transfer_worker_index = p_index;
+	}
 
 	Error _native_height_join_worker(TransferWorker *p_worker, uint64_t p_first, uint64_t p_last, const RDD::QueueCallReport &p_report);
 	TransferWorker *_acquire_transfer_worker(uint32_t p_transfer_size, uint32_t p_required_align, uint32_t &r_staging_offset);
@@ -2886,6 +2907,11 @@ private:
 	void _settle_completed_mesh_buffer_upload_locked(RID p_buffer);
 
 public:
+	// Lock-free check for whether any live buffer/texture still has an unsettled
+	// TransferWorker upload so steady-state pre-draw skips per-element settling.
+	_FORCE_INLINE_ bool has_pending_material_transfer_uploads() const {
+		return pending_material_transfer_uploads.load(std::memory_order_acquire) > 0;
+	}
 	// Settle or mark pending TransferWorker uploads referenced by an external
 	// particle material uniform set so _submit_transfer_workers submits them and
 	// clears transfer_worker_index before native_immutable_hold_acquire runs.

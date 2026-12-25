@@ -689,6 +689,10 @@ private:
 		TightLocalVector<uint64_t> original_stage_size;
 		VkPipelineLayout vk_pipeline_layout = VK_NULL_HANDLE;
 	};
+#ifdef ANDROID_ENABLED
+	Mutex respv_shaders_mutex;
+	HashSet<ShaderInfo *> respv_tracked_shaders;
+#endif
 
 	struct DescriptorSetLayoutBindingKey {
 		uint32_t binding = 0;
@@ -971,6 +975,8 @@ public:
 	virtual bool pipeline_cache_tracks_dirty_compiles() const override final { return pipeline_cache_control_support; }
 	virtual uint64_t pipeline_cache_take_dirty_count() override final { return prewarm_dirty_pipelines.exchange(0u, std::memory_order_acq_rel); }
 	virtual bool pipeline_cache_release_ram() override final;
+	virtual void purge_compiler_heap() override final;
+	virtual uint64_t shader_trim_cached_ir() override final;
 	virtual bool pipeline_cache_take_load_rejected() override final {
 		MutexLock cache_lock(pipeline_cache_mutex);
 		const bool rejected = pipelines_cache.load_rejected;
