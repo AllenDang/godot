@@ -189,7 +189,10 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	StorageBufferCapabilities storage_buffer_capabilities;
 	RenderingShaderContainerFormatVulkan shader_container_format;
 	bool buffer_device_address_support = false;
+	bool bda_transfer_capable = false;
 	bool bda_transfer_supported = false;
+	std::atomic<uint8_t> bda_pipelines_init_state{ 0 };
+	Mutex bda_transfer_init_mutex;
 	VkPipelineLayout bda_transfer_pipeline_layout = VK_NULL_HANDLE;
 	VkPipeline bda_scatter_copy_pipeline = VK_NULL_HANDLE;
 	VkPipeline bda_bulk_clear_pipeline = VK_NULL_HANDLE;
@@ -243,7 +246,10 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	Error _initialize_device(const LocalVector<VkDeviceQueueCreateInfo> &p_queue_create_info);
 	Error _initialize_allocator();
 	Error _initialize_pipeline_cache();
-	void _initialize_bda_transfer_pipelines();
+	void _probe_bda_transfer_capability();
+	bool _ensure_bda_transfer_pipelines_initialized();
+	void _initialize_bda_transfer_pipelines_locked();
+	void _destroy_bda_transfer_pipelines_locked();
 	void _destroy_bda_transfer_pipelines();
 	VkResult _create_render_pass(VkDevice p_device, const VkRenderPassCreateInfo2 *p_create_info, const VkAllocationCallbacks *p_allocator, VkRenderPass *p_render_pass);
 	bool _release_image_semaphore(CommandQueue *p_command_queue, uint32_t p_semaphore_index, bool p_release_on_swap_chain);
@@ -889,7 +895,7 @@ public:
 			WaveCompletionCallback p_completion_callback,
 			void *p_completion_userdata) override final;
 	virtual void poll_wave_completions() override final;
-	virtual bool supports_compute_batch_transfers() const override final { return bda_transfer_supported; }
+	virtual bool supports_compute_batch_transfers() const override final { return bda_transfer_capable; }
 
 private:
 	bool _bda_scratch_upload(CommandBufferInfo *p_cmd_buffer, const void *p_data, uint32_t p_bytes, uint64_t *r_address);

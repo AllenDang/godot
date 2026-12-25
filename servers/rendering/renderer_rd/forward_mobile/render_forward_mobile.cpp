@@ -1239,7 +1239,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			return true;
 		};
 		auto &alpha_list = render_list[RENDER_LIST_ALPHA];
-		const uint32_t alpha_count = alpha_list.elements.size();
+		const uint32_t alpha_count = alpha_list.has_external_surfaces ? alpha_list.elements.size() : 0u;
 		uint32_t run_start = 0u;
 		while (run_start < alpha_count) {
 			const GeometryInstanceSurfaceDataCache *first = alpha_list.elements[run_start];
@@ -1367,7 +1367,8 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		// eligible for half-resolution transparent offload (signaled via owner->force_alpha <= 0.55f).
 		// Gate on empty render_region so half-res depth/composite UV alignment stays exact.
 		bool has_half_res_external_alpha = false;
-		const bool can_use_half_res_alpha = !is_reflection_probe && !is_multiview && !use_msaa && rb_data.is_valid() &&
+		const bool can_use_half_res_alpha = render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
+				!is_reflection_probe && !is_multiview && !use_msaa && rb_data.is_valid() &&
 				p_render_data->scene_data->view_count == 1 && p_render_data->render_region == Rect2();
 		if (can_use_half_res_alpha) {
 			const uint32_t alpha_count = render_list[RENDER_LIST_ALPHA].elements.size();
@@ -1808,7 +1809,8 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			// kMaxHalfResPasses; smallest excess runs demote cleanly back to full-res).
 			const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
 			const bool opaque_render_buffers = p_render_data->render_buffers.is_valid();
-			const bool can_use_half_res = p_prepare_external_color && !is_reflection_probe && !is_multiview && !use_msaa &&
+			const bool can_use_half_res = p_prepare_external_color && render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
+					!is_reflection_probe && !is_multiview && !use_msaa &&
 					rb_data.is_valid() && p_render_data->scene_data->view_count == 1 &&
 					p_render_data->render_region == Rect2();
 
@@ -1830,7 +1832,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 			rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 
-			const bool capture_vfx_frag_ts = p_prepare_external_color && !is_reflection_probe && !is_multiview &&
+			const bool capture_vfx_frag_ts = p_prepare_external_color &&
+					render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
+					!is_reflection_probe && !is_multiview &&
 					RD::get_singleton() != nullptr
 #ifdef ANDROID_ENABLED
 					// 15 Hz cadence on Android (every 4 frames) lets ANGE's governor EMA react
@@ -4343,6 +4347,16 @@ RendererRD::ExternalPacketPipelineRequest RenderForwardMobile::_external_pipelin
 }
 
 void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_params) {
+	bool any_list_has_external = false;
+	for (int rl = 0; rl < RENDER_LIST_MAX; ++rl) {
+		if (render_list[rl].has_external_surfaces) {
+			any_list_has_external = true;
+			break;
+		}
+	}
+	if (likely(!any_list_has_external)) {
+		return;
+	}
 	const bool shadow = p_params.native_pass.pass_mode == PASS_MODE_SHADOW ||
 			p_params.native_pass.pass_mode == PASS_MODE_SHADOW_DP;
 	const bool transparent = p_params.native_pass.pass_mode == PASS_MODE_COLOR_TRANSPARENT;
@@ -5327,7 +5341,7 @@ void RenderForwardMobile::_append_late_generated_alpha_surfaces(const RenderData
 			return true;
 		};
 		auto &alpha_list = render_list[RENDER_LIST_ALPHA];
-		const uint32_t alpha_count = alpha_list.elements.size();
+		const uint32_t alpha_count = alpha_list.has_external_surfaces ? alpha_list.elements.size() : 0u;
 		uint32_t run_start = 0u;
 		while (run_start < alpha_count) {
 			const GeometryInstanceSurfaceDataCache *first = alpha_list.elements[run_start];

@@ -328,16 +328,16 @@ RenderingDeviceDriverMetal::CompletionRecord *RenderingDeviceDriverMetal::regist
 
 	uint64_t registry = 0, epoch = 0;
 	session_loss_identity(registry, epoch);
-	p_command_buffer->addCompletedHandler([registry, epoch](MTL::CommandBuffer *completed) {
-		NS::Error *error = completed->error();
-		if (error && error->code() == MTL::CommandBufferErrorDeviceRemoved) {
-			notify_session_device_lost(registry, epoch);
-		}
-	});
 	CompletionRecord *record = memnew(CompletionRecord);
 	record->serial = serial;
 	record->command_buffer = NS::RetainPtr(p_command_buffer);
-	p_command_buffer->addCompletedHandler([record](MTL::CommandBuffer *p_completed) {
+	p_command_buffer->addCompletedHandler([registry, epoch, record](MTL::CommandBuffer *p_completed) {
+		if (p_completed) {
+			NS::Error *error = p_completed->error();
+			if (error && error->code() == MTL::CommandBufferErrorDeviceRemoved) {
+				notify_session_device_lost(registry, epoch);
+			}
+		}
 		publish_command_buffer_status(record, p_completed);
 		release_completion_record(record);
 	});
@@ -1008,6 +1008,7 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create_from_extension(uint64_
 	{
 		MutexLock lock(imported_textures_mutex);
 		imported_textures.push_back(tex_info->texture.get());
+		imported_textures_count.store(imported_textures.size(), std::memory_order_release);
 	}
 
 	if (main_residency_set) {
@@ -1129,6 +1130,7 @@ void RenderingDeviceDriverMetal::texture_free(TextureID p_texture) {
 	if (tex_info->imported) {
 		MutexLock lock(imported_textures_mutex);
 		imported_textures.erase(tex_info->texture.get());
+		imported_textures_count.store(imported_textures.size(), std::memory_order_release);
 
 		if (main_residency_set) {
 			main_residency_set->removeAllocation(tex_info->texture.get());
@@ -3697,21 +3699,21 @@ void RenderingDeviceDriverMetal::_ios_maybe_relief_after_archive_release(bool p_
 	if (!flag.exchange(true, std::memory_order_acq_rel)) {
 		const uint32_t burst_count = ios_cold_pso_burst_count.load(std::memory_order_acquire);
 		// One-shot reclaim on the archive-release worker once warmup archives drop,
-		// so transient libMTLCompiler / MTLBinaryArchive slabs don't stay pinned on 4 GB iOS.
+		// so transient libMTLCompiler / MTLBinaryArchive slabs don't stay pinned on iOS.
 		// begin_segment() remains 100% free of synchronous malloc_zone_pressure_relief calls.
-		if (tight_4gb_ios) {
-			(void)_sweep_warm_lazy_libraries(last_segment_frame.load(std::memory_order_acquire), /*p_force_all=*/false);
-			if (_ios_query_phys_footprint_bytes() > IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES) {
-				malloc_zone_pressure_relief(nullptr, 0);
-			}
+		(void)_sweep_warm_lazy_libraries(last_segment_frame.load(std::memory_order_acquire), /*p_force_all=*/false);
+		const uint64_t relief_threshold = tight_4gb_ios
+				? IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES
+				: IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES_HIGH_MEM;
+		if (_ios_query_phys_footprint_bytes() > relief_threshold) {
+			malloc_zone_pressure_relief(nullptr, 0);
 		}
 		ios_last_relief_cold_count.store(burst_count, std::memory_order_release);
 	}
 }
 
 void RenderingDeviceDriverMetal::_ios_maybe_relief_after_cold_pso_burst(uint32_t p_current_frame) {
-	if (!tight_4gb_ios ||
-			archive_tearing_down.load(std::memory_order_acquire) ||
+	if (archive_tearing_down.load(std::memory_order_acquire) ||
 			ios_post_warmup_relief_done.load(std::memory_order_acquire)) {
 		return;
 	}
@@ -3738,9 +3740,12 @@ void RenderingDeviceDriverMetal::_ios_maybe_relief_after_cold_pso_burst(uint32_t
 	}
 	// Never call malloc_zone_pressure_relief() synchronously on the Render Thread
 	// inside begin_segment(). Only dispatch asynchronous utility-queue relief on
-	// 4 GB iOS if phys_footprint exceeds the 1100 MiB Jetsam emergency threshold.
+	// iOS if phys_footprint exceeds the device-tier threshold.
 	ios_last_relief_cold_count.store(burst_count, std::memory_order_release);
-	if (_ios_query_phys_footprint_bytes() <= IOS_EMERGENCY_RELIEF_RSS_BYTES) {
+	const uint64_t emergency_threshold = tight_4gb_ios
+			? IOS_EMERGENCY_RELIEF_RSS_BYTES
+			: IOS_EMERGENCY_RELIEF_RSS_BYTES_HIGH_MEM;
+	if (_ios_query_phys_footprint_bytes() <= emergency_threshold) {
 		return;
 	}
 	if (!ios_post_warmup_relief_done.exchange(true, std::memory_order_acq_rel)) {
@@ -5484,6 +5489,7 @@ void RenderingDeviceDriverMetal::_release_pipeline_archive_if_capped() {
 		archive_added_pipelines = 0;
 		archive_added_compute_pipelines = 0;
 		archive_dirty = false;
+		archive_dirty_flag.store(false, std::memory_order_release);
 		archive_loaded_from_disk = false;
 		archive_activity_this_frame = false;
 		archive_idle_frames = 0;
@@ -5496,6 +5502,26 @@ void RenderingDeviceDriverMetal::_release_pipeline_archive_if_capped() {
 	}
 	if (!need_serialize) {
 		_clear_recorded_render_archive_entries_for(to_release.get());
+	}
+	{
+		NS::SharedPtr<MTL::BinaryArchive> drop_layers[MAX_READONLY_ARCHIVE_LAYERS];
+		bool any_drop = false;
+		{
+			MutexLock lock(archive_mutex);
+			for (uint32_t li = 0; li < MAX_READONLY_ARCHIVE_LAYERS; ++li) {
+				if (archive_readonly_layers[li]) {
+					drop_layers[li] = std::move(archive_readonly_layers[li]);
+					any_drop = true;
+				}
+			}
+			archive_readonly_count = 0;
+		}
+		if (any_drop) {
+			NS::SharedPtr<NS::AutoreleasePool> drop_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+			for (uint32_t li = 0; li < MAX_READONLY_ARCHIVE_LAYERS; ++li) {
+				drop_layers[li].reset();
+			}
+		}
 	}
 	print_verbose("Metal: releasing binary pipeline archive immediately upon hitting warmup cap.");
 	_dispatch_pipeline_archive_release(std::move(to_release), need_serialize, current_archive_count, true);
@@ -5625,9 +5651,7 @@ void RenderingDeviceDriverMetal::_maybe_release_pipeline_archive(uint32_t p_fram
 		}
 	}
 #if defined(IOS_ENABLED)
-	if (tight_4gb_ios) {
-		(void)_sweep_warm_lazy_libraries(p_frames_drawn, /*p_force_all=*/false);
-	}
+	(void)_sweep_warm_lazy_libraries(p_frames_drawn, /*p_force_all=*/false);
 #endif
 	_dispatch_pipeline_archive_release(std::move(to_release), need_serialize, current_archive_count, true);
 }
@@ -8779,12 +8803,11 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 	} else if (cache_env == "release_after_warmup") {
 		pipeline_cache_mode = PipelineCacheMode::RELEASE_AFTER_WARMUP;
 	} else {
-		// Default interactive windowed Metal sessions to PERSIST so world-load and
-		// gameplay-triggered PSOs are always cached to disk across launches (bounded
-		// by ARCHIVE_MAX_DISK_BYTES / COMPUTE_ARCHIVE_MAX_DISK_BYTES). Keep
-		// RELEASE_AFTER_WARMUP for headless, automated `ange test` runs, and 4 GB iOS
-		// devices (which still serialize dirty archives to disk before releasing
-		// in-RAM MTL::BinaryArchive host memory).
+		// Default interactive windowed Metal sessions (including 6 GB / 8 GB iOS) to PERSIST
+		// so shipped AOT archives stay active across Hub -> 3D world transitions and world-load
+		// PSOs persist to disk (bounded by ARCHIVE_MAX_DISK_BYTES / COMPUTE_ARCHIVE_MAX_DISK_BYTES).
+		// Keep RELEASE_AFTER_WARMUP on tight 4 GB iOS devices (where keeping MTL::BinaryArchive
+		// heaps resident risks Jetsam) and on headless/automated `ange test` runs.
 		bool is_automated_or_headless =
 				!OS::get_singleton()->get_environment("ANGE_TEST_RESULTS_JSONL").is_empty() ||
 				!OS::get_singleton()->get_environment("ANGE_TEST_MODE").is_empty();
@@ -8804,9 +8827,15 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 				}
 			}
 		}
-		pipeline_cache_mode = (is_automated_or_headless || tight_4gb_ios)
+#if defined(IOS_ENABLED)
+		pipeline_cache_mode = (tight_4gb_ios || is_automated_or_headless)
 				? PipelineCacheMode::RELEASE_AFTER_WARMUP
 				: PipelineCacheMode::PERSIST;
+#else
+		pipeline_cache_mode = is_automated_or_headless
+				? PipelineCacheMode::RELEASE_AFTER_WARMUP
+				: PipelineCacheMode::PERSIST;
+#endif
 	}
 
 	if (String max_mb_env = OS::get_singleton()->get_environment("ANGE_MTL_PIPELINE_CACHE_MAX_MB"); !max_mb_env.is_empty()) {
@@ -8993,6 +9022,9 @@ Error RenderingDeviceDriverMetal::_create_device() {
 }
 
 void RenderingDeviceDriverMetal::encode_imported_resources(MTL::RenderCommandEncoder *p_enc) {
+	if (likely(imported_textures_count.load(std::memory_order_acquire) == 0u)) {
+		return;
+	}
 	MutexLock lock(imported_textures_mutex);
 	if (!imported_textures.is_empty()) {
 		p_enc->useResources((const MTL::Resource *const *)imported_textures.ptr(), imported_textures.size(), MTL::ResourceUsageRead, MTL::RenderStageVertex | MTL::RenderStageFragment);
@@ -9000,6 +9032,9 @@ void RenderingDeviceDriverMetal::encode_imported_resources(MTL::RenderCommandEnc
 }
 
 void RenderingDeviceDriverMetal::encode_imported_resources(MTL::ComputeCommandEncoder *p_enc) {
+	if (likely(imported_textures_count.load(std::memory_order_acquire) == 0u)) {
+		return;
+	}
 	MutexLock lock(imported_textures_mutex);
 	if (!imported_textures.is_empty()) {
 		p_enc->useResources((const MTL::Resource *const *)imported_textures.ptr(), imported_textures.size(), MTL::ResourceUsageRead);
@@ -9007,19 +9042,17 @@ void RenderingDeviceDriverMetal::encode_imported_resources(MTL::ComputeCommandEn
 }
 
 MTL::ComputePipelineState *RenderingDeviceDriverMetal::get_scatter_copy_pipeline() {
-	MTL::ComputePipelineState *cached = scatter_copy_pipeline_raw.load(std::memory_order_acquire);
-	if (likely(cached != nullptr)) {
-		return cached;
-	}
-	if (scatter_copy_pipeline_attempted.load(std::memory_order_acquire)) {
-		return nullptr;
+	if (likely(scatter_copy_pipeline_attempted.load(std::memory_order_acquire))) {
+		return scatter_copy_pipeline_raw.load(std::memory_order_acquire);
 	}
 	MutexLock lock(scatter_copy_pipeline_mutex);
-	cached = scatter_copy_pipeline_raw.load(std::memory_order_relaxed);
-	if (cached != nullptr || scatter_copy_pipeline_attempted.load(std::memory_order_relaxed)) {
-		return cached;
+	if (scatter_copy_pipeline_attempted.load(std::memory_order_relaxed)) {
+		return scatter_copy_pipeline_raw.load(std::memory_order_relaxed);
 	}
-	scatter_copy_pipeline_attempted.store(true, std::memory_order_release);
+	struct MarkAttemptedOnExit {
+		std::atomic<bool> &flag;
+		~MarkAttemptedOnExit() { flag.store(true, std::memory_order_release); }
+	} mark_attempted{ scatter_copy_pipeline_attempted };
 	if (device == nullptr || device_properties == nullptr || !device_properties->features.supports_gpu_address) {
 		return nullptr;
 	}
@@ -9080,19 +9113,17 @@ kernel void scatter_copy_batch(
 }
 
 MTL::ComputePipelineState *RenderingDeviceDriverMetal::get_status_gather_reduce_pipeline() {
-	MTL::ComputePipelineState *cached = status_gather_reduce_pipeline_raw.load(std::memory_order_acquire);
-	if (likely(cached != nullptr)) {
-		return cached;
-	}
-	if (status_gather_reduce_pipeline_attempted.load(std::memory_order_acquire)) {
-		return nullptr;
+	if (likely(status_gather_reduce_pipeline_attempted.load(std::memory_order_acquire))) {
+		return status_gather_reduce_pipeline_raw.load(std::memory_order_acquire);
 	}
 	MutexLock lock(status_gather_reduce_pipeline_mutex);
-	cached = status_gather_reduce_pipeline_raw.load(std::memory_order_relaxed);
-	if (cached != nullptr || status_gather_reduce_pipeline_attempted.load(std::memory_order_relaxed)) {
-		return cached;
+	if (status_gather_reduce_pipeline_attempted.load(std::memory_order_relaxed)) {
+		return status_gather_reduce_pipeline_raw.load(std::memory_order_relaxed);
 	}
-	status_gather_reduce_pipeline_attempted.store(true, std::memory_order_release);
+	struct MarkAttemptedOnExit {
+		std::atomic<bool> &flag;
+		~MarkAttemptedOnExit() { flag.store(true, std::memory_order_release); }
+	} mark_attempted{ status_gather_reduce_pipeline_attempted };
 	if (device == nullptr || device_properties == nullptr || !device_properties->features.supports_gpu_address) {
 		return nullptr;
 	}
@@ -9337,12 +9368,10 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 
 	if (is_local_rendering_device()) {
 		_register_local_driver();
-	} else if (sync_mode == Barriers && device_properties && device_properties->features.supports_gpu_address) {
-		// Prewarm the scatter-copy and status-gather compute pipelines at RD initialization so the
-		// first batched copy_buffer_batch() / wave_status_gather() submission pays 0 ms MSL compile cost.
-		(void)get_scatter_copy_pipeline();
-		(void)get_status_gather_reduce_pipeline();
 	}
+	// Scatter-copy and status-gather compute pipelines are compiled lazily on first
+	// copy_buffer_batch() / wave_status_gather() call (thread-safe double-checked init)
+	// so zero-particle cold boots avoid eager MSL compilation and compiler heap growth.
 
 	return OK;
 }

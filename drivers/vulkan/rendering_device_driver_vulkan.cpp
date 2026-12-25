@@ -3725,7 +3725,33 @@ static const uint32_t kBdaBulkClearSpv[710] = {
 
 } // namespace
 
-void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines() {
+void RenderingDeviceDriverVulkan::_probe_bda_transfer_capability() {
+	bda_transfer_capable = false;
+	const NativeDrainDiagnostic::EnvironmentValue disable_bda_env_val("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const char *disable_bda_env = disable_bda_env_val.get();
+	const bool disabled_env = (disable_bda_env != nullptr && disable_bda_env[0] == '1' && disable_bda_env[1] == '\0');
+	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, context_driver->functions_get());
+	const bool has_get_bda = (get_bda_fn != nullptr);
+	const uint32_t api_ver = physical_device_properties.apiVersion;
+	bda_transfer_capable = !disabled_env && buffer_device_address_support && api_ver >= VK_API_VERSION_1_2 && has_get_bda;
+}
+
+bool RenderingDeviceDriverVulkan::_ensure_bda_transfer_pipelines_initialized() {
+	const uint8_t state = bda_pipelines_init_state.load(std::memory_order_acquire);
+	if (likely(state != 0u)) {
+		return state == 1u;
+	}
+	MutexLock lock(bda_transfer_init_mutex);
+	const uint8_t locked_state = bda_pipelines_init_state.load(std::memory_order_relaxed);
+	if (locked_state != 0u) {
+		return locked_state == 1u;
+	}
+	_initialize_bda_transfer_pipelines_locked();
+	bda_pipelines_init_state.store(bda_transfer_supported ? 1u : 2u, std::memory_order_release);
+	return bda_transfer_supported;
+}
+
+void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 	bda_transfer_supported = false;
 	const NativeDrainDiagnostic::EnvironmentValue disable_bda_env_val("ANGE_VFX_DISABLE_VULKAN_BDA");
 	const char *disable_bda_env = disable_bda_env_val.get();
@@ -3823,7 +3849,13 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines() {
 		pipe_info.layout = bda_transfer_pipeline_layout;
 
 		VkPipeline pipe = VK_NULL_HANDLE;
-		VkResult pipe_res = vkCreateComputePipelines(vk_device, VK_NULL_HANDLE, 1, &pipe_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &pipe);
+		VkResult pipe_res = VK_ERROR_UNKNOWN;
+		if (serialize_pipeline_compiles) {
+			MutexLock vendor_lock(vendor_pipeline_compile_mutex);
+			pipe_res = vkCreateComputePipelines(vk_device, VK_NULL_HANDLE, 1, &pipe_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &pipe);
+		} else {
+			pipe_res = vkCreateComputePipelines(vk_device, VK_NULL_HANDLE, 1, &pipe_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &pipe);
+		}
 		vkDestroyShaderModule(vk_device, mod, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE));
 		if (pipe_res != VK_SUCCESS) {
 			if (fail_stage == nullptr) {
@@ -3845,12 +3877,12 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines() {
 		bda_transfer_supported = true;
 		log_boot_status(nullptr, VK_SUCCESS);
 	} else {
-		_destroy_bda_transfer_pipelines();
+		_destroy_bda_transfer_pipelines_locked();
 		log_boot_status(fail_stage != nullptr ? fail_stage : "vkCreateComputePipelines", fail_res);
 	}
 }
 
-void RenderingDeviceDriverVulkan::_destroy_bda_transfer_pipelines() {
+void RenderingDeviceDriverVulkan::_destroy_bda_transfer_pipelines_locked() {
 	bda_transfer_supported = false;
 	if (vk_device == VK_NULL_HANDLE) {
 		bda_scatter_copy_pipeline = VK_NULL_HANDLE;
@@ -3870,6 +3902,13 @@ void RenderingDeviceDriverVulkan::_destroy_bda_transfer_pipelines() {
 		vkDestroyPipelineLayout(vk_device, bda_transfer_pipeline_layout, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_LAYOUT));
 		bda_transfer_pipeline_layout = VK_NULL_HANDLE;
 	}
+}
+
+void RenderingDeviceDriverVulkan::_destroy_bda_transfer_pipelines() {
+	MutexLock lock(bda_transfer_init_mutex);
+	bda_transfer_capable = false;
+	bda_pipelines_init_state.store(2u, std::memory_order_release);
+	_destroy_bda_transfer_pipelines_locked();
 }
 
 static void _convert_subpass_attachments(const VkAttachmentReference2 *p_attachment_references_2, uint32_t p_attachment_references_count, TightLocalVector<VkAttachmentReference> &r_attachment_references) {
@@ -4165,7 +4204,9 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 	err = _initialize_pipeline_cache();
 	ERR_FAIL_COND_V_MSG(err != OK, err, "Couldn't initialize Vulkan pipeline cache. This may be caused by an incompatible or outdated graphics driver.");
 
-	_initialize_bda_transfer_pipelines();
+	// Probe BDA transfer capability cheaply at init so RDG caches supports_compute_batch_transfers()
+	// accurately; defer actual SPIR-V/compute pipeline creation until first batch transfer.
+	_probe_bda_transfer_capability();
 
 	max_descriptor_sets_per_pool = MAX<uint32_t>(GLOBAL_GET("rendering/rendering_device/vulkan/max_descriptors_per_pool"), 256u);
 
@@ -9625,7 +9666,7 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 		return;
 	}
 	ERR_FAIL_COND(!p_clears.ptr());
-	if (!bda_transfer_supported) {
+	if (!bda_transfer_capable) {
 		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, false);
 		return;
 	}
@@ -9634,6 +9675,10 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 	const bool bda_env_off = (env_disable != nullptr && env_disable[0] == '1');
 	if (unlikely(bda_env_off)) {
 		_log_vulkan_bda_runtime_disabled_once();
+		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, true);
+		return;
+	}
+	if (!_ensure_bda_transfer_pipelines_initialized()) {
 		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, true);
 		return;
 	}
@@ -9869,7 +9914,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		return;
 	}
 	ERR_FAIL_COND(!p_copies.ptr());
-	if (!bda_transfer_supported) {
+	if (!bda_transfer_capable) {
 		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, false);
 		return;
 	}
@@ -9878,6 +9923,10 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 	const bool bda_env_off = (env_disable != nullptr && env_disable[0] == '1');
 	if (unlikely(bda_env_off)) {
 		_log_vulkan_bda_runtime_disabled_once();
+		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, true);
+		return;
+	}
+	if (!_ensure_bda_transfer_pipelines_initialized()) {
 		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, true);
 		return;
 	}
