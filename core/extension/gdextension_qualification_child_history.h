@@ -220,11 +220,12 @@ public:
 			} else
 #endif
 			{
-				entries = static_cast<Entry *>(Memory::alloc_static(payload_bytes, false));
-				if (!entries) {
+				void *raw = Memory::alloc_static(payload_bytes, false);
+				if (!raw) {
 					return ERR_OUT_OF_MEMORY;
 				}
-				std::memset(entries, 0, payload_bytes);
+				std::memset(raw, 0, payload_bytes);
+				entries = static_cast<Entry *>(raw);
 				entries_mmap = false;
 			}
 		}
