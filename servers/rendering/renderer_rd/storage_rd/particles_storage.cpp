@@ -64,8 +64,6 @@ ParticlesStorage::ParticlesStorage(ExternalLinkedOwnerTest *) {
 ParticlesStorage::ParticlesStorage() {
 	singleton = this;
 
-	MaterialStorage *material_storage = MaterialStorage::get_singleton();
-
 	/* Effects */
 
 	// Lazily construct SortEffects and native GPUParticles copy/default shaders on
