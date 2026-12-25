@@ -43,16 +43,16 @@ TEST_FORCE_LINK(test_particle_p0_fixes)
 
 #include <cstring>
 
-static PackedByteArray make_tag_bytes(uint8_t p_fill) {
-	PackedByteArray bytes;
-	bytes.resize(32);
-	memset(bytes.ptrw(), p_fill, 32);
-	return bytes;
-}
-
 namespace RendererRD {
 
 class TestParticleP0OwnerAccess {
+	static PackedByteArray make_tag_bytes(uint8_t p_fill) {
+		PackedByteArray bytes;
+		bytes.resize(32);
+		memset(bytes.ptrw(), p_fill, 32);
+		return bytes;
+	}
+
 public:
 	static void run_view_epoch_transition_test() {
 		ExternalOutputConfig cfg;
@@ -103,7 +103,7 @@ public:
 
 		// 1. Regressing view_epoch must be rejected with ERR_INVALID_DATA without mutating old slots.
 		req.view_epoch = 4;
-		CHECK(owner.select_slot(req, out_view, out_slot) == ERR_INVALID_DATA);
+		CHECK(owner.select_slot(req, out_view, out_slot, true) == ERR_INVALID_DATA);
 		CHECK(owner.slots[0].state == ExternalOutputOwner::LeaseState::ADOPTED);
 		CHECK(owner.slots[1].state == ExternalOutputOwner::LeaseState::SEALED_RECORDED);
 		CHECK_FALSE(owner.slots[0].publication_closed);
@@ -112,9 +112,21 @@ public:
 		CHECK_FALSE(owner.slots[1].pass_uses_closed);
 		CHECK(owner.views[0].history_slot == 0u);
 
-		// 2. Lawful forward view_epoch transitions SEALED_RECORDED/ADOPTED slots to RETIRING and returns ERR_BUSY.
+		// 2a. Default read-only preflight (p_retire_stale_epoch == false) must return ERR_BUSY
+		//     without mutating old slots even on a forward view_epoch transition.
 		req.view_epoch = 6;
 		CHECK(owner.select_slot(req, out_view, out_slot) == ERR_BUSY);
+		CHECK(owner.slots[0].state == ExternalOutputOwner::LeaseState::ADOPTED);
+		CHECK(owner.slots[1].state == ExternalOutputOwner::LeaseState::SEALED_RECORDED);
+		CHECK_FALSE(owner.slots[0].publication_closed);
+		CHECK_FALSE(owner.slots[0].pass_uses_closed);
+		CHECK_FALSE(owner.slots[1].publication_closed);
+		CHECK_FALSE(owner.slots[1].pass_uses_closed);
+		CHECK(owner.views[0].history_slot == 0u);
+
+		// 2b. Lawful forward view_epoch with p_retire_stale_epoch == true transitions
+		//     SEALED_RECORDED/ADOPTED slots to RETIRING and returns ERR_BUSY.
+		CHECK(owner.select_slot(req, out_view, out_slot, true) == ERR_BUSY);
 		CHECK(owner.slots[0].state == ExternalOutputOwner::LeaseState::RETIRING);
 		CHECK(owner.slots[0].publication_closed);
 		CHECK(owner.slots[0].pass_uses_closed);
@@ -125,7 +137,7 @@ public:
 		CHECK(owner.views[0].history_slot == 0u);
 
 		// 3. Repeated forward view_epoch while old slots are still RETIRING is idempotent and returns ERR_BUSY.
-		CHECK(owner.select_slot(req, out_view, out_slot) == ERR_BUSY);
+		CHECK(owner.select_slot(req, out_view, out_slot, true) == ERR_BUSY);
 		CHECK(owner.slots[0].state == ExternalOutputOwner::LeaseState::RETIRING);
 		CHECK(owner.slots[1].state == ExternalOutputOwner::LeaseState::RETIRING);
 
@@ -133,7 +145,7 @@ public:
 		owner.slots[0].state = ExternalOutputOwner::LeaseState::RELEASED;
 		owner.slots[1].state = ExternalOutputOwner::LeaseState::RELEASED;
 		owner.views[0].history_slot = UINT32_MAX;
-		CHECK(owner.select_slot(req, out_view, out_slot) == OK);
+		CHECK(owner.select_slot(req, out_view, out_slot, true) == OK);
 		CHECK(out_view == 0u);
 		CHECK(out_slot == 0u);
 		CHECK(owner.get_epoch_mismatch_skip_count() == 0u);
@@ -153,9 +165,7 @@ class TestParticleP0DeviceAccess {
 public:
 	static void run_material_disposal_singleton_fanout_test() {
 		RenderingDevice *prev_rd = RenderingDevice::get_singleton();
-		if (prev_rd != nullptr) {
-			return;
-		}
+		REQUIRE(prev_rd == nullptr);
 		RenderingDevice rd;
 		CHECK(RenderingDevice::get_singleton() == &rd);
 
@@ -205,9 +215,7 @@ public:
 
 	static void run_indexed144_no_reentrant_ensure_recording_ready_test() {
 		RenderingDevice *prev_rd = RenderingDevice::get_singleton();
-		if (prev_rd != nullptr) {
-			return;
-		}
+		REQUIRE(prev_rd == nullptr);
 		RenderingDevice rd;
 		rd.qualification_frame_advance_pending = true;
 		rd.test_ensure_recording_ready_calls = 0;

@@ -2566,6 +2566,16 @@ void ParticlesStorage::flush_deferred_fast_refresh_guard_sets(RenderingDevice *p
 	deferred_fast_refresh_guard_sets.resize(write_idx);
 }
 
+static bool fast_refresh_slot_presentation_valid(RID p_viewport_rid, uint64_t p_view_id, uint64_t p_view_epoch) {
+	if (!RSG::viewport || !p_viewport_rid.is_valid()) {
+		return false;
+	}
+	const RendererViewport::Viewport *vp = RSG::viewport->viewport_owner.get_or_null(p_viewport_rid);
+	return vp && vp->presentation_registered &&
+			vp->presentation_key.view_id == p_view_id &&
+			vp->presentation_key.view_epoch == p_view_epoch;
+}
+
 uint32_t ParticlesStorage::particles_external_select_fast_refresh_slot(const ExternalOutputOwner &p_owner, const FastRefreshViewFilter &p_filter) {
 	if (p_owner.config.max_inflight == 0 || p_owner.config.max_views == 0) {
 		return UINT32_MAX;
@@ -2627,13 +2637,7 @@ uint32_t ParticlesStorage::particles_external_select_fast_refresh_slot(const Ext
 				cand.original_pin.is_empty() || p_owner.preparation_request(i) == nullptr) {
 			continue;
 		}
-		if (!RSG::viewport || !cand.scene_cull_viewport.is_valid()) {
-			continue;
-		}
-		const RendererViewport::Viewport *vp = RSG::viewport->viewport_owner.get_or_null(cand.scene_cull_viewport);
-		if (!vp || !vp->presentation_registered ||
-				vp->presentation_key.view_id != cand.request.common.current_camera_token.view_id ||
-				vp->presentation_key.view_epoch != cand.request.view_epoch) {
+		if (!fast_refresh_slot_presentation_valid(cand.scene_cull_viewport, cand.request.common.current_camera_token.view_id, cand.request.view_epoch)) {
 			continue;
 		}
 		if (best_slot == UINT32_MAX || (is_adopted && !best_is_adopted) ||
@@ -2936,7 +2940,8 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 				slot.state != ExternalOutputOwner::LeaseState::SEALED_RECORDED) ||
 			slot.lease_serial != p_input->lease_serial ||
 			slot.publication_closed || slot.pass_uses_closed || !slot.storage ||
-			slot.original_pin.is_empty() || !owner.preparation_request(p_input->slot_index)) {
+			slot.original_pin.is_empty() || !owner.preparation_request(p_input->slot_index) ||
+			!fast_refresh_slot_presentation_valid(slot.scene_cull_viewport, slot.request.common.current_camera_token.view_id, slot.request.view_epoch)) {
 		return int32_t(ERR_UNAVAILABLE);
 	}
 
@@ -3771,7 +3776,8 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					slot.state != ExternalOutputOwner::LeaseState::SEALED_RECORDED) ||
 				slot.lease_serial != in.lease_serial ||
 				slot.publication_closed || slot.pass_uses_closed || !slot.storage ||
-				slot.original_pin.is_empty() || !owner.preparation_request(in.slot_index)) {
+				slot.original_pin.is_empty() || !owner.preparation_request(in.slot_index) ||
+				!fast_refresh_slot_presentation_valid(slot.scene_cull_viewport, slot.request.common.current_camera_token.view_id, slot.request.view_epoch)) {
 			set_item_result(idx, ERR_UNAVAILABLE);
 			continue;
 		}

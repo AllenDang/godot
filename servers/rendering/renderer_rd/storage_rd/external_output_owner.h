@@ -497,10 +497,11 @@ private:
 	// Read-only native selection preflight. This neither retains the selection
 	// nor grants publication; Create must retain the same owners before commit.
 	static Error validate_native_selection(const ExternalOutputConfig &, uint32_t &);
-	// Pure finite preflight only (except idempotent retirement of stale-epoch
-	// sealed/adopted slots on a lawful forward view_epoch transition). Original
-	// Registry custody and original U08 charge must both succeed before commit.
-	Error select_slot(const ExternalOutputRequest &p_request, uint32_t &r_view, uint32_t &r_slot);
+	// Pure finite preflight by default. Only authenticated Create receivers holding
+	// Registry::Lock may pass p_retire_stale_epoch=true to idempotently retire
+	// stale-epoch sealed/adopted slots on a lawful forward view_epoch transition.
+	// Original Registry custody and original U08 charge must both succeed before commit.
+	Error select_slot(const ExternalOutputRequest &p_request, uint32_t &r_view, uint32_t &r_slot, bool p_retire_stale_epoch = false);
 	// Component substrate for the original accepted Create receiver. The public
 	// Create leaf remains unavailable until its real admission/source join exists.
 	bool generation_root_matches(const GDExtensionDeviceExit::ProductionOutputPin &) const;

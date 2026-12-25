@@ -4072,7 +4072,7 @@ void Registry::production_output_acquire(ProductionPhysicalContextRef context, G
 		return;
 	}
 	uint32_t view = UINT32_MAX, slot_index = UINT32_MAX;
-	error = owner.select_slot(parsed, view, slot_index);
+	error = owner.select_slot(parsed, view, slot_index, true);
 	if (error != OK) {
 		out->status = output_status(error, "output_slot_preflight");
 		return;
@@ -4610,7 +4610,7 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 	}
 
 	uint32_t view = UINT32_MAX, slot_index = UINT32_MAX;
-	error = owner.select_slot(parsed, view, slot_index);
+	error = owner.select_slot(parsed, view, slot_index, true);
 	if (error != OK) {
 		out->status = output_status(error, "output_slot_preflight");
 		return;

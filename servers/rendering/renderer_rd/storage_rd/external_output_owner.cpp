@@ -289,7 +289,7 @@ Error ExternalOutputOwner::install_generation_root(GDExtensionDeviceExit::Produc
 	return error;
 }
 
-Error ExternalOutputOwner::select_slot(const ExternalOutputRequest &request, uint32_t &out_view, uint32_t &out_slot) {
+Error ExternalOutputOwner::select_slot(const ExternalOutputRequest &request, uint32_t &out_view, uint32_t &out_slot, bool p_retire_stale_epoch) {
 	// Temporary passive observer: no admission, state, custody or reply changes.
 	auto trace_invalid = [&](const char *reason, uint32_t selected, uint32_t available) {
 		const NativeDrainDiagnostic::EnvironmentValue enabled_val("ANGE_TRACE_OUTPUT_SLOT_PREFLIGHT");
@@ -371,15 +371,16 @@ Error ExternalOutputOwner::select_slot(const ExternalOutputRequest &request, uin
 				if (request.view_epoch < views[view].epoch) {
 					return ERR_INVALID_DATA;
 				}
-				// A lawful forward provider epoch transition initiates idempotent
-				// retirement of old SEALED_RECORDED / ADOPTED slots for this view
+				// A lawful forward provider epoch transition may only initiate
+				// idempotent retirement of old SEALED_RECORDED / ADOPTED slots
+				// when explicitly authorized by a locked Create receiver
 				// (entering LeaseState::RETIRING without prematurely releasing
 				// active view_cells / read_cells / original_pin) so OBSERVE clears
 				// history_slot and drains custody safely before advancing epoch.
 				const uint32_t begin = view * config.max_inflight;
 				bool has_live_old = false;
 				for (uint32_t old = begin; old < begin + config.max_inflight; ++old) {
-					if (slots[old].state == LeaseState::SEALED_RECORDED || slots[old].state == LeaseState::ADOPTED) {
+					if (p_retire_stale_epoch && (slots[old].state == LeaseState::SEALED_RECORDED || slots[old].state == LeaseState::ADOPTED)) {
 						(void)cancel_slot(old);
 					}
 					if ((slots[old].state != LeaseState::EMPTY && slots[old].state != LeaseState::RELEASED) || slots[old].storage || slots[old].surfaces || !slots[old].original_pin.is_empty()) {
