@@ -783,6 +783,8 @@ void main() {
 
 #VERSION_DEFINES
 
+#extension GL_EXT_control_flow_attributes : enable
+
 #ifdef WATER_SUBGROUP_ELECT
 #extension GL_KHR_shader_subgroup_basic : require
 #endif
@@ -1076,8 +1078,8 @@ mat4 ange_get_view_matrix() {
 
 #endif
 
-#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM)
-
+#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM) && !defined(MODE_RENDER_MOTION_VECTORS) && !defined(MODE_WATER_PREPASS) && !defined(FOG_DISABLED) && (!defined(MODE_GBUFFER) || defined(MODE_UNSHADED) || defined(EMISSION_USED) || defined(USE_MULTIVIEW))
+#define ANGE_SCENE_INLINE_FOG_FUNCS
 #include "../environment/mobile_fog_transport_inc.glsl"
 #include "native_local_fog_inc.glsl"
 
@@ -1132,8 +1134,19 @@ hvec4 fog_process(vec3 vertex) {
 
 #endif
 
+#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM) && !defined(MODE_RENDER_MOTION_VECTORS) && !defined(MODE_WATER_PREPASS) && (!defined(MODE_GBUFFER) || defined(MODE_UNSHADED) || defined(EMISSION_USED) || defined(USE_MULTIVIEW))
+#define ANGE_SCENE_INLINE_CAMERA_WATER
 #include "camera_water_inc.glsl"
+#endif
+#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM) && !defined(MODE_RENDER_MOTION_VECTORS) && !defined(MODE_WATER_PREPASS) && !defined(MODE_UNSHADED)
+#ifdef MODE_GBUFFER
+#define ANGE_WATER_RECEIVER_WET_ONLY
+#endif
 #include "water_receiver_inc.glsl"
+#ifdef MODE_GBUFFER
+#undef ANGE_WATER_RECEIVER_WET_ONLY
+#endif
+#endif
 void main() {
 #ifndef ANGE_SHADOW_DEPTH_ONLY
 	scene_time = scene_data_block.data.time;
@@ -1496,7 +1509,7 @@ void main() {
 	hvec3 water_scattering = hvec3(water_scattering_highp);
 #endif
 	hvec4 fog = hvec4(fog_highp);
-#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM)
+#ifdef ANGE_SCENE_INLINE_FOG_FUNCS
 	AirSegment native_height_fog = air_identity();
 	bool use_native_height_fog = false;
 #endif
@@ -1865,7 +1878,7 @@ void main() {
 		exposed_em = vec3(emission) * scene_data.emissive_exposure_normalization;
 		if (any(greaterThan(abs(exposed_em), vec3(0.0)))) {
 			vec3 raw_exposed_em = exposed_em;
-#ifndef FOG_DISABLED
+#ifdef ANGE_SCENE_INLINE_FOG_FUNCS
 			if (!bool(scene_data.flags & SCENE_DATA_FLAGS_DUAL_SOURCE_FOG) && dot(exposed_em, exposed_em) > 1e-8) {
 				vec3 fog_T = vec3(1.0);
 				if (scene_data.air.froxel_params.x == 2.0 && scene_data.height_fog.control.w > 0.0) {
@@ -1888,10 +1901,12 @@ void main() {
 				exposed_em *= fog_T;
 			}
 #endif
-			if (ange_fwd_feature(FWD_CAMERA_WATER) && ange_unified.water_extinction.w != 0.0 && dot(raw_exposed_em, raw_exposed_em) > 1e-8) {
+#ifdef ANGE_SCENE_INLINE_CAMERA_WATER
+			if (!bool(scene_data.flags & SCENE_DATA_FLAGS_DUAL_SOURCE_FOG) && ange_fwd_feature(FWD_CAMERA_WATER) && ange_unified.water_extinction.w != 0.0 && dot(raw_exposed_em, raw_exposed_em) > 1e-8) {
 				CameraWaterTransport w = camera_water_transport_for(vertex, true);
 				exposed_em = mix(exposed_em, raw_exposed_em * w.transmittance, w.coverage);
 			}
+#endif
 			exposed_em = scene_rec709_to_working(exposed_em, scene_data.flags);
 			exposed_em = clamp((exposed_em / float(sc_luminance_multiplier())) * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
 		}
@@ -2301,6 +2316,9 @@ void main() {
 		vec4 local_coat = vec4(0.0);
 		float coat_roughness = mix(0.001, 0.1, float(clearcoat_roughness));
 #endif
+#ifdef GL_EXT_control_flow_attributes
+		[[dont_unroll]]
+#endif
 		for (uint i = 0u; i < probe_count && local.a < 1.0; i++) {
 			uint index = (indices[i >> 2u] >> (8u * (i & 3u))) & 255u;
 			if (index == 255u) {
@@ -2438,6 +2456,9 @@ void main() {
 #endif
 
 	uint directional_lights_count = sc_directional_lights(scene_data.directional_light_count);
+#ifdef GL_EXT_control_flow_attributes
+	[[dont_unroll]]
+#endif
 	for (uint i = 0; i < directional_lights_count; i++) {
 		if (!bool(directional_lights.data[i].mask & instances.data[draw_call.instance_index].layer_mask)) {
 			continue;
@@ -2564,6 +2585,9 @@ void main() {
 #else
 	uint omni_light_count = sc_omni_lights(8);
 	uvec2 omni_indices = instances.data[draw_call.instance_index].omni_lights;
+#ifdef GL_EXT_control_flow_attributes
+	[[dont_unroll]]
+#endif
 	for (uint i = 0; i < omni_light_count; i++) {
 		uint light_index = (i > 3) ? ((omni_indices.y >> ((i - 4) * 8)) & 0xFF) : ((omni_indices.x >> (i * 8)) & 0xFF);
 		if (light_index == 0xFF) {
@@ -2596,6 +2620,9 @@ void main() {
 #else
 	uint spot_light_count = sc_spot_lights(8);
 	uvec2 spot_indices = instances.data[draw_call.instance_index].spot_lights;
+#ifdef GL_EXT_control_flow_attributes
+	[[dont_unroll]]
+#endif
 	for (uint i = 0; i < spot_light_count; i++) {
 		uint light_index = (i > 3) ? ((spot_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_indices.x >> (i * 8)) & 0xFF);
 		if (light_index == 0xFF) {
@@ -2628,6 +2655,9 @@ void main() {
 #else
 	uint area_light_count = sc_area_lights(8);
 	uvec2 area_indices = instances.data[draw_call.instance_index].area_lights;
+#ifdef GL_EXT_control_flow_attributes
+	[[dont_unroll]]
+#endif
 	for (uint i = 0; i < area_light_count; i++) {
 		uint light_index = (i > 3) ? ((area_indices.y >> ((i - 4) * 8)) & 0xFF) : ((area_indices.x >> (i * 8)) & 0xFF);
 		if (light_index == 0xFF) {

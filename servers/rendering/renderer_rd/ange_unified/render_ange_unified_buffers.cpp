@@ -54,7 +54,7 @@ using namespace RendererSceneRenderImplementation;
 void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	water_budget.detach();
 	RD *rd = RD::get_singleton();
-	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &tile_color }) {
+	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &tile_color, &lit_color }) {
 		if (id->is_valid()) {
 			rd->free_rid(*id);
 			*id = RID();
@@ -120,7 +120,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	}
 
 	RD *rd = RD::get_singleton();
-	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &tile_color }) {
+	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &tile_color, &lit_color }) {
 		if (id->is_valid()) {
 			rd->free_rid(*id);
 			*id = RID();
@@ -243,7 +243,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::set_normal_export(bool p_ne
 	clear_cached_handles();
 }
 
-RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_output, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity, bool p_water_input) {
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_output, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity, bool p_water_input, uint32_t p_fog_subpass_mode) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_allocated(render_buffers->get_base_data_format());
 
@@ -257,7 +257,23 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		tile_color = RD::get_singleton()->texture_create(tf, RD::TextureView());
 		RD::get_singleton()->set_resource_name(tile_color, "Unified transient SceneColor");
 	}
+	const bool use_transient_lit = (p_fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT);
+	if (use_transient_lit && lit_color.is_null()) {
+		RD::TextureFormat tf;
+		tf.format = allocated_color_format;
+		tf.width = allocated_size.x;
+		tf.height = allocated_size.y;
+		tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+		tf.is_discardable = true;
+		if (allocated_views > 1) {
+			tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
+			tf.array_layers = allocated_views;
+		}
+		lit_color = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		RD::get_singleton()->set_resource_name(lit_color, "Unified transient LitColor");
+	}
 	const RID color_tex = p_output.is_valid() ? tile_color : render_buffers->get_internal_texture();
+	const RID active_lit_tex = use_transient_lit ? lit_color : RID();
 	const RID depth_tex = render_buffers->get_depth_texture();
 	RID vis_tex;
 	RID vel_tex;
@@ -280,10 +296,11 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	const uint32_t views = render_buffers->get_view_count();
 	const uint32_t fb_idx = (p_use_flora ? 2u : 0u) |
 			(p_flora_desktop_compute ? 4u : 0u) | (p_flora_has_velocity ? 8u : 0u) |
-			(coverage_resolve ? 16u : 0u) | ((curr_depth_ping & 1u) << 5) | (uint32_t(p_water_input) << 6);
+			(coverage_resolve ? 16u : 0u) | ((curr_depth_ping & 1u) << 5) | (uint32_t(p_water_input) << 6) |
+			((p_fog_subpass_mode & 3u) << 7);
 	MainFBCacheEntry &ce = cached_main_fb[fb_idx];
 	if (ce.fb.is_valid() && ce.output == p_output && ce.color_tex == color_tex && ce.depth_tex == depth_tex &&
-			ce.gbuf0_rid == gbuf0 && ce.vis_tex == vis_tex && ce.vel_tex == vel_tex &&
+			ce.gbuf0_rid == gbuf0 && ce.vis_tex == vis_tex && ce.vel_tex == vel_tex && ce.lit_color_rid == active_lit_tex &&
 			ce.views == views && RD::get_singleton()->framebuffer_is_valid(ce.fb)) {
 		return ce.fb;
 	}
@@ -310,11 +327,28 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 			textures.push_back(vel_tex);
 		}
 	}
+	int compact_att = -1;
+	if (compact_normal.is_valid()) {
+		compact_att = textures.size();
+		textures.push_back(compact_normal);
+	}
+	int output_att = -1;
+	if (p_output.is_valid()) {
+		output_att = textures.size();
+		textures.push_back(p_output);
+	}
+	int lit_color_att = -1;
+	if (use_transient_lit) {
+		lit_color_att = textures.size();
+		textures.push_back(lit_color);
+	}
+	const int lighting_color_att = use_transient_lit ? lit_color_att : 0;
+
 	Vector<RD::FramebufferPass> passes;
 
-	// Subpass 0: Opaque & Cutout G-Buffer + Emissive/Unshaded SceneColor
+	// Subpass 0: Opaque & Cutout G-Buffer + Emissive/Unshaded SceneColor (or transient LitColor)
 	RD::FramebufferPass pass0;
-	pass0.color_attachments.push_back(0);
+	pass0.color_attachments.push_back(lighting_color_att);
 	pass0.color_attachments.push_back(1);
 	pass0.color_attachments.push_back(2);
 	pass0.color_attachments.push_back(3);
@@ -322,6 +356,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		pass0.color_attachments.push_back(4);
 	}
 	pass0.depth_attachment = depth_att;
+	if (use_transient_lit) {
+		pass0.preserve_attachments.push_back(0);
+	}
 	if (vis_att >= 0) {
 		pass0.preserve_attachments.push_back(vis_att);
 	}
@@ -330,28 +367,59 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	}
 	passes.push_back(pass0);
 
-	// Both lighting draws share the same input attachments and SceneColor.
-	// Attach HardwareDepth read-only for Early-Depth (0.0 < depth culls 100% Sky)
-	// and Early-Stencil ((S & 0x80) == 0 culls covered Flora quads in coverage_resolve).
+	// Lighting subpass: reads on-chip G-buffer inputs and writes SceneColor (or transient LitColor).
 	RD::FramebufferPass pass1;
 	pass1.input_attachments.push_back(1);
 	pass1.input_attachments.push_back(2);
 	pass1.input_attachments.push_back(3);
 	pass1.input_attachments.push_back(4);
-	pass1.color_attachments.push_back(0);
-	if (compact_normal.is_valid()) {
-		pass1.color_attachments.push_back(textures.size());
-		textures.push_back(compact_normal);
+	pass1.color_attachments.push_back(lighting_color_att);
+	if (compact_att >= 0) {
+		pass1.color_attachments.push_back(compact_att);
 	}
 	pass1.depth_attachment = depth_att;
+	if (use_transient_lit) {
+		pass1.preserve_attachments.push_back(0);
+	}
 	if (vis_att >= 0 && !coverage_resolve) {
 		pass1.preserve_attachments.push_back(vis_att);
 	}
 	if (vel_att >= 0) {
 		pass1.preserve_attachments.push_back(vel_att);
 	}
+
+	// Optional dedicated tail Fog/AP/CameraWater subpass (stays 100% on-chip):
+	// - DUAL_SRC: single color attachment {0} so Vulkan allows dualSrcBlend even with compact_normal.
+	// - METAL_FBFETCH: reads/writes {0} via Apple tile imageblock [[color(0)]], 0 extra slots/bpp.
+	// - TRANSIENT_LIT: reads transient lit_color -> writes SceneColor {0} after GBuf0/1 expire (<=160 bpp live).
+	const bool has_fog_subpass = (p_fog_subpass_mode != TILE_FOG_SUBPASS_NONE);
+	RD::FramebufferPass pass_fog;
+	if (has_fog_subpass) {
+		if (p_fog_subpass_mode == TILE_FOG_SUBPASS_DUAL_SRC) {
+			pass_fog.input_attachments.push_back(1);
+			pass_fog.input_attachments.push_back(2);
+			pass_fog.input_attachments.push_back(3);
+			pass_fog.input_attachments.push_back(4);
+		} else {
+			pass_fog.input_attachments.push_back(p_fog_subpass_mode == TILE_FOG_SUBPASS_METAL_FBFETCH ? 0 : lit_color_att);
+			pass_fog.input_attachments.push_back(3);
+			pass_fog.input_attachments.push_back(4);
+		}
+		pass_fog.color_attachments.push_back(0);
+		pass_fog.depth_attachment = depth_att;
+		if (vis_att >= 0 && !coverage_resolve) {
+			pass_fog.preserve_attachments.push_back(vis_att);
+		}
+		if (vel_att >= 0) {
+			pass_fog.preserve_attachments.push_back(vel_att);
+		}
+	}
+
 	if (!coverage_resolve) {
 		passes.push_back(pass1);
+		if (has_fog_subpass) {
+			passes.push_back(pass_fog);
+		}
 	}
 
 	if (p_use_flora) {
@@ -367,6 +435,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 			pass2.preserve_attachments.push_back(vel_att);
 		}
 		if (coverage_resolve) {
+			if (lit_color_att >= 0) {
+				pass2.preserve_attachments.push_back(lit_color_att);
+			}
 			for (int attachment : pass1.input_attachments) {
 				if (attachment != depth_att) {
 					pass2.preserve_attachments.push_back(attachment);
@@ -390,6 +461,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 			if (coverage_resolve) {
 				// Hardware Early-Stencil ((S & 0x80) == 0) in Tile Lighting culls covered Flora quads
 				// before FS launch, so preserve all G-buffer inputs without a dead 3rd MRT write to gbuf2.
+				if (lit_color_att >= 0) {
+					pass3.preserve_attachments.push_back(lit_color_att);
+				}
 				for (int attachment : pass1.input_attachments) {
 					if (attachment != depth_att) {
 						pass3.preserve_attachments.push_back(attachment);
@@ -399,9 +473,12 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 			passes.push_back(pass3);
 			if (coverage_resolve) {
 				passes.push_back(pass1);
+				if (has_fog_subpass) {
+					passes.push_back(pass_fog);
+				}
 			}
 
-			// Subpass 4: Sky + Custom-Light Escape Hatch + Sorted Transparents
+			// Final Forward Subpass: Sky + Custom-Light Escape Hatch + Sorted Transparents
 			RD::FramebufferPass pass4;
 			pass4.color_attachments.push_back(0);
 			pass4.depth_attachment = depth_att;
@@ -414,7 +491,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 			passes.push_back(pass4);
 		}
 	} else {
-		// Subpass 2: Sky + Custom-Light Escape Hatch + Sorted Transparents
+		// Final Forward Subpass: Sky + Custom-Light Escape Hatch + Sorted Transparents
 		RD::FramebufferPass pass2;
 		pass2.color_attachments.push_back(0);
 		pass2.depth_attachment = depth_att;
@@ -424,23 +501,21 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		passes.push_back(pass2);
 	}
 
-	if (compact_normal.is_valid()) {
-		int index = textures.size() - 1;
+	if (compact_att >= 0) {
 		for (RD::FramebufferPass &pass : passes) {
-			if (!pass.color_attachments.has(index)) {
-				pass.preserve_attachments.push_back(index);
+			if (!pass.color_attachments.has(compact_att)) {
+				pass.preserve_attachments.push_back(compact_att);
 			}
 		}
 	}
-	if (p_output.is_valid()) {
+	if (output_att >= 0) {
 		RD::FramebufferPass output;
 		output.input_attachments.push_back(0);
-		output.color_attachments.push_back(textures.size());
-		textures.push_back(p_output);
+		output.color_attachments.push_back(output_att);
 		passes.push_back(output);
 	}
 	RID fb = FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, views);
-	ce = { fb, color_tex, depth_tex, gbuf0, vis_tex, vel_tex, p_output, views };
+	ce = { fb, color_tex, depth_tex, gbuf0, vis_tex, vel_tex, active_lit_tex, p_output, views };
 	return fb;
 }
 
@@ -489,6 +564,22 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_gbuffer_input_uniform_se
 	RD::Uniform u3(RD::UNIFORM_TYPE_INPUT_ATTACHMENT, 3, depth_rid);
 	RID uset = UniformSetCacheRD::get_singleton()->get_cache(p_tile_shader_rd, 2, u0, u1, u2, u3);
 	ce = { p_tile_shader_rd, gbuf0, depth_rid, uset };
+	return uset;
+}
+
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_fog_compose_input_uniform_set(RID p_tile_shader_rd, RID p_scene_color_in) {
+	const uint32_t ping = curr_depth_ping & 1u;
+	GBufferInputUsetEntry &ce = cached_gbuf_input_uset[ping][5];
+	const RID depth_rid = get_depth_ping(ping);
+	if (ce.uset.is_valid() && ce.shader_rd == p_tile_shader_rd && ce.gbuf0_rid == p_scene_color_in &&
+			ce.gbuf_depth_rid == depth_rid && RD::get_singleton()->uniform_set_is_valid(ce.uset)) {
+		return ce.uset;
+	}
+	RD::Uniform u0(RD::UNIFORM_TYPE_INPUT_ATTACHMENT, 0, p_scene_color_in);
+	RD::Uniform u1(RD::UNIFORM_TYPE_INPUT_ATTACHMENT, 1, gbuf2);
+	RD::Uniform u2(RD::UNIFORM_TYPE_INPUT_ATTACHMENT, 2, depth_rid);
+	RID uset = UniformSetCacheRD::get_singleton()->get_cache(p_tile_shader_rd, 2, u0, u1, u2);
+	ce = { p_tile_shader_rd, p_scene_color_in, depth_rid, uset };
 	return uset;
 }
 
@@ -575,6 +666,8 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key,
 	RID shader_rid = p_shader_rid.is_valid() ? p_shader_rid : _get_tile_lighting_shader(p_key.variant);
 	ERR_FAIL_COND_V(shader_rid.is_null(), RID());
 
+	const bool is_fog_compose = p_key.variant == TILE_SHADER_FOG_COMPOSE || p_key.variant == TILE_SHADER_FOG_WATER_COMPOSE;
+	const bool is_fog_dual = p_key.variant == TILE_SHADER_FOG;
 	const bool base = (p_key.variant >= TILE_SHADER_BASE_FIRST && p_key.variant < TILE_SHADER_LOCAL_FIRST) ||
 			(p_key.variant >= TILE_SHADER_INDIRECT_FIRST && p_key.variant < TILE_SHADER_DIR_FIRST);
 	const bool directional = p_key.variant >= TILE_SHADER_DIR_FIRST && p_key.variant < TILE_SHADER_FOG;
@@ -582,19 +675,24 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key,
 	const bool sharp = p_key.variant >= TILE_SHADER_SHARP_FIRST && p_key.variant < TILE_SHADER_INDIRECT_FIRST;
 	const bool overwrite_alpha = (base && !p_key.preserve_alpha) || local;
 	RD::PipelineColorBlendState::Attachment att;
-	att.enable_blend = true;
-	att.src_color_blend_factor = (local || directional) ? RD::BLEND_FACTOR_DST_ALPHA : RD::BLEND_FACTOR_ONE;
-	att.dst_color_blend_factor = p_key.variant == TILE_SHADER_FOG ? RD::BLEND_FACTOR_SRC1_COLOR : RD::BLEND_FACTOR_ONE;
-	att.color_blend_op = RD::BLEND_OP_ADD;
-	att.src_alpha_blend_factor = overwrite_alpha ? RD::BLEND_FACTOR_ONE : RD::BLEND_FACTOR_ZERO;
-	att.dst_alpha_blend_factor = overwrite_alpha ? RD::BLEND_FACTOR_ZERO : RD::BLEND_FACTOR_ONE;
-	att.alpha_blend_op = RD::BLEND_OP_ADD;
+	if (is_fog_compose) {
+		att.enable_blend = false;
+	} else {
+		att.enable_blend = true;
+		// Split Dir/Local passes evaluate direct_ao inline so additive blending works identically on B10G11R11F & RGBA16F.
+		att.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
+		att.dst_color_blend_factor = is_fog_dual ? RD::BLEND_FACTOR_SRC1_COLOR : RD::BLEND_FACTOR_ONE;
+		att.color_blend_op = RD::BLEND_OP_ADD;
+		att.src_alpha_blend_factor = overwrite_alpha ? RD::BLEND_FACTOR_ONE : RD::BLEND_FACTOR_ZERO;
+		att.dst_alpha_blend_factor = overwrite_alpha ? RD::BLEND_FACTOR_ZERO : RD::BLEND_FACTOR_ONE;
+		att.alpha_blend_op = RD::BLEND_OP_ADD;
+	}
 
 	RD::PipelineColorBlendState blend;
 	blend.attachments.push_back(att);
 	if (p_key.has_compact_attachment) {
 		RD::PipelineColorBlendState::Attachment normal;
-		if (local || sharp) {
+		if (local || sharp || directional) {
 			normal.write_r = normal.write_g = normal.write_b = normal.write_a = false;
 		}
 		blend.attachments.push_back(normal);

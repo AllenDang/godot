@@ -168,9 +168,20 @@ private:
 		TILE_SHADER_SHARP_FIRST = TILE_SHADER_LOCAL_MRT_FIRST + 4,
 		TILE_SHADER_SHARP_MRT_FIRST = TILE_SHADER_SHARP_FIRST + 4,
 		TILE_SHADER_INDIRECT_FIRST = TILE_SHADER_SHARP_MRT_FIRST + 4,
-		TILE_SHADER_DIR_FIRST = TILE_SHADER_INDIRECT_FIRST + 4,
-		TILE_SHADER_FOG = TILE_SHADER_DIR_FIRST + 2,
-		TILE_SHADER_VARIANT_MAX = TILE_SHADER_FOG + 1,
+		TILE_SHADER_INDIRECT_MRT_FIRST = TILE_SHADER_INDIRECT_FIRST + 6,
+		TILE_SHADER_DIR_FIRST = TILE_SHADER_INDIRECT_MRT_FIRST + 6,
+		TILE_SHADER_DIR_MRT_FIRST = TILE_SHADER_DIR_FIRST + 2,
+		TILE_SHADER_FOG = TILE_SHADER_DIR_MRT_FIRST + 2,
+		TILE_SHADER_FOG_COMPOSE = TILE_SHADER_FOG + 1,
+		TILE_SHADER_FOG_WATER_COMPOSE = TILE_SHADER_FOG_COMPOSE + 1,
+		TILE_SHADER_VARIANT_MAX = TILE_SHADER_FOG_WATER_COMPOSE + 1,
+	};
+
+	enum TileFogSubpassMode : uint32_t {
+		TILE_FOG_SUBPASS_NONE = 0u,
+		TILE_FOG_SUBPASS_DUAL_SRC = 1u,
+		TILE_FOG_SUBPASS_METAL_FBFETCH = 2u,
+		TILE_FOG_SUBPASS_TRANSIENT_LIT = 3u,
 	};
 
 	// Pack only the features compiled into each single-view draw.
@@ -352,10 +363,11 @@ private:
 			RID gbuf0_rid;
 			RID vis_tex;
 			RID vel_tex;
+			RID lit_color_rid;
 			RID output;
 			uint32_t views = 0;
 		};
-		MainFBCacheEntry cached_main_fb[128];
+		MainFBCacheEntry cached_main_fb[512];
 
 		struct GBufferInputUsetEntry {
 			RID shader_rd;
@@ -363,14 +375,14 @@ private:
 			RID gbuf_depth_rid;
 			RID uset;
 		};
-		GBufferInputUsetEntry cached_gbuf_input_uset[2][5];
+		GBufferInputUsetEntry cached_gbuf_input_uset[2][6];
 
 		void clear_cached_handles() {
-			for (int i = 0; i < 128; i++) {
+			for (int i = 0; i < 512; i++) {
 				cached_main_fb[i] = MainFBCacheEntry();
 			}
 			for (int i = 0; i < 2; i++) {
-				for (int j = 0; j < 5; j++) {
+				for (int j = 0; j < 6; j++) {
 					cached_gbuf_input_uset[i][j] = GBufferInputUsetEntry();
 				}
 			}
@@ -380,12 +392,14 @@ private:
 		void sync_depth_ping(uint32_t p_ping);
 		RID get_depth_ping(uint32_t p_ping) const;
 		RID tile_color;
+		RID lit_color;
 		RID compact_normal;
 		bool gbuf0_wide = false;
 		void set_normal_export(bool p_needed, bool p_wide_roughness = true);
-		RID get_main_multipass_fb(RID p_output, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false, bool p_water_input = false);
+		RID get_main_multipass_fb(RID p_output, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false, bool p_water_input = false, uint32_t p_fog_subpass_mode = 0u);
 		RID get_single_forward_fb(bool p_resolve_depth = false);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd, uint32_t p_pass_slot = 0u);
+		RID get_fog_compose_input_uniform_set(RID p_tile_shader_rd, RID p_scene_color_in);
 		RID get_motion_vectors_fb(bool p_depth = true);
 
 		virtual void free_data() override;

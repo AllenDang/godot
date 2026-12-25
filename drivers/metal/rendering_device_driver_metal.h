@@ -892,6 +892,11 @@ private:
 	String _pipeline_get_air_cache_dir() const;
 	void _maybe_enqueue_render_air_cache_compile(const std::shared_ptr<MDLibrary> &p_library);
 #endif
+#if defined(IOS_ENABLED)
+	// Serializes cold render/compute PSO misses on iOS (after fast binary-archive probe misses)
+	// so concurrent WorkerThreadPool/Main-thread compilations never overwhelm MTLCompilerService.
+	Mutex ios_pso_compile_mutex;
+#endif
 	String _make_archive_temp_path(const String &p_cache_path) const;
 	void _rotate_cache_generation_file(const String &p_cache_path, uint64_t p_cap_bytes);
 	void _rebuild_fresh_render_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
