@@ -9950,9 +9950,9 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 			any_host_visible_dst = true;
 		}
 		const uint64_t dst_addr = base_addr + c.offset;
-		if (c.size <= SMALL_CLEAR_MAX_BYTES) {
-			const uint32_t chunks = uint32_t((c.size + SMALL_CLEAR_CHUNK_BYTES - 1ull) / SMALL_CLEAR_CHUNK_BYTES);
-			if (unlikely(tls_small_descs.size() + chunks > MAX_SMALL_CLEAR_DESCS)) {
+		if (c.size <= SMALL_CLEAR_MAX_BYTES || bda_bulk_clear_pipeline == VK_NULL_HANDLE) {
+			const uint64_t chunks64 = (c.size + SMALL_CLEAR_CHUNK_BYTES - 1ull) / SMALL_CLEAR_CHUNK_BYTES;
+			if (unlikely(chunks64 > MAX_SMALL_CLEAR_DESCS || tls_small_descs.size() + uint32_t(chunks64) > MAX_SMALL_CLEAR_DESCS)) {
 				if (fallback_reason == nullptr) {
 					fallback_reason = "clear_max_small_descs";
 				}
@@ -9968,7 +9968,7 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 				cur += step;
 				rem -= step;
 			}
-		} else if (bda_bulk_clear_pipeline != VK_NULL_HANDLE) {
+		} else {
 			const uint64_t chunks64 = (c.size + BULK_CLEAR_CHUNK_BYTES - 1ull) / BULK_CLEAR_CHUNK_BYTES;
 			if (unlikely(chunks64 > MAX_BULK_CLEAR_DESCS || tls_bulk_descs.size() + uint32_t(chunks64) > MAX_BULK_CLEAR_DESCS)) {
 				if (fallback_reason == nullptr) {
@@ -9986,12 +9986,6 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 				cur += step;
 				rem -= step;
 			}
-		} else {
-			if (fallback_reason == nullptr) {
-				fallback_reason = "clear_exceeds_small_max_bytes";
-			}
-			fallback_bytes += c.size;
-			tls_fallback.push_back(c);
 		}
 	}
 
