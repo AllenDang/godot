@@ -122,6 +122,7 @@ class ProductionUseCell;
 namespace RendererSceneRenderImplementation {
 class RenderForwardMobile;
 class RenderForwardClustered;
+class RenderAngeUnified;
 } //namespace RendererSceneRenderImplementation
 class RenderingDevice : public RenderingDeviceCommons {
 #if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
@@ -165,6 +166,7 @@ private:
 	friend class RendererRD::NativeMaterialRecipeRoster;
 	friend class RendererSceneRenderImplementation::RenderForwardMobile;
 	friend class RendererSceneRenderImplementation::RenderForwardClustered;
+	friend class RendererSceneRenderImplementation::RenderAngeUnified;
 #ifdef TESTS_ENABLED
 	friend class TestExternalOutputAccess;
 	friend class TestIndexed144DeviceAccess;

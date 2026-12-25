@@ -37,6 +37,7 @@
 #include "servers/rendering/native_output_cull.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard_indexed144.h"
+#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
@@ -441,6 +442,7 @@ Error Registry::production_output_preparation_validate_locked(ProductionOutputPi
 	}
 	if (staged_return) {
 		using Backend = RendererRD::ExternalPacketPipelineRequest::Backend;
+		using RendererSceneRenderImplementation::RenderAngeUnified;
 		using RendererSceneRenderImplementation::RenderForwardClustered;
 		using RendererSceneRenderImplementation::RenderForwardMobile;
 		auto *compositor = RendererCompositorRD::get_singleton();
@@ -449,7 +451,8 @@ Error Registry::production_output_preparation_validate_locked(ProductionOutputPi
 		// The live compositor owns the scene selected after any backend fallback.
 		const bool backend_matches = scene &&
 				((backend == Backend::MOBILE && scene == RenderForwardMobile::get_singleton()) ||
-						(backend == Backend::CLUSTERED && scene == RenderForwardClustered::get_singleton()));
+						(backend == Backend::CLUSTERED && scene == RenderForwardClustered::get_singleton()) ||
+						(backend == Backend::ANGE_UNIFIED && scene == RenderAngeUnified::get_singleton()));
 		const auto &capture = action.preinput_camera_source;
 		const uint64_t seal_ordinal = action.output_plan.seal_action_ordinal;
 		if (!packet || slot.publication_closed || !slot.guard_resources_ready || !action.output_plan_prepared || !action.output_guard_complete ||

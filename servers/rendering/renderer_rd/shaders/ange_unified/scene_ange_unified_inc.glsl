@@ -609,8 +609,12 @@ const uint FWD_WATER_HIGH_TIER = 1u << 19;
 const uint FWD_WATER_WET = 1u << 20;
 const uint FWD_PUNCTUAL_SHADOWS = 1u << 21;
 const uint FWD_WATER_SHAFTS_PRECOMPUTED = 1u << 22;
-#ifndef UBERSHADER
-layout(constant_id = 4) const uint forward_view_features = 0x3FFF7Fu;
+#if !defined(UBERSHADER)
+layout(constant_id = 7) const uint forward_view_features = 0x3FFF7Fu;
+#elif defined(USE_INSTANCE192_OUTPUT) || defined(USE_INDEXED144_VERTEX_INPUT)
+// Keep external particle ubershaders lean so Metal/mobile compilers compile
+// rapidly without hitting MTLCompilerService complexity limits.
+const uint forward_view_features = FWD_NO_DEBUG_DISABLED | FWD_NATIVE_HEIGHT_FOG | FWD_AERIAL_PERSPECTIVE | FWD_SKY_CAPTURE_BLEND | FWD_SDSM_ACTIVE | FWD_PUNCTUAL_SHADOWS;
 #else
 const uint forward_view_features = 0x3FFF7Fu;
 #endif
@@ -711,6 +715,17 @@ layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {
 	vec4 data[];
 }
 transforms;
+
+#if defined(USE_INDEXED144_VERTEX_INPUT) && (defined(MOTION_VECTORS) || defined(MODE_RENDER_MOTION_VECTORS))
+#include "../indexed144_history_inc.glsl"
+#endif
+
+#ifdef USE_INSTANCE192_OUTPUT
+#include "../instance192_inc.glsl"
+#define MATERIAL_FRONT_FACING instance192_front_facing(gl_FrontFacing, instance192_interp.y)
+#else
+#define MATERIAL_FRONT_FACING gl_FrontFacing
+#endif
 #endif
 
 // 10+10-bit octahedral unit normal packing/unpacking (0.09 deg angular precision).

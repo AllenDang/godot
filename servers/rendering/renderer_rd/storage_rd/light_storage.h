@@ -206,6 +206,7 @@ private:
 	RID spot_light_buffer;
 	RID area_light_buffer;
 
+public:
 	struct ParticleOmniLightEntry {
 		Vector3 world_position;
 		float radius = 0.0f;
@@ -214,6 +215,8 @@ private:
 		bool is_gpu_topk = false;
 		uint32_t count = 1;
 	};
+
+private:
 	static uint32_t _select_top_k_intersecting_particle_lights(
 			const LocalVector<ParticleOmniLightEntry> &p_lights,
 			const AABB &p_world_aabb,
@@ -1344,8 +1347,10 @@ public:
 	/* PARTICLE OMNI & SPOT LIGHTS */
 
 	uint32_t get_frame_particle_omni_light_count() const { return frame_particle_omni_lights.size(); }
+	const LocalVector<ParticleOmniLightEntry> &get_frame_particle_omni_lights() const { return frame_particle_omni_lights; }
 	uint32_t count_intersecting_particle_omni_lights(const AABB &p_world_aabb, uint32_t *r_out_indices = nullptr, uint32_t p_max_indices = 8) const;
 	uint32_t get_frame_particle_spot_light_count() const { return frame_particle_spot_lights.size(); }
+	const LocalVector<ParticleOmniLightEntry> &get_frame_particle_spot_lights() const { return frame_particle_spot_lights; }
 	uint32_t count_intersecting_particle_spot_lights(const AABB &p_world_aabb, uint32_t *r_out_indices = nullptr, uint32_t p_max_indices = 8) const;
 };
 

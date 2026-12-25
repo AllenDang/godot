@@ -40,6 +40,7 @@ class Registry;
 namespace RendererSceneRenderImplementation {
 class RenderForwardMobile;
 class RenderForwardClustered;
+class RenderAngeUnified;
 } //namespace RendererSceneRenderImplementation
 
 namespace RendererRD {
@@ -50,12 +51,14 @@ class NativeMaterialRecipeRoster {
 	friend class ::GDExtensionDeviceExit::Registry;
 	friend class RendererSceneRenderImplementation::RenderForwardMobile;
 	friend class RendererSceneRenderImplementation::RenderForwardClustered;
+	friend class RendererSceneRenderImplementation::RenderAngeUnified;
 #ifdef TESTS_ENABLED
 	friend class TestMaterialStorageNativeHoldAccess;
 #endif
 	using RD = RenderingDevice;
 	enum class Backend { MOBILE,
-		CLUSTERED };
+		CLUSTERED,
+		ANGE_UNIFIED };
 	enum class Role { PIPELINE,
 		VERTEX_ARRAY,
 		SCENE,

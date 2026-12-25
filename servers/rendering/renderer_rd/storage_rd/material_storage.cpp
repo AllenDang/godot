@@ -35,6 +35,7 @@
 #include "core/io/resource_loader.h"
 #include "core/math/projection.h"
 #include "core/templates/local_vector.h"
+#include "servers/rendering/renderer_rd/ange_unified/scene_shader_ange_unified.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
 #include "servers/rendering/renderer_rd/shader_rd.h"
@@ -3412,6 +3413,11 @@ RSE::CullMode RendererRD::MaterialStorage::material_get_cull_mode(RID p_material
 		if (sd_mobile) {
 			return (RSE::CullMode)sd_mobile->cull_mode;
 		}
+
+		RendererSceneRenderImplementation::SceneShaderAngeUnified::ShaderData *sd_ange = dynamic_cast<RendererSceneRenderImplementation::SceneShaderAngeUnified::ShaderData *>(material->shader->data);
+		if (sd_ange) {
+			return (RSE::CullMode)sd_ange->cull_mode;
+		}
 	}
 	return RSE::CULL_MODE_DISABLED;
 }
@@ -3896,7 +3902,7 @@ Error NativeMaterialRecipeRoster::_join_bindings(Backend backend, const Vector<R
 			if (set == 1 && reflected.binding == 0) {
 				replacement = &fixed.scene;
 			}
-			if (set == 1 && reflected.binding == (backend == Backend::MOBILE ? 1u : 2u)) {
+			if (set == 1 && reflected.binding == ((backend == Backend::MOBILE || backend == Backend::ANGE_UNIFIED) ? 1u : 2u)) {
 				replacement = &fixed.instance;
 				role = Role::INSTANCE;
 				owned_kind = RD::NativeProspectiveSymbol::FUTURE_STORAGE_BUFFER;

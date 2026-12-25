@@ -31,6 +31,7 @@
 #include "render_ange_unified.h"
 
 #include "core/config/project_settings.h"
+#include "core/extension/gdextension_scene_late_depth.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/ange_unified/water_absorption_lut.h"
 #include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
@@ -43,6 +44,7 @@
 #include "servers/rendering/renderer_rd/height_capture_checked_sink.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_collision_scene_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_device.h"
@@ -94,37 +96,60 @@ void RenderAngeUnified::ForwardIDStorageUnified::map_forward_id(RendererRD::Forw
 void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceSurfaceDataCache *p_surface, RenderElementInfo &r_info, uint64_t p_current_frame, bool p_gbuffer_only) {
 	const GeometryInstanceAngeUnified *p_instance = p_surface->owner;
 	const bool filter_lights = !p_surface->shader->uses_custom_light && !p_surface->shader->uses_shadow_to_opacity;
-	auto pack_ids = [&](RendererRD::ForwardIDType p_type, const RendererRD::ForwardID *p_ids, uint32_t p_count, uint32_t *r_out, RSE::LightType p_light_type = RSE::LIGHT_DIRECTIONAL) {
-		if (p_count == 0) {
-			r_out[0] = 0xFFFFFFFFu;
-			r_out[1] = 0xFFFFFFFFu;
-			return SceneShaderAngeUnified::SHADER_COUNT_NONE;
-		}
+	const RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+	const RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
+
+	auto pack_ids = [&](RendererRD::ForwardIDType p_type, const RendererRD::ForwardID *p_ids, uint32_t p_count, uint32_t *r_out, uint32_t &r_idx, RSE::LightType p_light_type = RSE::LIGHT_DIRECTIONAL) {
 		uint32_t packed[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
 		uint32_t idx = 0;
-		const bool local = p_type != RendererRD::FORWARD_ID_TYPE_DECAL;
-		const uint64_t pass = local ? forward_id_storage_unified->light_pass : p_current_frame;
-		const ForwardIDStorageUnified::ForwardIDAllocator &alloc = forward_id_storage_unified->forward_id_allocators[p_type];
-		for (uint32_t i = 0; i < p_count && idx < 8; i++) {
-			RendererRD::ForwardID fid = p_ids[i];
-			if (alloc.last_pass[fid] == pass) {
-				uint32_t mapped = alloc.map[fid];
-				if (mapped < 0xFFu && !(local && filter_lights && RendererRD::LightStorage::get_singleton()->is_local_light_zero_emission(p_light_type, mapped))) {
-					uint32_t ofs = idx < 4 ? 0 : 1;
-					uint32_t shift = (idx & 0x3) << 3;
-					packed[ofs] = (packed[ofs] & ~(0xFFu << shift)) | (mapped << shift);
-					idx++;
+		if (p_count > 0) {
+			const bool local = p_type != RendererRD::FORWARD_ID_TYPE_DECAL;
+			const uint64_t pass = local ? forward_id_storage_unified->light_pass : p_current_frame;
+			const ForwardIDStorageUnified::ForwardIDAllocator &alloc = forward_id_storage_unified->forward_id_allocators[p_type];
+			for (uint32_t i = 0; i < p_count && idx < 8; i++) {
+				RendererRD::ForwardID fid = p_ids[i];
+				if (alloc.last_pass[fid] == pass) {
+					uint32_t mapped = alloc.map[fid];
+					if (mapped < 0xFFu && !(local && filter_lights && light_storage->is_local_light_zero_emission(p_light_type, mapped))) {
+						uint32_t ofs = idx < 4 ? 0 : 1;
+						uint32_t shift = (idx & 0x3) << 3;
+						packed[ofs] = (packed[ofs] & ~(0xFFu << shift)) | (mapped << shift);
+						idx++;
+					}
 				}
 			}
 		}
 		r_out[0] = packed[0];
 		r_out[1] = packed[1];
-		return SceneShaderAngeUnified::shader_count_for(idx);
+		r_idx = idx;
 	};
 
-	pack_ids(RendererRD::FORWARD_ID_TYPE_DECAL, p_instance->decals, p_instance->decals_count, p_instance_data->decals);
-	if (p_gbuffer_only || (p_instance->omni_light_count | p_instance->spot_light_count | p_instance->area_light_count | p_instance->reflection_probe_count) == 0u) {
-		// G-buffer only evaluates decals. Forward draws with no pairs also fill directly.
+	// [B-220-A1]: Particle surfaces never receive projected decals.
+	const bool allow_decals = !(p_instance->data && p_instance->data->base_type == RSE::INSTANCE_PARTICLES);
+	uint32_t decal_idx = 0;
+	if (allow_decals) {
+		pack_ids(RendererRD::FORWARD_ID_TYPE_DECAL, p_instance->decals, p_instance->decals_count, p_instance_data->decals, decal_idx);
+		if (decal_idx < uint32_t(MAX_RDL_CULL) && texture_storage) {
+			uint32_t p_decals[MAX_RDL_CULL] = {};
+			const uint32_t p_count = texture_storage->count_intersecting_particle_decals(p_instance->transformed_aabb, p_decals, uint32_t(MAX_RDL_CULL) - decal_idx);
+			for (uint32_t pi = 0; pi < p_count && decal_idx < uint32_t(MAX_RDL_CULL); pi++) {
+				if (p_decals[pi] < 0xFFu) {
+					uint32_t ofs = decal_idx < 4 ? 0 : 1;
+					uint32_t shift = (decal_idx & 0x3) << 3;
+					p_instance_data->decals[ofs] = (p_instance_data->decals[ofs] & ~(0xFFu << shift)) | (p_decals[pi] << shift);
+					decal_idx++;
+				}
+			}
+		}
+	} else {
+		p_instance_data->decals[0] = 0xFFFFFFFFu;
+		p_instance_data->decals[1] = 0xFFFFFFFFu;
+	}
+	r_info.has_decals = decal_idx > 0 ? 1u : 0u;
+
+	const bool has_particle_lights = light_storage &&
+			(light_storage->get_frame_particle_omni_light_count() > 0 || light_storage->get_frame_particle_spot_light_count() > 0);
+	if (p_gbuffer_only || (!has_particle_lights && (p_instance->omni_light_count | p_instance->spot_light_count | p_instance->area_light_count | p_instance->reflection_probe_count) == 0u)) {
 		p_instance_data->omni_lights[0] = 0xFFFFFFFFu;
 		p_instance_data->omni_lights[1] = 0xFFFFFFFFu;
 		p_instance_data->spot_lights[0] = 0xFFFFFFFFu;
@@ -136,9 +161,41 @@ void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::Instance
 		return;
 	}
 
-	r_info.omni_lights = pack_ids(RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT, p_instance->omni_lights, p_instance->omni_light_count, p_instance_data->omni_lights, RSE::LIGHT_OMNI);
-	r_info.spot_lights = pack_ids(RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT, p_instance->spot_lights, p_instance->spot_light_count, p_instance_data->spot_lights, RSE::LIGHT_SPOT);
-	r_info.area_lights = pack_ids(RendererRD::FORWARD_ID_TYPE_AREA_LIGHT, p_instance->area_lights, p_instance->area_light_count, p_instance_data->area_lights, RSE::LIGHT_AREA);
+	uint32_t omni_idx = 0;
+	pack_ids(RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT, p_instance->omni_lights, p_instance->omni_light_count, p_instance_data->omni_lights, omni_idx, RSE::LIGHT_OMNI);
+	if (omni_idx < uint32_t(MAX_RDL_CULL) && light_storage && light_storage->get_frame_particle_omni_light_count() > 0) {
+		uint32_t p_omni[MAX_RDL_CULL] = {};
+		const uint32_t p_count = light_storage->count_intersecting_particle_omni_lights(p_instance->transformed_aabb, p_omni, uint32_t(MAX_RDL_CULL) - omni_idx);
+		for (uint32_t pi = 0; pi < p_count && omni_idx < uint32_t(MAX_RDL_CULL); pi++) {
+			if (p_omni[pi] < 0xFFu) {
+				uint32_t ofs = omni_idx < 4 ? 0 : 1;
+				uint32_t shift = (omni_idx & 0x3) << 3;
+				p_instance_data->omni_lights[ofs] = (p_instance_data->omni_lights[ofs] & ~(0xFFu << shift)) | (p_omni[pi] << shift);
+				omni_idx++;
+			}
+		}
+	}
+	r_info.omni_lights = SceneShaderAngeUnified::shader_count_for(omni_idx);
+
+	uint32_t spot_idx = 0;
+	pack_ids(RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT, p_instance->spot_lights, p_instance->spot_light_count, p_instance_data->spot_lights, spot_idx, RSE::LIGHT_SPOT);
+	if (spot_idx < uint32_t(MAX_RDL_CULL) && light_storage && light_storage->get_frame_particle_spot_light_count() > 0) {
+		uint32_t p_spot[MAX_RDL_CULL] = {};
+		const uint32_t p_count = light_storage->count_intersecting_particle_spot_lights(p_instance->transformed_aabb, p_spot, uint32_t(MAX_RDL_CULL) - spot_idx);
+		for (uint32_t pi = 0; pi < p_count && spot_idx < uint32_t(MAX_RDL_CULL); pi++) {
+			if (p_spot[pi] < 0xFFu) {
+				uint32_t ofs = spot_idx < 4 ? 0 : 1;
+				uint32_t shift = (spot_idx & 0x3) << 3;
+				p_instance_data->spot_lights[ofs] = (p_instance_data->spot_lights[ofs] & ~(0xFFu << shift)) | (p_spot[pi] << shift);
+				spot_idx++;
+			}
+		}
+	}
+	r_info.spot_lights = SceneShaderAngeUnified::shader_count_for(spot_idx);
+
+	uint32_t area_idx = 0;
+	pack_ids(RendererRD::FORWARD_ID_TYPE_AREA_LIGHT, p_instance->area_lights, p_instance->area_light_count, p_instance_data->area_lights, area_idx, RSE::LIGHT_AREA);
+	r_info.area_lights = SceneShaderAngeUnified::shader_count_for(area_idx);
 
 	uint32_t rprobes[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
 	if (p_instance->reflection_probe_count > 0) {
@@ -469,6 +526,86 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		}
 	}
 
+	// Inject GPU particle omni & spot lights into ZBinLightGrid so deferred tile lighting shades them.
+	// Spatial clusters for `is_gpu_topk` lights share `(buffer_index, count)`, so deduplicate per unique
+	// `(type_code, buf_idx)` and merge their union bounding sphere before pushing into `scratch_zbin_entries`.
+	uint32_t particle_omni_min_idx = UINT32_MAX;
+	uint32_t particle_spot_min_idx = UINT32_MAX;
+	{
+		const float z_near = p_render_data->scene_data->z_near;
+		const float z_far = p_render_data->scene_data->z_far;
+		const float min_depth = MIN(0.01f, z_near);
+		struct MergedParticleLight {
+			uint32_t buf_idx = 0u;
+			Vector3 world_pos;
+			float radius = 0.0f;
+		};
+		auto inject_particle_lights = [&](const LocalVector<RendererRD::LightStorage::ParticleOmniLightEntry> &p_entries, uint32_t p_type_code, uint32_t &r_min_idx) {
+			if (p_entries.is_empty()) {
+				return;
+			}
+			LocalVector<MergedParticleLight> merged;
+			HashMap<uint32_t, uint32_t> slot_by_buf_idx;
+			for (uint32_t i = 0; i < p_entries.size(); ++i) {
+				const auto &pe = p_entries[i];
+				if (pe.count == 0u || pe.radius <= 0.0f) {
+					continue;
+				}
+				r_min_idx = MIN(r_min_idx, pe.buffer_index);
+				const float rad = MAX(0.05f, pe.radius);
+				for (uint32_t k = 0; k < pe.count; ++k) {
+					const uint32_t buf_idx = pe.buffer_index + k;
+					uint32_t *existing_slot = slot_by_buf_idx.getptr(buf_idx);
+					if (existing_slot) {
+						MergedParticleLight &m = merged[*existing_slot];
+						const Vector3 delta = pe.world_position - m.world_pos;
+						const float dist = delta.length();
+						if (dist + rad <= m.radius) {
+							// New sphere is contained in existing sphere.
+						} else if (dist + m.radius <= rad) {
+							m.world_pos = pe.world_position;
+							m.radius = rad;
+						} else if (dist > CMP_EPSILON) {
+							const float new_radius = 0.5f * (dist + m.radius + rad);
+							m.world_pos = m.world_pos + delta * ((new_radius - m.radius) / dist);
+							m.radius = new_radius;
+						} else {
+							m.radius = MAX(m.radius, rad);
+						}
+					} else {
+						slot_by_buf_idx.insert(buf_idx, merged.size());
+						merged.push_back({ buf_idx, pe.world_position, rad });
+					}
+				}
+			}
+			for (uint32_t i = 0; i < merged.size(); ++i) {
+				const MergedParticleLight &m = merged[i];
+				const Vector3 vpos = view_inv_xform.xform(m.world_pos);
+				const float rad = MAX(0.05f, m.radius);
+				const float vz = -vpos.z;
+				const float min_vz = MAX(min_depth, vz - rad);
+				const float max_vz = vz + rad;
+				if (max_vz < z_near || min_vz > z_far) {
+					continue;
+				}
+				ZBinLightGrid::LightEntry ze;
+				ze.packed_type_and_index = (p_type_code << 30u) | (m.buf_idx & 0x3FFFFFFFu);
+				ze.cull_mask = 0xFFFFFFFFu;
+				ze.view_pos = vpos;
+				ze.radius = rad;
+				ze.min_view_z = min_vz;
+				ze.max_view_z = max_vz;
+				ze.contributes = (p_has_water || all_gbuf_receivers_or != 0u);
+				ze.volumetric = false;
+				scratch_zbin_entries.push_back(ze);
+				lights.types |= 1u << p_type_code;
+				lights.visible_types |= 1u << p_type_code;
+			}
+		};
+		inject_particle_lights(light_storage->get_frame_particle_omni_lights(), 0u, particle_omni_min_idx);
+		inject_particle_lights(light_storage->get_frame_particle_spot_lights(), 1u, particle_spot_min_idx);
+	}
+
 	// Match RenderSceneDataRD's framebuffer Y flip and clip-space TAA jitter.
 	const uint32_t grid_views = p_render_data->scene_data->view_count;
 	Projection grid_projections[RendererSceneRender::MAX_RENDER_VIEWS];
@@ -515,7 +652,15 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	for (uint32_t slot = 0; slot < active_ubo_cpu.capsule_and_zbin_counts[3]; slot++) {
 		const uint32_t packed = zbin_light_grid.get_packed_light(slot);
 		const uint32_t type = packed >> 30u;
-		const auto &data = local_light(type, packed & 0x3fffffffu);
+		const uint32_t idx = packed & 0x3fffffffu;
+		if ((type == 0u && idx >= particle_omni_min_idx) || (type == 1u && idx >= particle_spot_min_idx)) {
+			// GPU-written particle lights have no CPU LightData entry; enable their tile lighting loop.
+			if (all_gbuf_receivers_or != 0u) {
+				lights.tile_types |= 1u << type;
+			}
+			continue;
+		}
+		const auto &data = local_light(type, idx);
 		lights.has_negative_light |= data.color[0] < 0.0f || data.color[1] < 0.0f || data.color[2] < 0.0f;
 		const bool shadow = data.shadow_opacity > 0.001f;
 		const bool textured = data.projector_rect[0] != 0.0f || data.projector_rect[1] != 0.0f ||
@@ -1099,11 +1244,44 @@ static void dispatch_air_jobs(const HalfResAirJob (&jobs)[3]) {
 }
 
 void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
+	struct ActiveRenderDataReset {
+		const RenderDataRD *&slot;
+		~ActiveRenderDataReset() { slot = nullptr; }
+	} active_render_data_reset{ active_render_data };
+
+	LocalVector<GeometryInstanceSurfaceDataCache *> generated_surfaces;
+	struct GeneratedSurfaceReturn {
+		RenderAngeUnified &renderer;
+		LocalVector<GeometryInstanceSurfaceDataCache *> &surfaces;
+		~GeneratedSurfaceReturn() {
+			if (!surfaces.is_empty()) {
+				renderer.render_list[RENDER_LIST_OPAQUE].clear();
+				renderer.render_list[RENDER_LIST_CUSTOM_FORWARD].clear();
+				renderer.render_list[RENDER_LIST_ALPHA].clear();
+				renderer.render_list[RENDER_LIST_ALPHA_AFTER_DOF].clear();
+			}
+			for (auto *surface : surfaces) {
+				const Error returned = RendererRD::ParticlesStorage::get_singleton()->particles_external_surface_release(surface->external_surface);
+				CRASH_COND(returned != OK);
+				renderer.geometry_instance_surface_alloc.free(surface);
+			}
+		}
+	} generated_surface_return{ *this, generated_surfaces };
+
 	_ensure_3d_resources();
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	ERR_FAIL_NULL(p_render_data);
+	if (!RenderDataRD::admission_succeeded(p_render_data->admit_camera_status())) {
+		ERR_PRINT("External render packet has no admitted camera source.");
+		return;
+	}
+	if (p_render_data->packet_identity.external && !p_render_data->previous_camera_source_admitted()) {
+		ERR_PRINT("External render packet has no admitted previous camera source.");
+		p_render_data->retire_packet();
+		return;
+	}
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND(rb.is_null());
 
@@ -1389,7 +1567,33 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 
 	// Fill lists: RENDER_LIST_OPAQUE (Subpass 0 G-Buffer), RENDER_LIST_CUSTOM_FORWARD (Subpass 2), RENDER_LIST_ALPHA (Subpass 2)
-	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, is_reflection_probe || use_msaa ? PASS_MODE_COLOR : PASS_MODE_GBUFFER, false, prepare_deferred_fog);
+	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, is_reflection_probe || use_msaa ? PASS_MODE_COLOR : PASS_MODE_GBUFFER, false, prepare_deferred_fog, &generated_surfaces);
+	if (!is_reflection_probe && rb.is_valid()) {
+		RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton();
+		RendererRD::ParticlesCollisionSceneRD *collision_scene = ps ? ps->get_collision_scene_rd() : nullptr;
+		const RID scene_viewport = _resolve_scene_viewport(p_render_data);
+		const bool has_late_transparent_depth_phase = GDExtensionDeviceExit::has_active_late_transparent_depth_phase(RD::get_singleton(), scene_viewport);
+		if (has_late_transparent_depth_phase ||
+				(collision_scene && collision_scene->has_pending_depth_snapshot_request(scene_viewport, frame))) {
+			scene_state.used_depth_texture = true;
+		}
+		if (ps && p_render_data->instances && has_late_transparent_depth_phase) {
+			bool ext_screen_tex = false;
+			bool ext_depth_tex = false;
+			for (uint32_t i = 0; i < p_render_data->instances->size() && (!ext_screen_tex || !ext_depth_tex); ++i) {
+				const GeometryInstanceAngeUnified *uinst = static_cast<const GeometryInstanceAngeUnified *>((*p_render_data->instances)[i]);
+				if (uinst && uinst->surface_caches == nullptr && uinst->data && uinst->data->base_type == RSE::INSTANCE_PARTICLES) {
+					ps->particles_external_query_owner_framebuffer_reads(uinst->data->base, ext_screen_tex, ext_depth_tex);
+				}
+			}
+			if (ext_screen_tex) {
+				scene_state.used_screen_texture = true;
+			}
+			if (ext_depth_tex) {
+				scene_state.used_depth_texture = true;
+			}
+		}
+	}
 	render_list[RENDER_LIST_OPAQUE].sort_gbuffer_solid_first();
 	render_list[RENDER_LIST_CUSTOM_FORWARD].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
@@ -1823,7 +2027,28 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			!separate_transparents && !has_after_dof_alpha && !flora_desktop_compute && !global_surface_data.depth_texture_used &&
 			!p_render_data->compositor.is_valid() && !RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 	bool velocity_cleared_by_flora_subpass = false;
-	const bool has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
+	bool has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
+	const bool prepare_external_color = !is_reflection_probe && p_render_data->scene_data->view_count == 1 && p_render_data->get_native_camera_source().is_valid();
+	auto prepare_external_list = [&](RenderListType p_list, PassMode p_mode, RD::FramebufferFormatID p_fmt, uint32_t p_subpass, bool p_defer_fog, bool p_write_reactive, uint32_t p_start = 0u) {
+		if (!prepare_external_color || !render_list[p_list].has_external_surfaces) {
+			return;
+		}
+		const uint32_t total = render_list[p_list].elements.size();
+		if (p_start >= total) {
+			return;
+		}
+		RenderListParameters prep_params(render_list[p_list].elements.ptr() + p_start, render_list[p_list].element_info.ptr() + p_start, total - p_start, reverse_cull, p_mode, RID(), base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, p_start, !is_reflection_probe);
+		prep_params.defer_opaque_fog = p_defer_fog;
+		prep_params.write_reactive = p_write_reactive;
+		prep_params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
+		prep_params.forward_features = base_forward_features;
+		prep_params.framebuffer_format = p_fmt;
+		prep_params.subpass = p_subpass;
+		if (_select_native_pass(p_mode, prep_params.view_count, p_defer_fog, p_fmt, p_subpass, prep_params.native_pass, p_write_reactive)) {
+			prep_params.external_prepared_render_data = p_render_data;
+			_prepare_external_color(prep_params);
+		}
+	};
 
 	RenderPassUsetKey main_rp_base_key;
 	_build_base_render_pass_uset_key(main_rp_base_key, scene_shader.default_shader_rd, RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, true, 0u, false);
@@ -1888,6 +2113,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
 			params.framebuffer_format = p_format;
 			params.subpass = p_subpass;
+			if (prepare_external_color && _select_native_pass(params.pass_mode, params.view_count, false, p_format, p_subpass, params.native_pass, params.write_reactive)) {
+				params.external_prepared_render_data = p_render_data;
+			}
 			params.water_zbin = is_reflection_probe ? nullptr : &tile_lights;
 			params.fused_format = fused_format;
 			params.fused_subpass = fused_subpass;
@@ -1991,8 +2219,24 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			clears.write[1] = Color(0, 0, 0, 0);
 			clear_flags |= RD::DRAW_CLEAR_COLOR_1;
 		}
-		RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, clear_flags, clears, 0.0f, 0, p_render_data->render_region);
 		RD::FramebufferFormatID fb_fmt = RD::get_singleton()->framebuffer_get_format(fb);
+		if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
+			last_external_opaque_fb_format = fb_fmt;
+			last_external_opaque_subpass = 0u;
+			last_external_opaque_defer_fog = defer_fog;
+			if (!separate_transparents) {
+				last_external_transparent_fb_format = fb_fmt;
+				last_external_transparent_subpass = defer_fog ? 1u : 0u;
+			}
+		}
+		if (prepare_external_color) {
+			prepare_external_list(RENDER_LIST_OPAQUE, PASS_MODE_COLOR, fb_fmt, 0u, defer_fog, false);
+			prepare_external_list(RENDER_LIST_CUSTOM_FORWARD, PASS_MODE_COLOR, fb_fmt, 0u, defer_fog, false);
+			if (!separate_transparents && has_alpha) {
+				prepare_external_list(RENDER_LIST_ALPHA, PASS_MODE_COLOR_TRANSPARENT, fb_fmt, defer_fog ? 1u : 0u, false, false, water_count);
+			}
+		}
+		RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, clear_flags, clears, 0.0f, 0, p_render_data->render_region);
 
 		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 			RID rp_set = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_OPAQUE, true);
@@ -2002,6 +2246,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			params.forward_features = base_forward_features;
 			params.framebuffer_format = fb_fmt;
 			params.subpass = 0;
+			if (prepare_external_color && _select_native_pass(params.pass_mode, params.view_count, defer_fog, fb_fmt, 0u, params.native_pass)) {
+				params.external_prepared_render_data = p_render_data;
+			}
 			_render_list(dl, fb_fmt, &params, 0, params.element_count);
 		}
 		if (render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size() > 0) {
@@ -2012,6 +2259,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			params.forward_features = base_forward_features;
 			params.framebuffer_format = fb_fmt;
 			params.subpass = 0;
+			if (prepare_external_color && _select_native_pass(params.pass_mode, params.view_count, defer_fog, fb_fmt, 0u, params.native_pass)) {
+				params.external_prepared_render_data = p_render_data;
+			}
 			_render_list(dl, fb_fmt, &params, 0, params.element_count);
 		}
 		if (defer_fog) {
@@ -2021,9 +2271,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			sky.draw_sky(dl, rb, p_render_data->environment, fb, time, inverse_luminance_multiplier, sky_brightness_multiplier, draw_sky_fog_only ? &flat_background : nullptr);
 		}
 		if (!separate_transparents) {
-			draw_transparents(dl, fb_fmt, 0);
+			draw_transparents(dl, fb_fmt, defer_fog ? 1u : 0u);
 		}
 		RD::get_singleton()->draw_list_end();
+		if (!separate_transparents) {
+			dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+		}
 	} else {
 		// Primary Unified On-Chip Multi-Subpass Pipeline (with native 5-subpass FloraTileVis fusion when active):
 
@@ -2049,8 +2302,30 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (!active_deferred_fog) {
 			fog_subpass_mode = TILE_FOG_SUBPASS_NONE;
 		}
-		RID main_fb = rb_data->get_main_multipass_fb(tile_target, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity, fused_water_layout, fog_subpass_mode);
+		uint32_t mp_forward_subpass = 0u;
+		RID main_fb = rb_data->get_main_multipass_fb(tile_target, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity, fused_water_layout, fog_subpass_mode, &mp_forward_subpass);
 		RD::FramebufferFormatID main_fb_fmt = RD::get_singleton()->framebuffer_get_format(main_fb);
+		if (!flora_desktop_compute) {
+			if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
+				if (!defer_fog) {
+					last_external_opaque_fb_format = main_fb_fmt;
+					last_external_opaque_subpass = mp_forward_subpass;
+					last_external_opaque_defer_fog = false;
+				}
+				if (!separate_transparents) {
+					last_external_transparent_fb_format = main_fb_fmt;
+					last_external_transparent_subpass = mp_forward_subpass;
+				}
+			}
+			if (prepare_external_color) {
+				if (!defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
+					prepare_external_list(RENDER_LIST_CUSTOM_FORWARD, PASS_MODE_COLOR, main_fb_fmt, mp_forward_subpass, false, false);
+				}
+				if (!separate_transparents && has_alpha) {
+					prepare_external_list(RENDER_LIST_ALPHA, PASS_MODE_COLOR_TRANSPARENT, main_fb_fmt, mp_forward_subpass, false, false, water_count);
+				}
+			}
+		}
 
 		if (hw_depth_input && copy_canvas && !is_multiview) {
 			// The canvas copy shader has one output and cannot bind the G-buffer pipeline format.
@@ -2613,6 +2888,25 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if ((!defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) || draw_sky || draw_sky_fog_only || (!separate_transparents && has_alpha)) {
 				RID post_fb = rb_data->get_single_forward_fb(false);
 				RD::FramebufferFormatID post_fmt = RD::get_singleton()->framebuffer_get_format(post_fb);
+				if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
+					if (!defer_fog) {
+						last_external_opaque_fb_format = post_fmt;
+						last_external_opaque_subpass = 0u;
+						last_external_opaque_defer_fog = false;
+					}
+					if (!separate_transparents) {
+						last_external_transparent_fb_format = post_fmt;
+						last_external_transparent_subpass = 0u;
+					}
+				}
+				if (prepare_external_color) {
+					if (!defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
+						prepare_external_list(RENDER_LIST_CUSTOM_FORWARD, PASS_MODE_COLOR, post_fmt, 0u, false, false);
+					}
+					if (!separate_transparents && has_alpha) {
+						prepare_external_list(RENDER_LIST_ALPHA, PASS_MODE_COLOR_TRANSPARENT, post_fmt, 0u, false, false, water_count);
+					}
+				}
 				const bool time_post_water = measure_water && !inline_water_timing && !separate_transparents;
 				if (time_post_water) {
 					water_timestamp(SNAME("> Water containing pass"));
@@ -2624,6 +2918,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					params.forward_features = base_forward_features;
 					params.framebuffer_format = post_fmt;
 					params.subpass = 0;
+					if (prepare_external_color && _select_native_pass(params.pass_mode, params.view_count, false, post_fmt, 0u, params.native_pass)) {
+						params.external_prepared_render_data = p_render_data;
+					}
 					_render_list(pdl, post_fmt, &params, 0, params.element_count);
 				}
 				if (draw_sky || draw_sky_fog_only) {
@@ -2638,6 +2935,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				}
 			} else if (!separate_transparents) {
 				draw_transparents(0, 0, 0);
+			}
+			if (!separate_transparents) {
+				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
 			}
 		} else {
 			if (use_flora_tile_vis && !coverage_resolve) {
@@ -2658,6 +2958,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				params.forward_features = base_forward_features;
 				params.framebuffer_format = main_fb_fmt;
 				params.subpass = forward_subpass;
+				if (prepare_external_color && _select_native_pass(params.pass_mode, params.view_count, false, main_fb_fmt, forward_subpass, params.native_pass)) {
+					params.external_prepared_render_data = p_render_data;
+				}
 				_render_list(draw_list, main_fb_fmt, &params, 0, params.element_count);
 			}
 
@@ -2672,6 +2975,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				_post_process_subpass(rb_data->tile_color, main_fb, p_render_data);
 			}
 			RD::get_singleton()->draw_list_end();
+			if (!separate_transparents) {
+				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+			}
 			if (profile) {
 				RD::get_singleton()->capture_timestamp(String(pass_profile) + "/end");
 			}
@@ -2698,6 +3004,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		} else {
 			RID fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(rb->get_view_count(), rb->get_internal_texture(), rb->get_depth_texture(), mask);
 			RD::FramebufferFormatID fmt = RD::get_singleton()->framebuffer_get_format(fb);
+			if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
+				last_external_opaque_fb_format = fmt;
+				last_external_opaque_subpass = 0u;
+				last_external_opaque_defer_fog = true;
+			}
+			if (prepare_external_color) {
+				prepare_external_list(RENDER_LIST_CUSTOM_FORWARD, PASS_MODE_COLOR, fmt, 0u, true, false);
+			}
 			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_CLEAR_COLOR_1 | stencil_flags, Vector<Color>({ Color(), Color(1.0f, 0.0f, 0.0f, 1.0f) }), 0, 0, p_render_data->render_region);
 			RID set = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_CUSTOM_FORWARD, true);
 			RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
@@ -2705,6 +3019,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			params.allow_reflection_probes = quality.local_reflections;
 			params.forward_features = base_forward_features;
 			params.framebuffer_format = fmt;
+			if (prepare_external_color && _select_native_pass(params.pass_mode, params.view_count, true, fmt, 0u, params.native_pass)) {
+				params.external_prepared_render_data = p_render_data;
+			}
 			_render_list(dl, fmt, &params, 0, params.element_count);
 			RD::get_singleton()->draw_list_end();
 		}
@@ -2846,6 +3163,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		copy_effects->copy_to_fb_rect(rb->get_depth_texture(), FramebufferCacheRD::get_singleton()->get_cache(water_depth_snapshot),
 				Rect2i(Point2i(), screen_size), false, false, false, false, RID(), false, false, false, false, Rect2(), 1.f, false);
 	}
+	if (separate_transparents) {
+		dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+		_append_late_generated_alpha_surfaces(p_render_data, generated_surfaces);
+		has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
+	}
 	if (water_pyramid) {
 		auto *rd = RD::get_singleton();
 		rd->draw_command_begin_label("Water opaque pyramid");
@@ -2982,8 +3304,19 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				}
 			}
 			RID fb = using_engine_taau ? RendererRD::MobileTAAU::reactive_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(resolve_depth);
-			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, (using_engine_taau ? RD::DRAW_CLEAR_COLOR_1 : RD::DRAW_DEFAULT_ALL) | stencil_flags, using_engine_taau ? Vector<Color>({ Color(), Color(0, 0, 0, 0) }) : Vector<Color>(), 1.0f, 0, p_render_data->render_region);
 			RD::FramebufferFormatID fb_fmt = RD::get_singleton()->framebuffer_get_format(fb);
+			if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
+				if (using_engine_taau) {
+					last_external_reactive_fb_format = fb_fmt;
+				} else {
+					last_external_transparent_fb_format = fb_fmt;
+					last_external_transparent_subpass = 0u;
+				}
+			}
+			if (prepare_external_color && has_alpha) {
+				prepare_external_list(RENDER_LIST_ALPHA, PASS_MODE_COLOR_TRANSPARENT, fb_fmt, 0u, false, using_engine_taau, water_count);
+			}
+			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, (using_engine_taau ? RD::DRAW_CLEAR_COLOR_1 : RD::DRAW_DEFAULT_ALL) | stencil_flags, using_engine_taau ? Vector<Color>({ Color(), Color(0, 0, 0, 0) }) : Vector<Color>(), 1.0f, 0, p_render_data->render_region);
 			if (using_engine_taau && scene_state.has_reactive_opaque) {
 				auto draw_reactive_opaque = [&](RenderListType p_list) {
 					if (render_list[p_list].elements.is_empty()) {
@@ -3048,6 +3381,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		RD::get_singleton()->draw_command_begin_label("Separate Translucency (After-DoF)");
 		RID sep_fb = RendererRD::SeparateTranslucency::framebuffer(rb, use_msaa, resolve_depth);
 		RD::FramebufferFormatID sep_fmt = RD::get_singleton()->framebuffer_get_format(sep_fb);
+		if (prepare_external_color) {
+			prepare_external_list(RENDER_LIST_ALPHA_AFTER_DOF, PASS_MODE_SEPARATE_TRANSLUCENCY, sep_fmt, 0u, false, false);
+		}
 		Vector<Color> sep_clears = { Color(0.0f, 0.0f, 0.0f, 0.0f), Color(1.0f, 1.0f, 1.0f, 1.0f) };
 		RD::DrawListID sep_dl = RD::get_singleton()->draw_list_begin(sep_fb, RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_COLOR_1 | stencil_flags, sep_clears, 0.0f, 0, p_render_data->render_region);
 		RID rp_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA_AFTER_DOF, p_render_data, is_multiview, radiance_texture, samplers, true);
@@ -3055,6 +3391,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		params.allow_reflection_probes = quality.local_reflections;
 		params.forward_features = base_forward_features;
 		params.framebuffer_format = sep_fmt;
+		if (prepare_external_color && _select_native_pass(params.pass_mode, params.view_count, false, sep_fmt, 0u, params.native_pass)) {
+			params.external_prepared_render_data = p_render_data;
+		}
 		_render_list(sep_dl, sep_fmt, &params, 0, params.element_count);
 		RD::get_singleton()->draw_list_end();
 		// Keep the full clear for standalone composition and other attachment readers.
@@ -3110,6 +3449,18 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 								mv_flags.set_flag(RD::DRAW_IGNORE_STENCIL);
 							}
 							auto fmt = RD::get_singleton()->framebuffer_get_format(mv_fb);
+							if (prepare_external_color) {
+								if (scene_state.has_dynamic_opaque_motion) {
+									prepare_external_list(RENDER_LIST_OPAQUE, PASS_MODE_MOTION_VECTORS, fmt, 0u, false, false);
+									if ((motion_blur_active || defer_fog || using_engine_taau) && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
+										prepare_external_list(RENDER_LIST_CUSTOM_FORWARD, PASS_MODE_MOTION_VECTORS, fmt, 0u, false, false);
+									}
+								}
+								if (scene_state.has_moving_alpha_motion || scene_state.has_static_alpha_motion) {
+									prepare_external_list(RENDER_LIST_ALPHA, PASS_MODE_MOTION_VECTORS, fmt, 0u, false, false);
+									prepare_external_list(RENDER_LIST_ALPHA_AFTER_DOF, PASS_MODE_MOTION_VECTORS, fmt, 0u, false, false);
+								}
+							}
 							auto list = RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
 							auto draw_motion = [&](RenderListType p_list, bool p_alpha_only = false) {
 								RenderList &surfaces = render_list[p_list];
@@ -3121,6 +3472,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 								params.dynamic_motion_only = !p_alpha_only;
 								params.alpha_motion_only = p_alpha_only;
 								params.framebuffer_format = fmt;
+								if (prepare_external_color && _select_native_pass(PASS_MODE_MOTION_VECTORS, params.view_count, false, fmt, 0u, params.native_pass)) {
+									params.external_prepared_render_data = p_render_data;
+								}
 								_render_list(list, fmt, &params, 0, params.element_count);
 							};
 							if (scene_state.has_dynamic_opaque_motion) {
@@ -3730,6 +4084,13 @@ RenderAngeUnified::~RenderAngeUnified() {
 	}
 	if (ltc.lut2_texture.is_valid()) {
 		RS::get_singleton()->free_rid(ltc.lut2_texture);
+	}
+	warmed_external_pipelines.clear();
+	if (native_qualification_zero_storage_buffer.is_valid()) {
+		rd->free_rid(native_qualification_zero_storage_buffer);
+	}
+	if (native_qualification_zero_uniform_buffer.is_valid()) {
+		rd->free_rid(native_qualification_zero_uniform_buffer);
 	}
 
 	scene_state.uniform_buffers.uninit();
