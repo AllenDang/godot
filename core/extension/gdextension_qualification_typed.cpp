@@ -973,6 +973,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_resource_retire_release
 		--qualification_cleanup_serial_reservations;
 		c->cleanup_serial_reserved = false;
 	}
+	if (c->kind == 1) {
+		static_cast<QualificationBridge::Texture *>(c)->upload.segments.reset();
+	}
 	b->acknowledge_child_locked(c);
 	--b->children;
 	--records[b->library].private_refs;

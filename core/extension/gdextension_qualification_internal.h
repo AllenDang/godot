@@ -251,6 +251,7 @@ struct QualificationTicket {
 	RDG::RecordHandle capture, body;
 	uint32_t frame_refs = 0, readback_copies_joined = 0, accepted_rt_refs = 0;
 	uint32_t live_ticket_index = UINT32_MAX;
+	uint32_t ticket_slot = UINT32_MAX;
 	bool prepared = false, recorded = false, recording = false, queued = false, acknowledged = false, queue_ref_credit = false, unacknowledged_tracked = false;
 	std::atomic<bool> admission_closed{ false };
 	bool stop_requested = false, continuation_pending = false;
@@ -815,6 +816,7 @@ struct Registry::QualificationBridge {
 	};
 	HashMap<uint64_t, uint32_t> ticket_slot_by_serial;
 	HashMap<TicketOriginKey, uint32_t, TicketOriginKeyHasher> ticket_slot_by_origin;
+	HashMap<TicketOriginKey, uint8_t, TicketOriginKeyHasher> acknowledged_ticket_origins;
 	LocalVector<uint32_t> ticket_free_slots;
 	uint32_t ticket_next_fresh_slot = 0;
 
@@ -908,6 +910,7 @@ struct Registry::QualificationBridge {
 			ticket_next_fresh_slot = p_slot + 1;
 		}
 		tickets[p_slot] = p_ticket;
+		p_ticket->ticket_slot = p_slot;
 		p_ticket->live_ticket_index = live_tickets.size();
 		live_tickets.push_back(p_ticket);
 		if (p_ticket->serial) {
@@ -959,6 +962,20 @@ struct Registry::QualificationBridge {
 				ticket_free_slots.push_back(p_slot);
 			}
 		}
+		p_ticket->ticket_slot = UINT32_MAX;
+	}
+	void record_acknowledged_ticket_origin_locked(const QualificationTicket *p_ticket) {
+		if (!p_ticket) {
+			return;
+		}
+		const TicketOriginKey key = ticket_origin_key(p_ticket);
+		if (key.record_generation || key.request_nonce) {
+			acknowledged_ticket_origins.insert(key, 1);
+		}
+	}
+	bool has_acknowledged_ticket_origin_locked(bool p_system_scalar, uint64_t p_record_generation, uint64_t p_request_nonce) const {
+		const TicketOriginKey key{ p_record_generation, p_request_nonce, p_system_scalar };
+		return acknowledged_ticket_origins.has(key);
 	}
 	void acknowledge_ticket_locked(QualificationTicket *p_ticket) {
 		acknowledge_child_locked(p_ticket);

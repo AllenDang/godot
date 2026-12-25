@@ -119,6 +119,9 @@ GDExtensionDeviceSessionResultV1 Registry::system_scalar_record(GDExtensionQuali
 		if (q->library_generation != records[bridge->library].snapshot.library_generation) {
 			return scalar_result(ERR_INVALID_DATA, 16);
 		}
+		if (bridge->has_acknowledged_ticket_origin_locked(true, q->record_generation, q->request_nonce)) {
+			return scalar_result(ERR_DOES_NOT_EXIST, 17);
+		}
 		if (auto *old = bridge->find_ticket_by_origin_locked(true, q->record_generation, q->request_nonce)) {
 			if (old->acknowledged) {
 				return scalar_result(ERR_DOES_NOT_EXIST, 17);
