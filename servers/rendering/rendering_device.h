@@ -183,6 +183,7 @@ private:
 	friend class TestVertexArrayRangeAccess;
 	friend class TestExternalOutputPrefixAccess;
 	friend class TestQualificationAckAccess;
+	friend class TestParticleP0DeviceAccess;
 	friend class TestQualificationStagingAccess;
 	friend class TestQualificationTicketAccess;
 	friend class TestRecordSourceAccess;
@@ -246,6 +247,7 @@ private:
 #endif
 	uint32_t test_buffer_update_fault_hits = 0;
 	uint32_t test_compute_dispatch_count = 0;
+	uint32_t test_ensure_recording_ready_calls = 0;
 #endif
 	void _finalize_on_rendering_server_thread();
 
@@ -2108,6 +2110,11 @@ private:
 	void _production_disposal_returned(GDExtensionDeviceExit::ProductionDisposalUse *&);
 	Error _native_disposal_preflight() const;
 	RID _storage_buffer_create_internal(uint32_t p_bytes, Span<uint8_t> p_data, BitField<StorageBufferUsage> p_usage, BitField<BufferCreationBits> p_creation_bits, const NativeDisposalWitness *p_native_disposal);
+	RID _vertex_buffer_create_internal(uint32_t p_size_bytes, Span<uint8_t> p_data, BitField<BufferCreationBits> p_creation_bits, const NativeDisposalWitness *p_native_disposal);
+	RID _index_buffer_create_internal(uint32_t p_index_count, IndexBufferFormat p_format, Span<uint8_t> p_data, bool p_use_restart_indices, BitField<BufferCreationBits> p_creation_bits, const NativeDisposalWitness *p_native_disposal);
+#ifdef TESTS_ENABLED
+	Error _test_native_immutable_visit_related_locked(RID p_rid, NativeClosureMode p_mode, Vector<RID> &r_visited);
+#endif
 	// Disposal observations only: neither content holds nor recording/completion authority.
 	Error _native_disposal_sampler_create(const SamplerState &p_state, RID &r_rid, NativeDisposalWitness &r_witness);
 	Error _native_disposal_depth_texture_create(uint32_t p_width, uint32_t p_height, RID &r_rid, NativeDisposalWitness &r_witness);

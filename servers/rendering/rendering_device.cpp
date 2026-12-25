@@ -2161,6 +2161,9 @@ Error RenderingDevice::_prepare_synchronous_readback() {
 }
 
 Error RenderingDevice::_ensure_recording_ready() {
+#ifdef TESTS_ENABLED
+	++test_ensure_recording_ready_calls;
+#endif
 	const Error initial_error = _recording_error();
 	if (initial_error == OK) {
 		return OK;
@@ -5780,7 +5783,12 @@ bool RenderingDevice::sampler_is_format_supported_for_filter(DataFormat p_format
 /***********************/
 
 RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p_data, BitField<BufferCreationBits> p_creation_bits) {
-	ERR_FAIL_COND_V_MSG(_ensure_recording_ready() != OK, RID(), "Resource recording is suspended during frame fence recovery or readback callbacks.");
+	return _vertex_buffer_create_internal(p_size_bytes, p_data, p_creation_bits, nullptr);
+}
+
+RID RenderingDevice::_vertex_buffer_create_internal(uint32_t p_size_bytes, Span<uint8_t> p_data, BitField<BufferCreationBits> p_creation_bits, const NativeDisposalWitness *p_native_disposal) {
+	const Error rec_err = p_native_disposal ? _recording_error() : _ensure_recording_ready();
+	ERR_FAIL_COND_V_MSG(rec_err != OK, RID(), "Resource recording is suspended during frame fence recovery or readback callbacks.");
 	ERR_FAIL_COND_V(p_data.size() && (uint32_t)p_data.size() != p_size_bytes, RID());
 
 	Buffer buffer;
@@ -5802,15 +5810,42 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 		buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
 
-	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	RID reserved_vertex;
+	if (p_native_disposal) {
+		ERR_FAIL_COND_V(!p_data.is_empty() || p_native_disposal->cell.is_null(), RID());
+		const uint64_t backing_serial = p_native_disposal->cell->serial ? p_native_disposal->cell->serial : _reserve_backing_serial();
+		ERR_FAIL_COND_V_MSG(backing_serial == 0, RID(), "Vertex backing serial space exhausted.");
+		reserved_vertex = vertex_buffer_owner.allocate_rid();
+		ERR_FAIL_COND_V(reserved_vertex.is_null(), RID());
+		buffer.backing_serial = backing_serial;
+		buffer.draw_tracker = RDG::resource_tracker_create();
+		buffer.native_disposal = *p_native_disposal;
+		buffer.native_disposal_rid = reserved_vertex.get_id();
+		p_native_disposal->cell->rid = reserved_vertex.get_id();
+		p_native_disposal->cell->serial = backing_serial;
+	}
+
+	buffer.alloc_type = p_native_disposal ? RDD::MEMORY_ALLOCATION_TYPE_GPU : _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
 
 	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
-	ERR_FAIL_COND_V(!buffer.driver_id, RID());
+	if (!buffer.driver_id) {
+		if (reserved_vertex.is_valid()) {
+			RDG::resource_tracker_free(buffer.draw_tracker);
+			vertex_buffer_owner.initialize_rid(reserved_vertex, Buffer());
+			vertex_buffer_owner.free(reserved_vertex);
+		}
+		ERR_FAIL_V(RID());
+	}
 
 	// Vertex buffers are assumed to be immutable unless they don't have initial data or they've been marked for storage explicitly.
-	if (p_data.is_empty() || p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT) || p_creation_bits.has_flag(BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT)) {
+	if (!buffer.draw_tracker && (p_data.is_empty() || p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT) || p_creation_bits.has_flag(BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT))) {
 		buffer.draw_tracker = RDG::resource_tracker_create();
+	}
+	if (buffer.draw_tracker) {
 		buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
+	}
+	if (p_native_disposal) {
+		p_native_disposal->cell->backing = buffer.driver_id.id;
 	}
 
 	if (p_data.size()) {
@@ -5828,14 +5863,19 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 	_THREAD_SAFE_UNLOCK_
 
 #if defined(TESTS_ENABLED) && (defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED) || defined(MODULE_PARTICLES_RUNTIME_TESTS_ENABLED))
-	RID id = vertex_buffer_owner.allocate_rid();
+	RID id = reserved_vertex.is_valid() ? reserved_vertex : vertex_buffer_owner.allocate_rid();
 	buffer.capture_test_allocation_serial = capture_test_allocation_registry.allocate(buffer.driver_id.id, id.get_id());
 	if (buffer.capture_test_allocation_serial == 0) {
 		capture_test_coverage_failed.store(true);
 	}
 	vertex_buffer_owner.initialize_rid(id, buffer);
 #else
-	RID id = vertex_buffer_owner.make_rid(buffer);
+	RID id = reserved_vertex;
+	if (id.is_valid()) {
+		vertex_buffer_owner.initialize_rid(id, buffer);
+	} else {
+		id = vertex_buffer_owner.make_rid(buffer);
+	}
 #endif
 #if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
 	RenderCaptureTestHooks::observe_buffer_allocation(id.get_id(), uint64_t(get_instance_id()), buffer.driver_id.id, buffer.capture_test_allocation_serial);
@@ -6183,7 +6223,12 @@ uint64_t RenderingDevice::_generated_indexed144_backing_serial(RID p_rid, const 
 }
 
 RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferFormat p_format, Span<uint8_t> p_data, bool p_use_restart_indices, BitField<BufferCreationBits> p_creation_bits) {
-	ERR_FAIL_COND_V_MSG(_ensure_recording_ready() != OK, RID(), "Resource recording is suspended during frame fence recovery or readback callbacks.");
+	return _index_buffer_create_internal(p_index_count, p_format, p_data, p_use_restart_indices, p_creation_bits, nullptr);
+}
+
+RID RenderingDevice::_index_buffer_create_internal(uint32_t p_index_count, IndexBufferFormat p_format, Span<uint8_t> p_data, bool p_use_restart_indices, BitField<BufferCreationBits> p_creation_bits, const NativeDisposalWitness *p_native_disposal) {
+	const Error rec_err = p_native_disposal ? _recording_error() : _ensure_recording_ready();
+	ERR_FAIL_COND_V_MSG(rec_err != OK, RID(), "Resource recording is suspended during frame fence recovery or readback callbacks.");
 	ERR_FAIL_COND_V(p_index_count == 0, RID());
 
 	IndexBuffer index_buffer;
@@ -6234,15 +6279,42 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 		index_buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
 
-	index_buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	RID reserved_index;
+	if (p_native_disposal) {
+		ERR_FAIL_COND_V(!p_data.is_empty() || p_native_disposal->cell.is_null(), RID());
+		const uint64_t backing_serial = p_native_disposal->cell->serial ? p_native_disposal->cell->serial : _reserve_backing_serial();
+		ERR_FAIL_COND_V_MSG(backing_serial == 0, RID(), "Index backing serial space exhausted.");
+		reserved_index = index_buffer_owner.allocate_rid();
+		ERR_FAIL_COND_V(reserved_index.is_null(), RID());
+		index_buffer.backing_serial = backing_serial;
+		index_buffer.draw_tracker = RDG::resource_tracker_create();
+		index_buffer.native_disposal = *p_native_disposal;
+		index_buffer.native_disposal_rid = reserved_index.get_id();
+		p_native_disposal->cell->rid = reserved_index.get_id();
+		p_native_disposal->cell->serial = backing_serial;
+	}
+
+	index_buffer.alloc_type = p_native_disposal ? RDD::MEMORY_ALLOCATION_TYPE_GPU : _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
 
 	index_buffer.driver_id = driver->buffer_create(index_buffer.size, index_buffer.usage, index_buffer.alloc_type, frames_drawn);
-	ERR_FAIL_COND_V(!index_buffer.driver_id, RID());
+	if (!index_buffer.driver_id) {
+		if (reserved_index.is_valid()) {
+			RDG::resource_tracker_free(index_buffer.draw_tracker);
+			index_buffer_owner.initialize_rid(reserved_index, IndexBuffer());
+			index_buffer_owner.free(reserved_index);
+		}
+		ERR_FAIL_V(RID());
+	}
 
 	// Index buffers are assumed to be immutable unless they don't have initial data.
-	if (p_data.is_empty()) {
+	if (!index_buffer.draw_tracker && p_data.is_empty()) {
 		index_buffer.draw_tracker = RDG::resource_tracker_create();
+	}
+	if (index_buffer.draw_tracker) {
 		index_buffer.draw_tracker->buffer_driver_id = index_buffer.driver_id;
+	}
+	if (p_native_disposal) {
+		p_native_disposal->cell->backing = index_buffer.driver_id.id;
 	}
 
 	if (p_data.size()) {
@@ -6259,14 +6331,19 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	_THREAD_SAFE_UNLOCK_
 
 #if defined(TESTS_ENABLED) && (defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED) || defined(MODULE_PARTICLES_RUNTIME_TESTS_ENABLED))
-	RID id = index_buffer_owner.allocate_rid();
+	RID id = reserved_index.is_valid() ? reserved_index : index_buffer_owner.allocate_rid();
 	index_buffer.capture_test_allocation_serial = capture_test_allocation_registry.allocate(index_buffer.driver_id.id, id.get_id());
 	if (index_buffer.capture_test_allocation_serial == 0) {
 		capture_test_coverage_failed.store(true);
 	}
 	index_buffer_owner.initialize_rid(id, index_buffer);
 #else
-	RID id = index_buffer_owner.make_rid(index_buffer);
+	RID id = reserved_index;
+	if (id.is_valid()) {
+		index_buffer_owner.initialize_rid(id, index_buffer);
+	} else {
+		id = index_buffer_owner.make_rid(index_buffer);
+	}
 #endif
 #ifdef DEV_ENABLED
 	set_resource_name(id, "RID:" + itos(id.get_id()));

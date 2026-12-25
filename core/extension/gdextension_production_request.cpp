@@ -3625,9 +3625,25 @@ Error Registry::production_output_predecessor_return_after_reads_locked(Producti
 	usage.controls = 1;
 	++usage.passes;
 	++usage.receipts;
-	const Error returned = production_output_view_return_locked(predecessor->output_predecessor_view);
+	Ref<RefCounted> released_camera;
+	const Error returned = production_output_view_return_locked(predecessor->output_predecessor_view, released_camera);
 	if (returned == OK) {
 		++request.revision;
+	}
+	if (released_camera.is_valid()) {
+		const uint64_t request_serial = request.serial;
+		ProductionAttachment *const attachment = request.attachment;
+		const uint64_t control_serial = request.control.serial;
+		++request.capture_inflight;
+		unlock_mutex_for_call();
+		rd._thread_safe_.unlock();
+		released_camera.unref();
+		rd._thread_safe_.lock();
+		relock_mutex_after_call();
+		CRASH_COND(request.serial != request_serial || request.attachment != attachment ||
+				!request.capture_inflight || request.control.serial != control_serial ||
+				request.control.state != ProductionControlState::EXECUTING);
+		--request.capture_inflight;
 	}
 	return returned;
 }
@@ -6167,8 +6183,16 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 			}
 			++usage->passes;
 			++usage->receipts;
-			const Error returned = production_output_view_return_locked(view);
+			Ref<RefCounted> released_camera;
+			const Error returned = production_output_view_return_locked(view, released_camera);
 			rd->_thread_safe_.unlock();
+			if (released_camera.is_valid()) {
+				++r->capture_inflight;
+				unlock_mutex_for_call();
+				released_camera.unref();
+				relock_mutex_after_call();
+				--r->capture_inflight;
+			}
 			return result(returned == OK ? ERR_BUSY : returned, 16); // Exactly one original source return.
 		}
 	}
@@ -7585,8 +7609,18 @@ void Registry::production_control_execute_locked(ProductionRequest &request, Ren
 				} else if (!rd->_thread_safe_.try_lock()) {
 					cell.output.result = result(ERR_BUSY);
 				} else {
-					RdUnlock unlock{ rd->_thread_safe_ };
-					cell.output.result = result(output_consumed_service_locked(request, *rd));
+					Ref<RefCounted> released_camera;
+					{
+						RdUnlock unlock{ rd->_thread_safe_ };
+						cell.output.result = result(output_consumed_service_locked(request, *rd, released_camera));
+					}
+					if (released_camera.is_valid()) {
+						++request.capture_inflight;
+						unlock_mutex_for_call();
+						released_camera.unref();
+						relock_mutex_after_call();
+						--request.capture_inflight;
+					}
 				}
 				break;
 			}

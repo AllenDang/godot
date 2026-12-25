@@ -109,6 +109,7 @@ private:
 	friend class TestParticlesTrailAccess;
 	friend class TestParticlesReadbackAccess;
 	friend class TestParticlesProcessRetryAccess;
+	friend class TestParticleP0OwnerAccess;
 #endif
 	friend class ::GDExtensionDeviceExit::Registry;
 	friend class ::RenderingDevice;

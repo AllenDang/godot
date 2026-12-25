@@ -57,6 +57,7 @@
 
 #include "modules/modules_enabled.gen.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -4497,7 +4498,14 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 		const RendererRD::ExternalPipelinePreparation *preparation = nullptr;
 		// The original row retains preparation errors and partial custody. Only
 		// the in-list resolver can accept a complete ready row for this key.
-		(void)external_pipeline_prepare_for_view(surface, view, item.request, preparation, true);
+		const Error prep_err = external_pipeline_prepare_for_view(surface, view, item.request, preparation, true);
+		if (prep_err != OK) {
+			static std::atomic<uint64_t> external_prep_err_count{ 0 };
+			const uint64_t count = external_prep_err_count.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (count <= 4 || (count & (count - 1)) == 0) {
+				WARN_PRINT(vformat("ForwardMobile: external_pipeline_prepare_for_view failed (err=%d, count=%d).", int(prep_err), int64_t(count)));
+			}
+		}
 		ERR_FAIL_COND(view.release_checked() != OK);
 	}
 	prepared_external_pre_draw_items.clear();

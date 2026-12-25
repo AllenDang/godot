@@ -289,7 +289,7 @@ Error ExternalOutputOwner::install_generation_root(GDExtensionDeviceExit::Produc
 	return error;
 }
 
-Error ExternalOutputOwner::select_slot(const ExternalOutputRequest &request, uint32_t &out_view, uint32_t &out_slot) const {
+Error ExternalOutputOwner::select_slot(const ExternalOutputRequest &request, uint32_t &out_view, uint32_t &out_slot) {
 	// Temporary passive observer: no admission, state, custody or reply changes.
 	auto trace_invalid = [&](const char *reason, uint32_t selected, uint32_t available) {
 		const NativeDrainDiagnostic::EnvironmentValue enabled_val("ANGE_TRACE_OUTPUT_SLOT_PREFLIGHT");
@@ -368,17 +368,26 @@ Error ExternalOutputOwner::select_slot(const ExternalOutputRequest &request, uin
 				return ERR_INVALID_PARAMETER;
 			}
 			if (views[view].epoch != request.view_epoch) {
-				// A lawful provider epoch transition is admitted only after all
-				// old per-view native/source/history obligations really returned.
-				// This preflight does not authenticate that provider transition.
-				if (views[view].history_slot != UINT32_MAX) {
-					return ERR_BUSY;
+				if (request.view_epoch < views[view].epoch) {
+					return ERR_INVALID_DATA;
 				}
+				// A lawful forward provider epoch transition initiates idempotent
+				// retirement of old SEALED_RECORDED / ADOPTED slots for this view
+				// (entering LeaseState::RETIRING without prematurely releasing
+				// active view_cells / read_cells / original_pin) so OBSERVE clears
+				// history_slot and drains custody safely before advancing epoch.
 				const uint32_t begin = view * config.max_inflight;
+				bool has_live_old = false;
 				for (uint32_t old = begin; old < begin + config.max_inflight; ++old) {
-					if ((slots[old].state != LeaseState::EMPTY && slots[old].state != LeaseState::RELEASED) || slots[old].storage || slots[old].surfaces || !slots[old].original_pin.is_empty()) {
-						return ERR_BUSY;
+					if (slots[old].state == LeaseState::SEALED_RECORDED || slots[old].state == LeaseState::ADOPTED) {
+						(void)cancel_slot(old);
 					}
+					if ((slots[old].state != LeaseState::EMPTY && slots[old].state != LeaseState::RELEASED) || slots[old].storage || slots[old].surfaces || !slots[old].original_pin.is_empty()) {
+						has_live_old = true;
+					}
+				}
+				if (views[view].history_slot != UINT32_MAX || has_live_old) {
+					return ERR_BUSY;
 				}
 			}
 
@@ -1283,7 +1292,8 @@ Error ExternalOutputOwner::cancel_slot(uint32_t p_slot) {
 	if (rd) {
 		rd->production_output_fast_refresh.remove_owner(this, p_slot);
 	}
-	if (rd) {
+	if (rd && rd->_thread_safe_.try_lock()) {
+		MutexScopeUnlock<Mutex> rd_unlock(rd->_thread_safe_);
 		cell.release_fast_refresh_resources(rd);
 		if (ParticlesStorage *storage = ParticlesStorage::get_singleton()) {
 			storage->flush_deferred_fast_refresh_guard_sets(rd, this, p_slot, false);
@@ -1483,9 +1493,17 @@ Error ExternalOutputOwner::acquire_camera_view(const ExternalSurfaceSelection &p
 		if (view_idx >= config.max_views || !views[view_idx].occupied || views[view_idx].closed) {
 			continue;
 		}
-		if (slot.request.common.generation != generation || views[view_idx].epoch != slot.request.view_epoch ||
+		if (slot.request.common.generation != generation ||
+				slot.request.common.current_camera_token.view_id != camera_token.view_id) {
+			continue;
+		}
+		if (views[view_idx].epoch != slot.request.view_epoch ||
 				slot.request.view_epoch != camera_token.view_epoch ||
-				slot.request.common.current_camera_token != camera_token) {
+				slot.request.common.current_camera_token.view_epoch != camera_token.view_epoch) {
+			epoch_mismatch_skip_count.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		if (slot.request.common.current_camera_token != camera_token) {
 			continue;
 		}
 		if (slot.request.common.has_actual_previous_camera && p_render_data.packet_identity.has_previous_camera_source() &&
@@ -1520,10 +1538,14 @@ Error ExternalOutputOwner::acquire_camera_view(const ExternalSurfaceSelection &p
 			if (view_idx >= config.max_views || !views[view_idx].occupied || views[view_idx].closed) {
 				continue;
 			}
-			if (slot.request.common.generation != generation || views[view_idx].epoch != slot.request.view_epoch ||
+			if (slot.request.common.generation != generation ||
+					slot.request.common.current_camera_token.view_id != camera_token.view_id) {
+				continue;
+			}
+			if (views[view_idx].epoch != slot.request.view_epoch ||
 					slot.request.view_epoch != camera_token.view_epoch ||
-					slot.request.common.current_camera_token.view_id != camera_token.view_id ||
 					slot.request.common.current_camera_token.view_epoch != camera_token.view_epoch) {
+				epoch_mismatch_skip_count.fetch_add(1, std::memory_order_relaxed);
 				continue;
 			}
 			if (!slot.original_registry || slot.original_pin.is_empty() ||

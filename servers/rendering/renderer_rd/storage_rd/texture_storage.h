@@ -41,6 +41,7 @@
 #include "servers/rendering/storage/utilities.h"
 
 #ifdef TESTS_ENABLED
+class TestParticleP0DeviceAccess;
 namespace RendererSceneRenderImplementation {
 class TestMobileNativePassSelection;
 } // namespace RendererSceneRenderImplementation
@@ -55,6 +56,7 @@ class ParticlesDecalBridgeRD;
 class TextureStorage : public RendererTextureStorage {
 #ifdef TESTS_ENABLED
 	friend class TestMaterialStorageNativeHoldAccess;
+	friend class ::TestParticleP0DeviceAccess;
 	friend class ::RendererSceneRenderImplementation::TestMobileNativePassSelection;
 	struct NativeHoldTestTag {};
 	explicit TextureStorage(NativeHoldTestTag);

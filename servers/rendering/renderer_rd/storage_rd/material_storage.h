@@ -54,6 +54,7 @@ class MaterialStorage : public RendererMaterialStorage {
 	friend class NativeMaterialRecipeRoster;
 #ifdef TESTS_ENABLED
 	friend class TestMaterialStorageNativeHoldAccess;
+	friend class ::TestParticleP0DeviceAccess;
 	struct NativeHoldTestTag {};
 	explicit MaterialStorage(NativeHoldTestTag);
 	bool native_hold_test_minimal = false;

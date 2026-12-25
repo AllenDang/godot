@@ -469,7 +469,38 @@ Error RenderingDevice::_native_immutable_resource_eligibility_locked(RID rid, ui
 
 template <typename Visitor>
 Error RenderingDevice::_native_immutable_visit_related_locked(RID rid, NativeClosureMode mode, Visitor &&visit) {
-	const auto *dependents = mode != NativeClosureMode::DEPENDENCIES ? dependency_map.getptr(rid) : nullptr;
+	// Engine-global fallback textures (default white/black/normal/etc.) and default samplers
+	// are process-lifetime singletons shared across every Material, CanvasItem, and render-pass
+	// UniformSet in the engine. They are still retained as held leaves via DEPENDENCIES, so
+	// MATERIAL_DISPOSAL must not fan out through their dependency_map into unrelated engine sets.
+	bool skip_singleton_dependents = false;
+	if (mode == NativeClosureMode::MATERIAL_DISPOSAL && this == RenderingDevice::get_singleton() && rid.is_valid()) {
+		if (auto *ts = RendererRD::TextureStorage::get_singleton()) {
+			for (int i = 0; i < RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_MAX; ++i) {
+				if (rid == ts->texture_rd_get_default(RendererRD::TextureStorage::DefaultRDTexture(i))) {
+					skip_singleton_dependents = true;
+					break;
+				}
+			}
+		}
+		if (!skip_singleton_dependents) {
+			if (auto *ms = RendererRD::MaterialStorage::get_singleton()) {
+				const auto &samplers = ms->samplers_rd_get_default();
+				for (const auto &filters : samplers.rids) {
+					for (RID sampler : filters) {
+						if (rid == sampler) {
+							skip_singleton_dependents = true;
+							break;
+						}
+					}
+					if (skip_singleton_dependents) {
+						break;
+					}
+				}
+			}
+		}
+	}
+	const auto *dependents = (mode != NativeClosureMode::DEPENDENCIES && !skip_singleton_dependents) ? dependency_map.getptr(rid) : nullptr;
 	const auto *dependencies = mode != NativeClosureMode::MATERIAL_DISPOSAL ? reverse_dependency_map.getptr(rid) : nullptr;
 	for (const auto *edges : { dependents, dependencies }) {
 		if (edges) {
@@ -497,6 +528,15 @@ Error RenderingDevice::_native_immutable_visit_related_locked(RID rid, NativeClo
 	}
 	return OK;
 }
+
+#ifdef TESTS_ENABLED
+Error RenderingDevice::_test_native_immutable_visit_related_locked(RID p_rid, NativeClosureMode p_mode, Vector<RID> &r_visited) {
+	return _native_immutable_visit_related_locked(p_rid, p_mode, [&](RID p_related) -> Error {
+		r_visited.push_back(p_related);
+		return OK;
+	});
+}
+#endif
 
 Error RenderingDevice::native_immutable_hold_acquire(const VectorView<RID> &roots, NativeImmutableHold &out, uint32_t limit) {
 	if (render_thread_id != Thread::get_caller_id()) {
@@ -2624,17 +2664,14 @@ Error RenderingDevice::_production_output_owned_indexed144_buffer_create(GDExten
 	physical.production_ordinal = ordinal;
 
 	registry.production_native_effect_enter_locked(*request);
-	const RID created = vertices ? vertex_buffer_create(bytes, {}, BUFFER_CREATION_AS_STORAGE_BIT) : index_buffer_create(bytes / sizeof(uint32_t), INDEX_BUFFER_FORMAT_UINT32, {}, false, BUFFER_CREATION_AS_STORAGE_BIT);
+	const RID created = vertices
+			? _vertex_buffer_create_internal(bytes, {}, BUFFER_CREATION_AS_STORAGE_BIT, &reserved)
+			: _index_buffer_create_internal(bytes / sizeof(uint32_t), INDEX_BUFFER_FORMAT_UINT32, {}, false, BUFFER_CREATION_AS_STORAGE_BIT, &reserved);
 	if (created.is_null()) {
 		return ERR_CANT_CREATE;
 	}
 	Buffer *buffer = _native_immutable_buffer(created);
-	CRASH_COND(!buffer || !buffer->draw_tracker || buffer->backing_serial || buffer->native_disposal.cell.is_valid());
-	physical.rid = created.get_id();
-	physical.backing = buffer->driver_id.id;
-	buffer->backing_serial = serial;
-	buffer->native_disposal_rid = created.get_id();
-	buffer->native_disposal = reserved;
+	CRASH_COND(!buffer || !buffer->draw_tracker || buffer->backing_serial != serial || buffer->native_disposal.cell != reserved.cell);
 	rid = created;
 	witness = reserved;
 	return _production_output_owned_bind_locked(*request, pin.serial, group, ordinal, witness);
