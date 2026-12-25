@@ -257,7 +257,8 @@ void RenderSceneBuffersRD::cleanup() {
 	set_taau_output(StringName());
 	taau_history_direct = false;
 
-	glow_used = blur_used = dof_used = back_color_used = false;
+	glow_used = blur_used = dof_used = back_color_used = back_depth_used = false;
+	back_depth_idle_frames = 0;
 
 #ifdef METAL_ENABLED
 	if (mfx_spatial_context) {
@@ -817,6 +818,16 @@ void RenderSceneBuffersRD::release_unused_raster_buffers() {
 	}
 	if (!back_color_used && has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR)) {
 		free_buffer(RB_TEX_BACK_COLOR);
+	}
+	if (back_depth_used) {
+		back_depth_used = false;
+		back_depth_idle_frames = 0;
+	} else if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
+		constexpr uint32_t kBackDepthIdleReleaseFrames = 120u;
+		if (++back_depth_idle_frames >= kBackDepthIdleReleaseFrames) {
+			free_buffer(RB_TEX_BACK_DEPTH);
+			back_depth_idle_frames = 0;
+		}
 	}
 	glow_used = blur_used = dof_used = back_color_used = false;
 }

@@ -259,6 +259,8 @@ void RenderForwardMobile::RenderBufferDataForwardMobile::free_data() {
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_MOBILE);
 	}
+	half_res_alpha_used_this_frame = false;
+	half_res_alpha_idle_frames = 0;
 }
 
 void RenderForwardMobile::RenderBufferDataForwardMobile::configure(RenderSceneBuffersRD *p_render_buffers) {
@@ -349,7 +351,33 @@ RID RenderForwardMobile::RenderBufferDataForwardMobile::ensure_half_res_alpha_fb
 	r_color_texture = color_tex;
 	r_depth_texture = depth_tex;
 	r_depth_fb = FramebufferCacheRD::get_singleton()->get_cache(depth_tex);
+	half_res_alpha_used_this_frame = true;
+	half_res_alpha_idle_frames = 0;
 	return FramebufferCacheRD::get_singleton()->get_cache(color_tex, depth_tex);
+}
+
+void RenderForwardMobile::RenderBufferDataForwardMobile::tick_half_res_alpha_idle() {
+	if (half_res_alpha_used_this_frame) {
+		half_res_alpha_used_this_frame = false;
+		half_res_alpha_idle_frames = 0;
+		return;
+	}
+	if (!render_buffers) {
+		return;
+	}
+	static const StringName kHalfColorName("half_res_alpha_color");
+	static const StringName kHalfDepthName("half_res_alpha_depth");
+	if (!render_buffers->has_texture(RB_SCOPE_MOBILE, kHalfColorName) &&
+			!render_buffers->has_texture(RB_SCOPE_MOBILE, kHalfDepthName)) {
+		half_res_alpha_idle_frames = 0;
+		return;
+	}
+	constexpr uint32_t kHalfResAlphaIdleReleaseFrames = 120u;
+	if (++half_res_alpha_idle_frames >= kHalfResAlphaIdleReleaseFrames) {
+		render_buffers->clear_texture(RB_SCOPE_MOBILE, kHalfColorName);
+		render_buffers->clear_texture(RB_SCOPE_MOBILE, kHalfDepthName);
+		half_res_alpha_idle_frames = 0;
+	}
 }
 
 RID RenderForwardMobile::RenderBufferDataForwardMobile::get_color_fbs(FramebufferConfigType p_config_type, bool p_resolve_depth) {
@@ -2259,14 +2287,13 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					}
 
 					bool depth_copied_this_frame = false;
-					if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
+					if (scene_state.used_depth_texture ||
+							(!is_reflection_probe && global_surface_data.depth_texture_used && !external_depth_texture_warmed)) {
 						_render_buffers_ensure_depth_texture(p_render_data);
-						if (scene_state.used_depth_texture || (!is_reflection_probe && !external_depth_texture_warmed)) {
-							external_depth_texture_warmed = true;
-							aerial_perspective.record_scene_depth_copy(false);
-							_render_buffers_copy_depth_texture(p_render_data, false);
-							depth_copied_this_frame = true;
-						}
+						external_depth_texture_warmed = true;
+						aerial_perspective.record_scene_depth_copy(false);
+						_render_buffers_copy_depth_texture(p_render_data, false);
+						depth_copied_this_frame = true;
 					}
 
 					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
@@ -2358,14 +2385,13 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						last_external_transparent_subpass = 0;
 					}
 					bool depth_copied_this_frame = false;
-					if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
+					if (scene_state.used_depth_texture ||
+							(!is_reflection_probe && global_surface_data.depth_texture_used && !external_depth_texture_warmed)) {
 						_render_buffers_ensure_depth_texture(p_render_data);
-						if (scene_state.used_depth_texture || (!is_reflection_probe && !external_depth_texture_warmed)) {
-							external_depth_texture_warmed = true;
-							aerial_perspective.record_scene_depth_copy(false);
-							_render_buffers_copy_depth_texture(p_render_data, false);
-							depth_copied_this_frame = true;
-						}
+						external_depth_texture_warmed = true;
+						aerial_perspective.record_scene_depth_copy(false);
+						_render_buffers_copy_depth_texture(p_render_data, false);
+						depth_copied_this_frame = true;
 					}
 					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
 					_append_late_generated_alpha_surfaces(p_render_data, generated_surfaces);
@@ -2556,16 +2582,14 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				}
 
 				bool depth_copied_this_frame = false;
-				if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
+				if (scene_state.used_depth_texture ||
+						(!is_reflection_probe && global_surface_data.depth_texture_used && !external_depth_texture_warmed)) {
 					_render_buffers_ensure_depth_texture(p_render_data);
-
-					if (scene_state.used_depth_texture || (!is_reflection_probe && !external_depth_texture_warmed)) {
-						external_depth_texture_warmed = true;
-						// Copy depth texture to backbuffer so we can read from it.
-						aerial_perspective.record_scene_depth_copy(use_msaa && !supports_depth_resolve);
-						_render_buffers_copy_depth_texture(p_render_data, use_msaa && !supports_depth_resolve); // Note, once fallback for has_depth_texture_override works, we also don't need to do our resolve here.
-						depth_copied_this_frame = true;
-					}
+					external_depth_texture_warmed = true;
+					// Copy depth texture to backbuffer so we can read from it.
+					aerial_perspective.record_scene_depth_copy(use_msaa && !supports_depth_resolve);
+					_render_buffers_copy_depth_texture(p_render_data, use_msaa && !supports_depth_resolve); // Note, once fallback for has_depth_texture_override works, we also don't need to do our resolve here.
+					depth_copied_this_frame = true;
 				}
 
 				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
@@ -2705,6 +2729,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	if (rb_data.is_valid()) {
 		texture_storage->render_target_set_use_ign(rb->get_render_target(), using_subpass_post_process);
 		_disable_clear_request(p_render_data);
+		if (!is_reflection_probe) {
+			rb_data->tick_half_res_alpha_idle();
+		}
 	}
 
 	_render_buffers_debug_draw(p_render_data);

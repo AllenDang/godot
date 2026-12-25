@@ -1592,6 +1592,9 @@ static bool _instance_affects_gi(const RendererSceneCull::Instance *p_instance, 
 	if (!((1u << type) & RSE::INSTANCE_GEOMETRY_MASK)) {
 		return type == RSE::INSTANCE_LIGHT || type == RSE::INSTANCE_REFLECTION_PROBE || type == RSE::INSTANCE_VOXEL_GI;
 	}
+	if (type == RSE::INSTANCE_PARTICLES && RSG::particles_storage->particles_is_external(p_instance->base)) {
+		return false;
+	}
 
 	if (p_instance->material_overlay.is_valid() && RSG::material_storage->material_affects_gi(p_instance->material_overlay)) {
 		return true;

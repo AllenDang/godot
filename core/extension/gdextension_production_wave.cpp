@@ -1917,15 +1917,17 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 	Lock lock(*this);
 	ProductionAttachment *attachment = nullptr;
 	CompiledProductionWave *wave = nullptr;
-	for (uint32_t i = 0; i < RECORD_CAPACITY; ++i) {
-		ProductionAttachment *cand = production_attachments[i];
-		if (!cand || !cand->resident_waves) {
-			continue;
-		}
-		if (CompiledProductionWave **found = cand->resident_waves->waves.getptr(p_input->wave.wave_serial)) {
-			attachment = cand;
-			wave = *found;
-			break;
+	if (const LocalVector<uint32_t> *active_slots = production_active_attachment_slots(*this)) {
+		for (uint32_t slot : *active_slots) {
+			ProductionAttachment *cand = production_attachments[slot];
+			if (!cand || !cand->resident_waves) {
+				continue;
+			}
+			if (CompiledProductionWave **found = cand->resident_waves->waves.getptr(p_input->wave.wave_serial)) {
+				attachment = cand;
+				wave = *found;
+				break;
+			}
 		}
 	}
 	if (!attachment || !wave) {
@@ -2816,15 +2818,17 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_poll_status_v1(
 	Lock lock(*this);
 	ProductionAttachment *owner_attachment = nullptr;
 	CompiledProductionWave *wave = nullptr;
-	for (uint32_t i = 0; i < RECORD_CAPACITY; ++i) {
-		ProductionAttachment *cand = production_attachments[i];
-		if (!cand || !cand->resident_waves) {
-			continue;
-		}
-		if (CompiledProductionWave **found = cand->resident_waves->waves.getptr(p_wave.wave_serial)) {
-			owner_attachment = cand;
-			wave = *found;
-			break;
+	if (const LocalVector<uint32_t> *active_slots = production_active_attachment_slots(*this)) {
+		for (uint32_t slot : *active_slots) {
+			ProductionAttachment *cand = production_attachments[slot];
+			if (!cand || !cand->resident_waves) {
+				continue;
+			}
+			if (CompiledProductionWave **found = cand->resident_waves->waves.getptr(p_wave.wave_serial)) {
+				owner_attachment = cand;
+				wave = *found;
+				break;
+			}
 		}
 	}
 	if (!wave) {
@@ -2886,15 +2890,17 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_destroy_v1(const Ange
 	Lock lock(*this);
 	ProductionAttachment *attachment = nullptr;
 	CompiledProductionWave *wave = nullptr;
-	for (uint32_t i = 0; i < RECORD_CAPACITY; ++i) {
-		ProductionAttachment *cand = production_attachments[i];
-		if (!cand || !cand->resident_waves) {
-			continue;
-		}
-		if (CompiledProductionWave **found = cand->resident_waves->waves.getptr(p_wave.wave_serial)) {
-			attachment = cand;
-			wave = *found;
-			break;
+	if (const LocalVector<uint32_t> *active_slots = production_active_attachment_slots(*this)) {
+		for (uint32_t slot : *active_slots) {
+			ProductionAttachment *cand = production_attachments[slot];
+			if (!cand || !cand->resident_waves) {
+				continue;
+			}
+			if (CompiledProductionWave **found = cand->resident_waves->waves.getptr(p_wave.wave_serial)) {
+				attachment = cand;
+				wave = *found;
+				break;
+			}
 		}
 	}
 	if (!attachment || !wave) {

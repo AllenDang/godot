@@ -488,10 +488,13 @@ private:
 		ParticlesCopyShaderRD copy_shader;
 		RID copy_shader_version;
 		PipelineDeferredRD copy_pipelines[MAX_USERDATAS + 1][COPY_MODE_MAX];
+		bool native_shaders_initialized = false;
 
 		LocalVector<float> pose_update_buffer;
 
 	} particles_shader;
+
+	void _ensure_native_particles_shaders();
 
 	SelfList<Particles>::List particle_update_list;
 

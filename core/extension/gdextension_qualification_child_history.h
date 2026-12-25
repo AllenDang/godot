@@ -36,8 +36,12 @@
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 
+#include <cstdint>
 #include <cstring>
 #include <type_traits>
+#if (defined(__APPLE__) || defined(__linux__))
+#include <sys/mman.h>
+#endif
 
 namespace GDExtensionDeviceExit {
 // Exact immutable origins belonging to the original bridge child table. The
@@ -55,8 +59,9 @@ public:
 
 private:
 	static_assert(Capacity > 0 && Capacity <= SIZE_MAX / sizeof(Entry));
-	static_assert(std::is_trivially_copyable_v<Origin> && std::is_trivially_destructible_v<Origin>);
+	static_assert(std::is_trivially_copyable_v<Origin> && std::is_trivially_destructible_v<Origin> && std::is_trivially_default_constructible_v<Origin>);
 	Entry *entries = nullptr;
+	bool entries_mmap = false;
 	uint32_t occupied = 0;
 	uint32_t retired = 0;
 	uint32_t next_fresh = 0;
@@ -154,7 +159,16 @@ public:
 	QualificationChildHistory &operator=(const QualificationChildHistory &) = delete;
 	~QualificationChildHistory() {
 		if (entries) {
+#if (defined(__APPLE__) || defined(__linux__)) && (defined(MAP_ANONYMOUS) || defined(MAP_ANON))
+			if (entries_mmap) {
+				::munmap(entries, size_t(allocation_payload_bytes()));
+				entries = nullptr;
+				entries_mmap = false;
+				return;
+			}
+#endif
 			Memory::free_static(entries, false);
+			entries = nullptr;
 		}
 	}
 	uint32_t used_count() const { return occupied; }
@@ -167,7 +181,12 @@ public:
 #endif
 				;
 	}
-	uint64_t allocated_bytes() const { return entries ? allocation_request_bytes() : 0; }
+	uint64_t allocated_bytes() const {
+		if (!entries) {
+			return 0;
+		}
+		return entries_mmap ? allocation_payload_bytes() : allocation_request_bytes();
+	}
 	// This pre-effect preparation may allocate the one fixed arena. begin() is
 	// committed under the same Registry lock before the first native call.
 	// prepare() is non-destructive so callers that abort before begin() do not
@@ -178,12 +197,35 @@ public:
 			return ERR_PARAMETER_RANGE_ERROR;
 		}
 		if (!entries) {
-			entries = static_cast<Entry *>(Memory::alloc_static(allocation_payload_bytes(), false));
-			if (!entries) {
-				return ERR_OUT_OF_MEMORY;
-			}
-			for (uint32_t i = 0; i < Capacity; ++i) {
-				memnew_placement(entries + i, Entry);
+			const size_t payload_bytes = size_t(allocation_payload_bytes());
+#if (defined(__APPLE__) || defined(__linux__)) && (defined(MAP_ANONYMOUS) || defined(MAP_ANON))
+			if (payload_bytes >= 65536u && alignof(Entry) <= 4096u) {
+				// Demand-paged anonymous zero memory: Entry is trivially copyable/destructible
+				// and zero-initializable, so untouched capacity incurs zero dirty RSS.
+#ifdef MAP_ANONYMOUS
+				constexpr int kMapAnonFlag = MAP_ANONYMOUS;
+#else
+				constexpr int kMapAnonFlag = MAP_ANON;
+#endif
+				void *mapped = ::mmap(nullptr, payload_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | kMapAnonFlag, -1, 0);
+				if (mapped == MAP_FAILED) {
+					return ERR_OUT_OF_MEMORY;
+				}
+				if ((reinterpret_cast<uintptr_t>(mapped) % alignof(Entry)) != 0u) {
+					::munmap(mapped, payload_bytes);
+					return ERR_OUT_OF_MEMORY;
+				}
+				entries = static_cast<Entry *>(mapped);
+				entries_mmap = true;
+			} else
+#endif
+			{
+				entries = static_cast<Entry *>(Memory::alloc_static(payload_bytes, false));
+				if (!entries) {
+					return ERR_OUT_OF_MEMORY;
+				}
+				std::memset(entries, 0, payload_bytes);
+				entries_mmap = false;
 			}
 		}
 		if (!free_slots.is_empty()) {

@@ -68,7 +68,10 @@ ParticlesStorage::ParticlesStorage() {
 
 	/* Effects */
 
-	sort_effects = memnew(SortEffects);
+	// Lazily construct SortEffects and native GPUParticles copy/default shaders on
+	// first non-external particles_initialize() / sort so zero-VFX and external-.vfx
+	// cold boot never compile 25 unused legacy compute shaders/PSOs.
+	sort_effects = nullptr;
 	external_guard = memnew(ParticlesExternalGuard);
 	external_guard_preparation_error = ERR_UNCONFIGURED;
 	external_guard_indexed144 = memnew(ParticlesExternalGuardIndexed144);
@@ -256,6 +259,13 @@ ParticlesStorage::ParticlesStorage() {
 
 		particles_shader.compiler.initialize(actions);
 	}
+}
+
+void ParticlesStorage::_ensure_native_particles_shaders() {
+	if (particles_shader.native_shaders_initialized) {
+		return;
+	}
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 
 	{
 		// default material and shader for particles shader
@@ -290,7 +300,14 @@ void process() {
 		material_storage->samplers_rd_get_default().append_uniforms(uniforms, SAMPLERS_BINDING_FIRST_INDEX);
 
 		particles_shader.base_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, particles_shader.default_shader_rd, BASE_UNIFORM_SET);
-		ERR_FAIL_COND_MSG(particles_shader.base_uniform_set.is_null(), "Failed to create particle base uniform set.");
+		if (particles_shader.base_uniform_set.is_null()) {
+			material_storage->material_free(particles_shader.default_material);
+			material_storage->shader_free(particles_shader.default_shader);
+			particles_shader.default_material = RID();
+			particles_shader.default_shader = RID();
+			particles_shader.default_shader_rd = RID();
+			ERR_FAIL_MSG("Failed to create particle base uniform set.");
+		}
 	}
 
 	{
@@ -317,6 +334,7 @@ void process() {
 			}
 		}
 	}
+	particles_shader.native_shaders_initialized = true;
 }
 
 ParticlesStorage::~ParticlesStorage() {
@@ -327,17 +345,34 @@ ParticlesStorage::~ParticlesStorage() {
 	}
 #endif
 	flush_deferred_fast_refresh_guard_sets(RD::get_singleton(), nullptr, UINT32_MAX, true);
-	for (int i = 0; i <= ParticlesShader::MAX_USERDATAS; i++) {
-		for (int j = 0; j < ParticlesShader::COPY_MODE_MAX; j++) {
-			particles_shader.copy_pipelines[i][j].free();
+	if (particles_shader.native_shaders_initialized) {
+		for (int i = 0; i <= ParticlesShader::MAX_USERDATAS; i++) {
+			for (int j = 0; j < ParticlesShader::COPY_MODE_MAX; j++) {
+				particles_shader.copy_pipelines[i][j].free();
+			}
 		}
+
+		if (particles_shader.copy_shader_version.is_valid()) {
+			particles_shader.copy_shader.version_free(particles_shader.copy_shader_version);
+			particles_shader.copy_shader_version = RID();
+		}
+
+		if (RenderingDevice *rd = RD::get_singleton(); rd && particles_shader.base_uniform_set.is_valid() && rd->uniform_set_is_valid(particles_shader.base_uniform_set)) {
+			rd->free_rid(particles_shader.base_uniform_set);
+		}
+		particles_shader.base_uniform_set = RID();
+
+		MaterialStorage *material_storage = MaterialStorage::get_singleton();
+		if (particles_shader.default_material.is_valid()) {
+			material_storage->material_free(particles_shader.default_material);
+			particles_shader.default_material = RID();
+		}
+		if (particles_shader.default_shader.is_valid()) {
+			material_storage->shader_free(particles_shader.default_shader);
+			particles_shader.default_shader = RID();
+		}
+		particles_shader.native_shaders_initialized = false;
 	}
-
-	particles_shader.copy_shader.version_free(particles_shader.copy_shader_version);
-
-	MaterialStorage *material_storage = MaterialStorage::get_singleton();
-	material_storage->material_free(particles_shader.default_material);
-	material_storage->shader_free(particles_shader.default_shader);
 
 	if (external_aux_zero_sentinel_buffer.is_valid()) {
 		if (RenderingDevice *rd = RD::get_singleton()) {
@@ -425,6 +460,7 @@ RID ParticlesStorage::particles_allocate() {
 }
 
 void ParticlesStorage::particles_initialize(RID p_rid) {
+	_ensure_native_particles_shaders();
 	particles_owner.initialize_rid(p_rid);
 }
 
@@ -2198,6 +2234,9 @@ void ParticlesStorage::particles_set_view_axis(RID p_particles, const Vector3 &p
 		}
 
 		RD::get_singleton()->compute_list_end();
+		if (!sort_effects) {
+			sort_effects = memnew(SortEffects);
+		}
 		if (!sort_effects->sort_buffer(particles->particles_sort_uniform_set, particles->amount)) {
 			return;
 		}
