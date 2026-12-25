@@ -426,6 +426,7 @@ private:
 	LocalVector<NativeCall *> native_calls;
 	LocalVector<VkFence> free_native_fences;
 	std::atomic<uint64_t> next_native_call_serial{ 1 };
+	std::atomic<uint32_t> pending_wave_completion_count{ 0 };
 	void _dispatch_wave_completions(LocalVector<PendingWaveCompletion> &p_list, bool p_succeeded);
 	void _poll_pending_wave_completions();
 	struct Fence {
@@ -440,8 +441,8 @@ private:
 
 	Error _native_call_prepare(Fence *, uint32_t, NativeCall *&);
 	void _native_call_abort(NativeCall *);
-	void _native_call_collect_locked(NativeCall *);
-	void _native_fence_return_locked(Fence *);
+	void _native_call_collect_locked(NativeCall *, LocalVector<PendingWaveCompletion> &r_completed_waves);
+	void _native_fence_return_locked(Fence *, LocalVector<PendingWaveCompletion> &r_completed_waves);
 	Error _fence_recycle(FenceID, uint64_t, bool);
 	Error _native_call_recycle(uint64_t, bool);
 

@@ -297,13 +297,13 @@ void Registry::qualification_trim_cleanup_ref_credits_locked(QualificationBridge
 	// (e.g. fixture_sampler_child / fixture_texture_child) without using the
 	// create API, leaving unacknowledged_children == 0 while slot 0..1 is live.
 	for (uint32_t i = 0; i < 2; ++i) {
-		if ((bridge->tickets[i] && !bridge->tickets[i]->acknowledged) ||
+		if ((bridge->tickets.get_const(i) && !bridge->tickets.get_const(i)->acknowledged) ||
 				(bridge->scene_depth[i] && !bridge->scene_depth[i]->acknowledged) ||
-				(bridge->storage[i] && !bridge->storage[i]->acknowledged) ||
-				(bridge->textures[i] && !bridge->textures[i]->acknowledged) ||
-				(bridge->samplers[i] && !bridge->samplers[i]->acknowledged) ||
-				(bridge->sets[i] && !bridge->sets[i]->acknowledged) ||
-				(bridge->units[i] && !bridge->units[i]->acknowledged)) {
+				(bridge->storage.get_const(i) && !bridge->storage.get_const(i)->acknowledged) ||
+				(bridge->textures.get_const(i) && !bridge->textures.get_const(i)->acknowledged) ||
+				(bridge->samplers.get_const(i) && !bridge->samplers.get_const(i)->acknowledged) ||
+				(bridge->sets.get_const(i) && !bridge->sets.get_const(i)->acknowledged) ||
+				(bridge->units.get_const(i) && !bridge->units.get_const(i)->acknowledged)) {
 			return;
 		}
 	}
@@ -330,8 +330,10 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_close(GDExtensionQualif
 	}
 #ifdef TESTS_ENABLED
 	for (uint32_t i = 0; i < 2; ++i) {
-		if (bridge->tickets[i] && bridge->tickets[i]->live_ticket_index == UINT32_MAX) {
-			bridge->tickets[i]->admission_closed = true;
+		if (auto *ticket = bridge->tickets.get_const(i)) {
+			if (ticket->live_ticket_index == UINT32_MAX) {
+				ticket->admission_closed = true;
+			}
 		}
 	}
 #endif
@@ -375,10 +377,12 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_close(GDExtensionQualif
 	}
 #ifdef TESTS_ENABLED
 	for (uint32_t i = 0; i < 2; ++i) {
-		if (auto *child = bridge->storage[i]) {
-			CRASH_COND(!child->acknowledged);
-			memdelete(child);
-			bridge->storage[i] = nullptr;
+		if (bridge->storage.is_allocated(i)) {
+			if (auto *child = bridge->storage[i]) {
+				CRASH_COND(!child->acknowledged);
+				memdelete(child);
+				bridge->storage[i] = nullptr;
+			}
 		}
 	}
 #endif
@@ -409,20 +413,26 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_close(GDExtensionQualif
 	}
 #ifdef TESTS_ENABLED
 	for (uint32_t i = 0; i < 2; ++i) {
-		if (auto *child = bridge->textures[i]) {
-			CRASH_COND(!child->acknowledged);
-			memdelete(child);
-			bridge->textures[i] = nullptr;
+		if (bridge->textures.is_allocated(i)) {
+			if (auto *child = bridge->textures[i]) {
+				CRASH_COND(!child->acknowledged);
+				memdelete(child);
+				bridge->textures[i] = nullptr;
+			}
 		}
-		if (auto *child = bridge->samplers[i]) {
-			CRASH_COND(!child->acknowledged);
-			memdelete(child);
-			bridge->samplers[i] = nullptr;
+		if (bridge->samplers.is_allocated(i)) {
+			if (auto *child = bridge->samplers[i]) {
+				CRASH_COND(!child->acknowledged);
+				memdelete(child);
+				bridge->samplers[i] = nullptr;
+			}
 		}
-		if (auto *child = bridge->sets[i]) {
-			CRASH_COND(!child->acknowledged);
-			memdelete(child);
-			bridge->sets[i] = nullptr;
+		if (bridge->sets.is_allocated(i)) {
+			if (auto *child = bridge->sets[i]) {
+				CRASH_COND(!child->acknowledged);
+				memdelete(child);
+				bridge->sets[i] = nullptr;
+			}
 		}
 	}
 #endif
@@ -443,14 +453,16 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_close(GDExtensionQualif
 	}
 #ifdef TESTS_ENABLED
 	for (uint32_t i = 0; i < 2; ++i) {
-		if (auto *child = bridge->units[i]) {
-			CRASH_COND(!child->acknowledged);
-			if (child->raster) {
-				CRASH_COND(child->raster->target_held);
-				memdelete(child->raster);
+		if (bridge->units.is_allocated(i)) {
+			if (auto *child = bridge->units[i]) {
+				CRASH_COND(!child->acknowledged);
+				if (child->raster) {
+					CRASH_COND(child->raster->target_held);
+					memdelete(child->raster);
+				}
+				memdelete(child);
+				bridge->units[i] = nullptr;
 			}
-			memdelete(child);
-			bridge->units[i] = nullptr;
 		}
 	}
 #endif
@@ -460,6 +472,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_close(GDExtensionQualif
 	CRASH_COND(!bridge->unit_slot_by_origin.is_empty());
 	const uint32_t ticket_scan_limit = MIN(QualificationBridge::TICKET_CAPACITY, MAX(bridge->ticket_next_fresh_slot, 2u));
 	for (uint32_t i = 0; i < ticket_scan_limit; ++i) {
+		if (!bridge->tickets.is_allocated(i)) {
+			continue;
+		}
 		if (auto *ticket = bridge->tickets[i]) {
 			CRASH_COND(!ticket->acknowledged || ticket->frame_refs);
 			bridge->untrack_ticket_locked(i, ticket);

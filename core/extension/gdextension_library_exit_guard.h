@@ -37,6 +37,10 @@
 #include "core/templates/rid.h"
 #include "core/variant/callable.h"
 
+#include <cstring>
+#include <new>
+#include <type_traits>
+
 namespace NativeDrainDiagnostic {
 class Span;
 }
@@ -729,6 +733,116 @@ private:
 	static constexpr uint32_t RECORD_CAPACITY = MAX_LIVE_GENERATIONS;
 	static constexpr uint32_t VIEW_CAPACITY = 8192;
 	static constexpr uint32_t NORMAL_RELAY_CAPACITY = 4096;
+
+	// Pointer-stable demand-paged slot array: avoids multi-MiB static BSS / eager heap
+	// zero-init on 0-VFX cold boot while preserving O(1) indexing and pointer stability.
+	template <typename T, uint32_t Capacity, uint32_t BlockSize>
+	class PagedSlotArray {
+		static_assert(Capacity > 0 && BlockSize > 0 && (Capacity % BlockSize) == 0, "Capacity must be a multiple of BlockSize");
+		static constexpr uint32_t BLOCK_COUNT = Capacity / BlockSize;
+		T *blocks[BLOCK_COUNT] = {};
+
+		T *ensure_block(uint32_t p_block) {
+			if (!blocks[p_block]) {
+				T *blk = memnew_arr(T, BlockSize);
+				if constexpr (std::is_trivially_constructible_v<T>) {
+					std::memset(static_cast<void *>(blk), 0, sizeof(T) * BlockSize);
+				}
+				blocks[p_block] = blk;
+			}
+			return blocks[p_block];
+		}
+
+	public:
+		PagedSlotArray() = default;
+		~PagedSlotArray() {
+			for (uint32_t b = 0; b < BLOCK_COUNT; ++b) {
+				if (blocks[b]) {
+					memdelete_arr(blocks[b]);
+					blocks[b] = nullptr;
+				}
+			}
+		}
+		PagedSlotArray(const PagedSlotArray &) = delete;
+		PagedSlotArray &operator=(const PagedSlotArray &) = delete;
+
+		_FORCE_INLINE_ bool is_allocated(uint32_t p_index) const {
+			return p_index < Capacity && blocks[p_index / BlockSize] != nullptr;
+		}
+		_FORCE_INLINE_ T &operator[](uint32_t p_index) {
+			CRASH_BAD_UNSIGNED_INDEX(p_index, Capacity);
+			return ensure_block(p_index / BlockSize)[p_index % BlockSize];
+		}
+		_FORCE_INLINE_ const T &get_const(uint32_t p_index) const {
+			CRASH_BAD_UNSIGNED_INDEX(p_index, Capacity);
+			const T *blk = blocks[p_index / BlockSize];
+			if (!blk) {
+				if constexpr (std::is_trivially_destructible_v<T>) {
+					static const T k_empty{};
+					return k_empty;
+				} else {
+					alignas(T) static uint8_t k_empty_storage[sizeof(T)];
+					static const T *const k_empty = new (k_empty_storage) T();
+					return *k_empty;
+				}
+			}
+			return blk[p_index % BlockSize];
+		}
+		_FORCE_INLINE_ const T &operator[](uint32_t p_index) const {
+			return get_const(p_index);
+		}
+		size_t allocated_bytes() const {
+			size_t block_count = 0;
+			for (uint32_t b = 0; b < BLOCK_COUNT; ++b) {
+				if (blocks[b]) {
+					++block_count;
+				}
+			}
+			return block_count * sizeof(T) * BlockSize;
+		}
+
+		template <bool IsConst>
+		class Iterator {
+			using OwnerPtr = std::conditional_t<IsConst, const PagedSlotArray *, PagedSlotArray *>;
+			using ValueRef = std::conditional_t<IsConst, const T &, T &>;
+			OwnerPtr owner = nullptr;
+			uint32_t block = BLOCK_COUNT;
+			uint32_t offset = 0;
+
+			void advance_to_valid() {
+				while (block < BLOCK_COUNT && !owner->blocks[block]) {
+					++block;
+					offset = 0;
+				}
+			}
+
+		public:
+			Iterator(OwnerPtr p_owner, uint32_t p_block) :
+					owner(p_owner), block(p_block), offset(0) {
+				if (owner) {
+					advance_to_valid();
+				}
+			}
+			ValueRef operator*() const { return owner->blocks[block][offset]; }
+			Iterator &operator++() {
+				++offset;
+				if (offset >= BlockSize) {
+					offset = 0;
+					++block;
+					advance_to_valid();
+				}
+				return *this;
+			}
+			bool operator!=(const Iterator &p_other) const {
+				return block != p_other.block || offset != p_other.offset;
+			}
+		};
+
+		Iterator<false> begin() { return Iterator<false>(this, 0); }
+		Iterator<false> end() { return Iterator<false>(this, BLOCK_COUNT); }
+		Iterator<true> begin() const { return Iterator<true>(this, 0); }
+		Iterator<true> end() const { return Iterator<true>(this, BLOCK_COUNT); }
+	};
 	static constexpr uint32_t PRIVATE_CAPACITY = 131072;
 	static constexpr uint32_t INVALID_SLOT = UINT32_MAX;
 	enum class Phase { RUNNING,
@@ -886,9 +1000,9 @@ private:
 	Sequence frame_serials;
 	Sequence evidence_serials;
 	Sequence action_serials;
-	Record records[RECORD_CAPACITY];
-	View views[VIEW_CAPACITY];
-	BindingOwner binding_owners[RECORD_CAPACITY];
+	PagedSlotArray<Record, RECORD_CAPACITY, 16> records;
+	PagedSlotArray<View, VIEW_CAPACITY, 64> views;
+	PagedSlotArray<BindingOwner, RECORD_CAPACITY, 16> binding_owners;
 	struct NormalRelay {
 		uint64_t serial = 0;
 		uint32_t record = INVALID_SLOT;
@@ -902,7 +1016,7 @@ private:
 		bool holder_closed = false;
 		Callable callback;
 	};
-	NormalRelay normal_relays[NORMAL_RELAY_CAPACITY];
+	PagedSlotArray<NormalRelay, NORMAL_RELAY_CAPACITY, 32> normal_relays;
 	NormalRelay *find_normal_relay_locked(NormalRelayToken p_token);
 	Error register_normal_relay_holder(const Callable &p_callback, const RecordRef &p_owner, const CleanupAction &p_cleanup, NormalRelayToken &r_token);
 	uint32_t record_limit = RECORD_CAPACITY;
@@ -1003,8 +1117,8 @@ private:
 		bool session = false;
 		bool qualification_main = false;
 	};
-	DeviceRecord device_records[RECORD_CAPACITY];
-	DeviceRef device_refs[VIEW_CAPACITY];
+	PagedSlotArray<DeviceRecord, RECORD_CAPACITY, 16> device_records;
+	PagedSlotArray<DeviceRef, VIEW_CAPACITY, 64> device_refs;
 	Sequence device_epochs, device_ref_serials;
 	struct QualificationBridge;
 	// Notification embedded in the admitted original C row. It carries no

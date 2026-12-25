@@ -267,6 +267,64 @@ struct DeferredDepthLeaseReleaser {
 	}
 };
 
+static void add_wave_shared_depth_key(CompiledProductionWave *p_wave, uint64_t p_lease_key) {
+	for (uint32_t ki = 0; ki < p_wave->shared_depth_lease_keys.size(); ++ki) {
+		if (p_wave->shared_depth_lease_keys[ki] == p_lease_key) {
+			return;
+		}
+	}
+	p_wave->shared_depth_lease_keys.push_back(p_lease_key);
+}
+
+static bool wave_uses_shared_depth_key(const CompiledProductionWave *p_wave, uint64_t p_lease_key) {
+	if (!p_wave) {
+		return false;
+	}
+	for (uint32_t ki = 0; ki < p_wave->shared_depth_lease_keys.size(); ++ki) {
+		if (p_wave->shared_depth_lease_keys[ki] == p_lease_key) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool resident_pool_uses_shared_depth_key_locked(const ResidentWavePool *p_pool, uint64_t p_lease_key, const CompiledProductionWave *p_exclude_wave = nullptr) {
+	if (!p_pool) {
+		return false;
+	}
+	for (const KeyValue<uint64_t, CompiledProductionWave *> &wkv : p_pool->waves) {
+		if (wkv.value != p_exclude_wave && wave_uses_shared_depth_key(wkv.value, p_lease_key)) {
+			return true;
+		}
+	}
+	for (uint32_t ci = 0; ci < p_pool->compiling_waves.size(); ++ci) {
+		if (p_pool->compiling_waves[ci] != p_exclude_wave && wave_uses_shared_depth_key(p_pool->compiling_waves[ci], p_lease_key)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void prune_unreferenced_shared_depth_leases_locked(
+		ResidentWavePool *p_pool,
+		LocalVector<Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> &r_out) {
+	if (!p_pool || p_pool->shared_depth_leases.is_empty()) {
+		return;
+	}
+	LocalVector<uint64_t> dead_keys;
+	for (const KeyValue<uint64_t, Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> &lkv : p_pool->shared_depth_leases) {
+		if (!resident_pool_uses_shared_depth_key_locked(p_pool, lkv.key)) {
+			if (lkv.value.is_valid()) {
+				r_out.push_back(lkv.value);
+			}
+			dead_keys.push_back(lkv.key);
+		}
+	}
+	for (uint32_t di = 0; di < dead_keys.size(); ++di) {
+		p_pool->shared_depth_leases.erase(dead_keys[di]);
+	}
+}
+
 } // namespace
 
 void Registry::production_waves_close_attachment_locked(ProductionAttachment &p_attachment, RenderingDevice *p_rd) {
@@ -528,6 +586,23 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		wave->pinned_set_serials.clear();
 	};
 
+	bool wave_registered_compiling = false;
+	auto register_wave_compiling_locked = [&]() {
+		if (!wave_registered_compiling) {
+			if (!attachment->resident_waves) {
+				attachment->resident_waves = memnew(ResidentWavePool);
+			}
+			attachment->resident_waves->compiling_waves.push_back(wave);
+			wave_registered_compiling = true;
+		}
+	};
+	auto unregister_wave_compiling_locked = [&]() {
+		if (wave_registered_compiling && attachment && attachment->resident_waves) {
+			attachment->resident_waves->compiling_waves.erase_unordered(wave);
+		}
+		wave_registered_compiling = false;
+	};
+
 	auto cleanup_wave_on_error = [&](bool p_attachment_valid = true) {
 		detach_wave_shared_state(*wave);
 		if (p_attachment_valid) {
@@ -537,8 +612,22 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		}
 		defer_dispose_driver_buffer(wave->param_ring_buf, wave->param_ring_mapped);
 		defer_dispose_driver_buffer(wave->status_ring_buf, wave->status_ring_mapped);
-		if (!wave->scene_depth_leases.is_empty() && rd) {
-			LocalVector<Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> rel = std::move(wave->scene_depth_leases);
+		LocalVector<Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> rel = std::move(wave->scene_depth_leases);
+		if (p_attachment_valid && attachment->resident_waves) {
+			unregister_wave_compiling_locked();
+			if (!wave->shared_depth_lease_keys.is_empty()) {
+				prune_unreferenced_shared_depth_leases_locked(attachment->resident_waves, rel);
+			}
+			if (attachment->resident_waves->waves.is_empty() &&
+					attachment->resident_waves->compiling_waves.is_empty() &&
+					attachment->resident_waves->shared_depth_leases.is_empty()) {
+				memdelete(attachment->resident_waves);
+				attachment->resident_waves = nullptr;
+			}
+		} else {
+			wave_registered_compiling = false;
+		}
+		if (!rel.is_empty() && rd) {
 			auto *cs = RendererRD::ParticlesCollisionSceneRD::get_for_device(rd);
 			unlock_mutex_for_call();
 			rd->_thread_safe_.unlock();
@@ -1053,6 +1142,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 							if (Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> *cached = attachment->resident_waves->shared_depth_leases.getptr(lease_key)) {
 								if (depth_lease_is_populated(*cached, rd, sd_specs[d].want_normal)) {
 									acq_leases[d] = *cached;
+									register_wave_compiling_locked();
+									add_wave_shared_depth_key(wave, lease_key);
 									continue;
 								}
 							}
@@ -1157,9 +1248,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					cleanup_wave_on_error(sd_att_ok);
 					return fail(acq_err != OK ? 37u : 38u, wave_result(acq_err != OK ? acq_err : ERR_BUSY, 16u));
 				}
-				if (!attachment->resident_waves) {
-					attachment->resident_waves = memnew(ResidentWavePool);
-				}
+				register_wave_compiling_locked();
 				LocalVector<RenderingDevice::Uniform> sd_full_uniforms;
 				sd_full_uniforms.reserve(sd_exp + create_uniforms.size());
 				PersistentSetBindingKey *kb_mut = const_cast<PersistentSetBindingKey *>(key.data());
@@ -1181,6 +1270,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 						compiled_sd_normal_rid = sd_specs[0].want_normal ? acq_normal[0].get_id() : 0ull;
 					}
 					const uint64_t lease_key = (sd_specs[d].viewport_rid << 1) | (sd_specs[d].want_normal ? 1ull : 0ull);
+					add_wave_shared_depth_key(wave, lease_key);
 					Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> *existing_shared =
 							attachment->resident_waves->shared_depth_leases.getptr(lease_key);
 					if (!existing_shared) {
@@ -1188,30 +1278,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 						newly_acquired[d] = false;
 					} else if (newly_acquired[d] && acq_leases[d].is_valid()) {
 						// Upgrade stale unpopulated Frame-0 sentinel in shared_depth_leases when a
-						// populated generation is now available and no live wave still pins the old sentinel.
+						// populated generation is now available and no other live/compiling wave still pins it.
 						const bool old_unpopulated = !depth_lease_is_populated(*existing_shared, rd, sd_specs[d].want_normal);
 						const bool new_populated = depth_lease_is_populated(acq_leases[d], rd, sd_specs[d].want_normal);
-						bool other_wave_uses_default = false;
-						if (old_unpopulated && new_populated) {
-							for (const KeyValue<uint64_t, CompiledProductionWave *> &wkv : attachment->resident_waves->waves) {
-								const CompiledProductionWave *ow = wkv.value;
-								if (!ow) {
-									continue;
-								}
-								for (const KeyValue<uint32_t, CompiledProductionWave::DynamicSetTemplate> &tkv : ow->dynamic_set_templates) {
-									if (tkv.value.has_scene_depth && tkv.value.default_set_serial != 0ull) {
-										const uint64_t ow_key = (tkv.value.viewport_rid << 1) | (tkv.value.want_normal ? 1ull : 0ull);
-										if (ow_key == lease_key) {
-											other_wave_uses_default = true;
-											break;
-										}
-									}
-								}
-								if (other_wave_uses_default) {
-									break;
-								}
-							}
-						}
+						const bool other_wave_uses_default = (old_unpopulated && new_populated) &&
+								resident_pool_uses_shared_depth_key_locked(attachment->resident_waves, lease_key, wave);
 						if (old_unpopulated && new_populated && !other_wave_uses_default) {
 							deferred_depth_releases.rd = rd;
 							deferred_depth_releases.leases.push_back(*existing_shared);
@@ -1831,6 +1902,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 	if (!attachment->resident_waves) {
 		attachment->resident_waves = memnew(ResidentWavePool);
 	}
+	unregister_wave_compiling_locked();
 	production_serials.take(wave->wave_serial);
 	attachment->resident_waves->waves.insert(wave->wave_serial, wave);
 
@@ -2539,6 +2611,19 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 
 				if (attachment->resident_waves) {
 					const uint64_t lease_key = (sd_tmpl->viewport_rid << 1) | (sd_tmpl->want_normal ? 1ull : 0ull);
+					bool wave_still_uses_key = false;
+					for (const KeyValue<uint32_t, CompiledProductionWave::DynamicSetTemplate> &tkv : wave->dynamic_set_templates) {
+						if (tkv.value.has_scene_depth && tkv.value.default_set_serial != 0ull) {
+							if (tkv.value.viewport_rid == 0ull ||
+									((tkv.value.viewport_rid << 1) | (tkv.value.want_normal ? 1ull : 0ull)) == lease_key) {
+								wave_still_uses_key = true;
+								break;
+							}
+						}
+					}
+					if (!wave_still_uses_key) {
+						wave->shared_depth_lease_keys.erase_unordered(lease_key);
+					}
 					if (Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> *shared_lease =
 									attachment->resident_waves->shared_depth_leases.getptr(lease_key)) {
 						const Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration> sg =
@@ -2547,33 +2632,12 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 								(sg->meta.flags & RendererRD::SceneDepthSnapshotMeta256::FLAG_PRESENT) == 0u ||
 								sg->meta_buffer.get_id() != ov.primary_rid ||
 								sg->depth_texture.get_id() != ov.secondary_rid;
-						if (shared_is_stale) {
-							bool any_wave_uses_default = false;
-							for (const KeyValue<uint64_t, CompiledProductionWave *> &wkv : attachment->resident_waves->waves) {
-								const CompiledProductionWave *ow = wkv.value;
-								if (!ow) {
-									continue;
-								}
-								for (const KeyValue<uint32_t, CompiledProductionWave::DynamicSetTemplate> &tkv : ow->dynamic_set_templates) {
-									if (tkv.value.has_scene_depth && tkv.value.default_set_serial != 0ull) {
-										const uint64_t ow_key = (tkv.value.viewport_rid << 1) | (tkv.value.want_normal ? 1ull : 0ull);
-										if (ow_key == lease_key) {
-											any_wave_uses_default = true;
-											break;
-										}
-									}
-								}
-								if (any_wave_uses_default) {
-									break;
-								}
+						if (shared_is_stale && !resident_pool_uses_shared_depth_key_locked(attachment->resident_waves, lease_key)) {
+							if (shared_lease->is_valid()) {
+								deferred_depth_releases.rd = rd;
+								deferred_depth_releases.leases.push_back(*shared_lease);
 							}
-							if (!any_wave_uses_default) {
-								if (shared_lease->is_valid()) {
-									deferred_depth_releases.rd = rd;
-									deferred_depth_releases.leases.push_back(*shared_lease);
-								}
-								attachment->resident_waves->shared_depth_leases.erase(lease_key);
-							}
+							attachment->resident_waves->shared_depth_leases.erase(lease_key);
 						}
 					}
 				}
@@ -2927,7 +2991,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_destroy_v1(const Ange
 	wave->status_ring_mapped = nullptr;
 	memdelete(wave);
 
-	if (attachment->resident_waves->waves.is_empty()) {
+	if (attachment->resident_waves->waves.is_empty() && attachment->resident_waves->compiling_waves.is_empty()) {
 		for (KeyValue<uint64_t, Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> &lkv : attachment->resident_waves->shared_depth_leases) {
 			if (lkv.value.is_valid()) {
 				rel_leases.push_back(lkv.value);
@@ -2936,19 +3000,24 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_destroy_v1(const Ange
 		attachment->resident_waves->shared_depth_leases.clear();
 		memdelete(attachment->resident_waves);
 		attachment->resident_waves = nullptr;
+	} else {
+		prune_unreferenced_shared_depth_leases_locked(attachment->resident_waves, rel_leases);
 	}
 
-	if (rd && !rel_leases.is_empty()) {
-		if (auto *cs = RendererRD::ParticlesCollisionSceneRD::get_for_device(rd)) {
-			unlock_mutex_for_call();
-			for (uint32_t li = 0; li < rel_leases.size(); ++li) {
-				if (rel_leases[li].is_valid()) {
+	if (!rel_leases.is_empty()) {
+		auto *cs = rd ? RendererRD::ParticlesCollisionSceneRD::get_for_device(rd) : nullptr;
+		unlock_mutex_for_call();
+		for (uint32_t li = 0; li < rel_leases.size(); ++li) {
+			if (rel_leases[li].is_valid()) {
+				if (cs) {
 					(void)cs->release_depth_snapshot_read_lease(rel_leases[li]);
+				} else {
+					rel_leases[li].unref();
 				}
 			}
-			relock_mutex_after_call();
 		}
 		rel_leases.clear();
+		relock_mutex_after_call();
 	}
 
 	if (rd && rd->driver && (param_buf.id || status_buf.id)) {

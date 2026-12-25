@@ -191,9 +191,12 @@ Error Registry::producer_view_locked(GDExtensionProducerRegistrationRefV1 p_ref,
 	}
 	const uint32_t scan_limit = MIN(views_high_water, view_limit);
 	for (uint32_t i = 0; i < scan_limit; ++i) {
-		const View &view = views[i];
+		if (!views.is_allocated(i)) {
+			continue;
+		}
+		const View &view = views.get_const(i);
 		if (view.domain == ViewDomain::PRODUCER_REGISTRATION && view.serial == p_ref.handle_serial) {
-			const Record &record = records[view.record];
+			const Record &record = records.get_const(view.record);
 			if (!record.occupied || !record.producer_registration_serial || !record.producer_attachment_identity) {
 				return ERR_INVALID_DATA;
 			}

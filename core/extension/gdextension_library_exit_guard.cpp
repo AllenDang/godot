@@ -503,7 +503,8 @@ Error Registry::register_normal_relay_holder(const Callable &p_callback, const R
 	if (holder->reference.registry != this || holder->reference.slot != p_owner.slot || holder->generation != record.snapshot.library_generation || holder->pending || holder->core_disposal_returned) {
 		return ERR_INVALID_DATA;
 	}
-	for (auto &relay : normal_relays) {
+	for (uint32_t i = 0; i < NORMAL_RELAY_CAPACITY; ++i) {
+		auto &relay = normal_relays[i];
 		if (relay.serial) {
 			continue;
 		}
@@ -1607,7 +1608,7 @@ void Registry::try_finalize() {
 		return;
 	}
 	for (uint32_t i = 0; i < record_limit; i++) {
-		if (records[i].occupied) {
+		if (records.is_allocated(i) && records.get_const(i).occupied) {
 			return;
 		}
 	}
@@ -1651,6 +1652,14 @@ Error Registry::reserve_open(uint32_t p_kind, RecordRef &r_wrapper, RecordRef &r
 			}
 			if (!owner.token && !owner_slot) {
 				owner_slot = &owner;
+			}
+		}
+		if (!owner_slot) {
+			for (uint32_t i = 0; i < RECORD_CAPACITY; ++i) {
+				if (!binding_owners.is_allocated(i)) {
+					owner_slot = &binding_owners[i];
+					break;
+				}
 			}
 		}
 		if (!owner_slot) {

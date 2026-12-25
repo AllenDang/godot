@@ -304,10 +304,12 @@ Error Registry::register_guard(GDExtensionClassLibraryPtr p_library, const Guard
 	if (!record.attached || record.quiescing || record.close_started) {
 		return ERR_UNAVAILABLE;
 	}
-	uint32_t free_views = 0;
-	for (uint32_t i = 0; i < view_limit; i++) {
-		free_views += views[i].serial == 0;
+	uint32_t used_views = 0;
+	const uint32_t free_scan_limit = MIN(views_high_water, view_limit);
+	for (uint32_t i = 0; i < free_scan_limit; i++) {
+		used_views += views.get_const(i).serial != 0;
 	}
+	const uint32_t free_views = view_limit - used_views;
 	if (actions > action_limit || serials.exhausted || action_serials.exhausted || frame_serials.exhausted ||
 			contexts > free_views || contexts > private_limit || record.private_refs > private_limit - contexts ||
 			uint64_t(contexts) > UINT64_MAX - serials.next || uint64_t(contexts - 1) > UINT64_MAX - frame_serials.next ||
@@ -1148,6 +1150,9 @@ Error Registry::clone_code_hold(const GDExtensionDeviceExitAbi *abi, LibraryCode
 	}
 	Lock lock(*this);
 	for (uint32_t i = 0; i < record_limit; i++) {
+		if (!records.is_allocated(i)) {
+			continue;
+		}
 		auto &record = records[i];
 		for (auto *holder = record.holders; holder; holder = holder->record_next) {
 			if (!holder->typed_code_hold || holder->handle_serial != source.handle_serial || holder->pending) {
@@ -1203,6 +1208,9 @@ Error Registry::release_code_hold(const GDExtensionDeviceExitAbi *abi, LibraryCo
 	}
 	Lock lock(*this);
 	for (uint32_t i = 0; i < record_limit; i++) {
+		if (!records.is_allocated(i)) {
+			continue;
+		}
 		auto &record = records[i];
 		for (auto *holder = record.holders; holder; holder = holder->record_next) {
 			if (!holder->typed_code_hold || holder->handle_serial != hold.handle_serial || holder->pending) {

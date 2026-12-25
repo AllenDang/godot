@@ -5804,6 +5804,9 @@ void RenderingDeviceDriverVulkan::_dispatch_wave_completions(LocalVector<Pending
 }
 
 void RenderingDeviceDriverVulkan::_poll_pending_wave_completions() {
+	if (pending_wave_completion_count.load(std::memory_order_acquire) == 0u) {
+		return;
+	}
 	LocalVector<PendingWaveCompletion> ready_callbacks;
 	LocalVector<PendingWaveCompletion> failed_callbacks;
 	{
@@ -5817,10 +5820,12 @@ void RenderingDeviceDriverVulkan::_poll_pending_wave_completions() {
 			}
 			const VkResult submit_res = VkResult(call->submit_result.load(std::memory_order_acquire));
 			if (submit_res != VK_SUCCESS) {
-				for (uint32_t w = 0; w < call->wave_completions.size(); ++w) {
+				const uint32_t drained = call->wave_completions.size();
+				for (uint32_t w = 0; w < drained; ++w) {
 					failed_callbacks.push_back(call->wave_completions[w]);
 				}
 				call->wave_completions.clear();
+				pending_wave_completion_count.fetch_sub(drained, std::memory_order_acq_rel);
 				continue;
 			}
 			bool is_done = call->completed.load(std::memory_order_acquire);
@@ -5832,10 +5837,12 @@ void RenderingDeviceDriverVulkan::_poll_pending_wave_completions() {
 				}
 			}
 			if (is_done) {
-				for (uint32_t w = 0; w < call->wave_completions.size(); ++w) {
+				const uint32_t drained = call->wave_completions.size();
+				for (uint32_t w = 0; w < drained; ++w) {
 					ready_callbacks.push_back(call->wave_completions[w]);
 				}
 				call->wave_completions.clear();
+				pending_wave_completion_count.fetch_sub(drained, std::memory_order_acq_rel);
 			}
 		}
 		native_call_mutex.unlock();
@@ -5923,7 +5930,10 @@ void RenderingDeviceDriverVulkan::_native_call_abort(NativeCall *call) {
 	{
 		MutexLock lock(native_call_mutex);
 		CRASH_COND(!call->submitting || call->observers || call->waiters);
-		aborted_waves = std::move(call->wave_completions);
+		if (!call->wave_completions.is_empty()) {
+			pending_wave_completion_count.fetch_sub(call->wave_completions.size(), std::memory_order_acq_rel);
+			aborted_waves = std::move(call->wave_completions);
+		}
 		// No native submit occurred and no call fact was published. Dispose only
 		// the unpublished reservation; never manufacture a completion for it.
 		if (call->owns_fence && call->fence) {
@@ -5949,11 +5959,19 @@ void RenderingDeviceDriverVulkan::_native_call_abort(NativeCall *call) {
 		_dispatch_wave_completions(aborted_waves, false);
 	}
 }
-void RenderingDeviceDriverVulkan::_native_call_collect_locked(NativeCall *call) {
+void RenderingDeviceDriverVulkan::_native_call_collect_locked(NativeCall *call, LocalVector<PendingWaveCompletion> &r_completed_waves) {
 	if (!call->source_returned || call->observers || call->waiters) {
 		return;
 	}
 	CRASH_COND(!call->completed.load(std::memory_order_acquire));
+	if (!call->wave_completions.is_empty()) {
+		const uint32_t drained = call->wave_completions.size();
+		for (uint32_t w = 0; w < drained; ++w) {
+			r_completed_waves.push_back(call->wave_completions[w]);
+		}
+		call->wave_completions.clear();
+		pending_wave_completion_count.fetch_sub(drained, std::memory_order_acq_rel);
+	}
 	if (call->owns_fence && call->fence) {
 		if (free_native_fences.size() < 32 && vkResetFences(vk_device, 1, &call->fence) == VK_SUCCESS) {
 			free_native_fences.push_back(call->fence);
@@ -5964,6 +5982,7 @@ void RenderingDeviceDriverVulkan::_native_call_collect_locked(NativeCall *call) 
 	}
 	for (uint32_t i = 0; i < native_calls.size(); ++i) {
 		if (native_calls[i] == call) {
+			CRASH_COND(!call->wave_completions.is_empty());
 			native_calls.remove_at_unordered(i);
 			memdelete(call);
 			return;
@@ -5971,17 +5990,25 @@ void RenderingDeviceDriverVulkan::_native_call_collect_locked(NativeCall *call) 
 	}
 	CRASH_NOW();
 }
-void RenderingDeviceDriverVulkan::_native_fence_return_locked(Fence *fence) {
+void RenderingDeviceDriverVulkan::_native_fence_return_locked(Fence *fence, LocalVector<PendingWaveCompletion> &r_completed_waves) {
 	auto *call = fence->native_call;
 	if (!call) {
 		return;
 	}
 	CRASH_COND(!call->completed.load(std::memory_order_acquire) || call->waiters || call->submitting || VkResult(call->submit_result.load(std::memory_order_acquire)) != VK_SUCCESS);
+	if (!call->wave_completions.is_empty()) {
+		const uint32_t drained = call->wave_completions.size();
+		for (uint32_t w = 0; w < drained; ++w) {
+			r_completed_waves.push_back(call->wave_completions[w]);
+		}
+		call->wave_completions.clear();
+		pending_wave_completion_count.fetch_sub(drained, std::memory_order_acq_rel);
+	}
 	call->fence = VK_NULL_HANDLE;
 	call->fence_owned = false;
 	call->source_returned = true;
 	fence->native_call = nullptr;
-	_native_call_collect_locked(call);
+	_native_call_collect_locked(call, r_completed_waves);
 }
 RenderingDeviceDriver::FencePollResult RenderingDeviceDriverVulkan::native_call_poll(uint64_t serial) {
 	FencePollResult out;
@@ -6019,6 +6046,7 @@ RenderingDeviceDriver::FencePollResult RenderingDeviceDriverVulkan::native_call_
 				call->completed.store(true, std::memory_order_release);
 				out.completed = true;
 				if (!call->wave_completions.is_empty()) {
+					pending_wave_completion_count.fetch_sub(call->wave_completions.size(), std::memory_order_acq_rel);
 					completed_waves = std::move(call->wave_completions);
 				}
 			} else if (result != VK_NOT_READY) {
@@ -6069,6 +6097,7 @@ RenderingDeviceDriver::FencePollResult RenderingDeviceDriverVulkan::native_call_
 				if (call->completed.load(std::memory_order_acquire)) {
 					out.completed = true;
 					if (!call->wave_completions.is_empty()) {
+						pending_wave_completion_count.fetch_sub(call->wave_completions.size(), std::memory_order_acq_rel);
 						completed_waves = std::move(call->wave_completions);
 					}
 					break;
@@ -6108,6 +6137,7 @@ RenderingDeviceDriver::FencePollResult RenderingDeviceDriverVulkan::native_call_
 		if (result == VK_SUCCESS) {
 			selected->completed.store(true, std::memory_order_release);
 			if (!selected->wave_completions.is_empty()) {
+				pending_wave_completion_count.fetch_sub(selected->wave_completions.size(), std::memory_order_acq_rel);
 				completed_waves = std::move(selected->wave_completions);
 			}
 		}
@@ -6115,7 +6145,7 @@ RenderingDeviceDriver::FencePollResult RenderingDeviceDriverVulkan::native_call_
 		out.native_error = result != VK_SUCCESS;
 		out.native_code = result;
 		native_call_returned.notify_all();
-		_native_call_collect_locked(selected);
+		_native_call_collect_locked(selected, completed_waves);
 	}
 	if (!completed_waves.is_empty()) {
 		_dispatch_wave_completions(completed_waves, true);
@@ -6157,6 +6187,7 @@ Error RenderingDeviceDriverVulkan::native_call_release(uint64_t serial) {
 	if (!native_call_mutex.try_lock()) {
 		return ERR_BUSY;
 	}
+	LocalVector<PendingWaveCompletion> completed_waves;
 	for (auto *call : native_calls) {
 		if (call->serial == serial) {
 			if (!call->observers) {
@@ -6164,8 +6195,11 @@ Error RenderingDeviceDriverVulkan::native_call_release(uint64_t serial) {
 				return ERR_DOES_NOT_EXIST;
 			}
 			--call->observers;
-			_native_call_collect_locked(call);
+			_native_call_collect_locked(call, completed_waves);
 			native_call_mutex.unlock();
+			if (!completed_waves.is_empty()) {
+				_dispatch_wave_completions(completed_waves, true);
+			}
 			return OK;
 		}
 	}
@@ -6225,11 +6259,12 @@ Error RenderingDeviceDriverVulkan::_native_call_recycle(uint64_t serial, bool p_
 			}
 			LocalVector<PendingWaveCompletion> completed_waves;
 			if (!call->wave_completions.is_empty()) {
+				pending_wave_completion_count.fetch_sub(call->wave_completions.size(), std::memory_order_acq_rel);
 				completed_waves = std::move(call->wave_completions);
 			}
 			if (!call->fence_owned) {
 				call->source_returned = true;
-				_native_call_collect_locked(call);
+				_native_call_collect_locked(call, completed_waves);
 			}
 			unlock();
 			if (!completed_waves.is_empty()) {
@@ -6284,6 +6319,7 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 					fence->native_call->completed.store(true, std::memory_order_release);
 					reset_lock.emplace(native_call_mutex);
 					if (!fence->native_call->wave_completions.is_empty()) {
+						pending_wave_completion_count.fetch_sub(fence->native_call->wave_completions.size(), std::memory_order_acq_rel);
 						completed_waves = std::move(fence->native_call->wave_completions);
 					}
 					while (fence->native_call->waiters) {
@@ -6299,7 +6335,7 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 			});
 	if (reset_lock) {
 		if (observed.result == VK_SUCCESS) {
-			_native_fence_return_locked(fence);
+			_native_fence_return_locked(fence, completed_waves);
 		}
 		reset_lock.reset();
 	}
@@ -6370,6 +6406,7 @@ RenderingDeviceDriver::FencePollResult RenderingDeviceDriverVulkan::fence_poll(F
 			fence->native_call->completed.store(true, std::memory_order_release);
 			if (native_call_mutex.try_lock()) {
 				if (fence->native_call && !fence->native_call->wave_completions.is_empty()) {
+					pending_wave_completion_count.fetch_sub(fence->native_call->wave_completions.size(), std::memory_order_acq_rel);
 					completed_waves = std::move(fence->native_call->wave_completions);
 				}
 				native_call_mutex.unlock();
@@ -6470,6 +6507,7 @@ Error RenderingDeviceDriverVulkan::_fence_recycle(FenceID p_fence, uint64_t p_co
 		}
 		call->completed.store(true, std::memory_order_release);
 		if (!call->wave_completions.is_empty()) {
+			pending_wave_completion_count.fetch_sub(call->wave_completions.size(), std::memory_order_acq_rel);
 			completed_waves = std::move(call->wave_completions);
 		}
 	}
@@ -6484,7 +6522,7 @@ Error RenderingDeviceDriverVulkan::_fence_recycle(FenceID p_fence, uint64_t p_co
 	result = vkResetFences(vk_device, 1, &fence->vk_fence);
 #endif
 	if (result == VK_SUCCESS) {
-		_native_fence_return_locked(fence);
+		_native_fence_return_locked(fence, completed_waves);
 	}
 	unlock();
 	if (!completed_waves.is_empty()) {
@@ -6517,6 +6555,7 @@ Error RenderingDeviceDriverVulkan::_fence_recycle(FenceID p_fence, uint64_t p_co
 
 void RenderingDeviceDriverVulkan::fence_free(FenceID p_fence) {
 	auto *fence = (Fence *)p_fence.id;
+	LocalVector<PendingWaveCompletion> completed_waves;
 	{
 		MutexLock lock(native_call_mutex);
 		if (fence->native_call) {
@@ -6527,7 +6566,10 @@ void RenderingDeviceDriverVulkan::fence_free(FenceID p_fence) {
 			}
 		}
 		vkDestroyFence(vk_device, fence->vk_fence, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_FENCE));
-		_native_fence_return_locked(fence);
+		_native_fence_return_locked(fence, completed_waves);
+	}
+	if (!completed_waves.is_empty()) {
+		_dispatch_wave_completions(completed_waves, true);
 	}
 	memdelete(fence);
 }
@@ -6843,7 +6885,9 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 			native->submit_result.store(int32_t(err), std::memory_order_release);
 			if (err == VK_SUCCESS) {
 				if (!submitted_waves.is_empty()) {
+					const uint32_t added = submitted_waves.size();
 					native->wave_completions = std::move(submitted_waves);
+					pending_wave_completion_count.fetch_add(added, std::memory_order_release);
 				}
 			} else if (!submitted_waves.is_empty()) {
 				failed_waves = std::move(submitted_waves);
@@ -13295,10 +13339,14 @@ RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
 		{
 			MutexLock lock(native_call_mutex);
 			for (uint32_t i = 0; i < native_calls.size(); ++i) {
-				for (uint32_t w = 0; w < native_calls[i]->wave_completions.size(); ++w) {
-					remaining_waves.push_back(native_calls[i]->wave_completions[w]);
+				if (!native_calls[i]->wave_completions.is_empty()) {
+					const uint32_t drained = native_calls[i]->wave_completions.size();
+					for (uint32_t w = 0; w < drained; ++w) {
+						remaining_waves.push_back(native_calls[i]->wave_completions[w]);
+					}
+					native_calls[i]->wave_completions.clear();
+					pending_wave_completion_count.fetch_sub(drained, std::memory_order_acq_rel);
 				}
-				native_calls[i]->wave_completions.clear();
 			}
 			for (uint32_t i = 0; i < free_native_fences.size(); ++i) {
 				if (free_native_fences[i] != VK_NULL_HANDLE) {
