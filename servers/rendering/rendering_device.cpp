@@ -8302,6 +8302,9 @@ Error RenderingDevice::screen_free(DisplayServerEnums::WindowID p_screen) {
 
 	const DisplayServerEnums::WindowID screen = it->key;
 	const RDD::SwapChainID swap_chain = it->value;
+	for (uint32_t fi = 0; fi < frames.size(); fi++) {
+		frames[fi].swap_chains_to_present.erase(swap_chain);
+	}
 	driver->swap_chain_free(swap_chain);
 	screen_framebuffers.erase(screen);
 	screen_swap_chains.erase(screen);
@@ -10889,6 +10892,190 @@ RDG::RecordHandle RenderingDevice::_compute_list_dispatch_recorded(ComputeListID
 #endif
 	compute_list.state.dispatch_count++;
 	return recorded;
+}
+
+bool RenderingDevice::supports_particles_external_guard_fused_batch() const {
+	return driver != nullptr && driver->supports_particles_external_guard_fused_batch();
+}
+
+bool RenderingDevice::compute_list_dispatch_particles_external_guard_fused_batch(ComputeListID p_list, VectorView<ParticlesExternalGuardFusedBatchItem> p_items) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	if (_recording_error() != OK || p_list != ID_TYPE_COMPUTE_LIST || !compute_list.active) {
+		return false;
+	}
+	if (qualification_recording || native_height_active_checked_range.is_valid()) {
+		return false;
+	}
+#if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
+	if (RenderCaptureTestHooks::write_census_active()) {
+		return false;
+	}
+#endif
+	if (!supports_particles_external_guard_fused_batch() || p_items.size() == 0u || p_items.size() > 4096u || !p_items.ptr()) {
+		return false;
+	}
+	const uint32_t item_count = p_items.size();
+	const uint32_t groups_x = (item_count + 63u) / 64u;
+	if (groups_x > driver->limit_get(LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X)) {
+		return false;
+	}
+
+	static constexpr uint32_t PROOF_HEADER_BYTES = 240u;
+	static constexpr uint32_t INSTANCE_SURFACE_PROOF_BYTES = 144u;
+	static constexpr uint32_t INDEXED144_SURFACE_PROOF_BYTES = 80u;
+	static constexpr uint32_t ALLOWED_FLAGS_MASK =
+			RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144 |
+			RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 |
+			RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY |
+			RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED |
+			RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+
+	struct ResolvedTrackers {
+		RDG::ResourceTracker *read[7] = {};
+		RDG::ResourceTracker *rw[3] = {};
+	};
+
+	static constexpr uint32_t INLINE_CAP = 128u;
+	RDD::ParticlesExternalGuardFusedDesc inline_descs[INLINE_CAP];
+	ResolvedTrackers inline_trackers[INLINE_CAP];
+	LocalVector<RDD::ParticlesExternalGuardFusedDesc> overflow_descs;
+	LocalVector<ResolvedTrackers> overflow_trackers;
+	RDD::ParticlesExternalGuardFusedDesc *descs = inline_descs;
+	ResolvedTrackers *trackers = inline_trackers;
+	if (item_count > INLINE_CAP) {
+		overflow_descs.resize(item_count);
+		overflow_trackers.resize(item_count);
+		descs = overflow_descs.ptr();
+		trackers = overflow_trackers.ptr();
+	}
+
+	auto resolve_buf = [&](RID p_rid, uint64_t p_align_mask, Buffer *&r_buf, uint64_t &r_addr) -> bool {
+		if (p_rid.is_null()) {
+			return false;
+		}
+		Buffer *buf = _production_output_storage_buffer(p_rid);
+		if (!buf || !buf->driver_id || !buf->draw_tracker || buf->transfer_worker_index >= 0) {
+			return false;
+		}
+		if (!buf->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT) || buf->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+			return false;
+		}
+		if (buf->qualification_return && !_production_resource_permitted(p_rid)) {
+			return false;
+		}
+		const uint64_t addr = driver->buffer_get_device_address(buf->driver_id);
+		if (addr == 0ull || (addr & p_align_mask) != 0ull) {
+			return false;
+		}
+		r_buf = buf;
+		r_addr = addr;
+		return true;
+	};
+
+	bool any_host_visible_dst = false;
+	for (uint32_t i = 0; i < item_count; ++i) {
+		const ParticlesExternalGuardFusedBatchItem &in = p_items[i];
+		if ((in.flags & ~ALLOWED_FLAGS_MASK) != 0u) {
+			return false;
+		}
+		Buffer *output_meta_buf = nullptr;
+		Buffer *source_count_buf = nullptr;
+		Buffer *gate_buf[4] = {};
+		Buffer *proof_buf = nullptr;
+		Buffer *scratch_buf = nullptr;
+		Buffer *status_buf = nullptr;
+		Buffer *commands_buf = nullptr;
+
+		RDD::ParticlesExternalGuardFusedDesc &desc = descs[i];
+		desc = {};
+		if (!resolve_buf(in.output_meta, 3ull, output_meta_buf, desc.output_meta_addr) ||
+				!resolve_buf(in.source_count, 3ull, source_count_buf, desc.source_count_addr) ||
+				!resolve_buf(in.source_gates[0], 3ull, gate_buf[0], desc.source_gate_addrs[0]) ||
+				!resolve_buf(in.source_gates[1], 3ull, gate_buf[1], desc.source_gate_addrs[1]) ||
+				!resolve_buf(in.source_gates[2], 3ull, gate_buf[2], desc.source_gate_addrs[2]) ||
+				!resolve_buf(in.source_gates[3], 3ull, gate_buf[3], desc.source_gate_addrs[3]) ||
+				!resolve_buf(in.proof, 15ull, proof_buf, desc.proof_addr) ||
+				!resolve_buf(in.scratch, 3ull, scratch_buf, desc.scratch_addr) ||
+				!resolve_buf(in.status, 3ull, status_buf, desc.status_addr) ||
+				!resolve_buf(in.commands, 3ull, commands_buf, desc.commands_addr)) {
+			return false;
+		}
+		if (proof_buf->size < PROOF_HEADER_BYTES) {
+			return false;
+		}
+		const bool is_indexed144 = (in.flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144) != 0u;
+		const uint32_t surface_stride = is_indexed144 ? INDEXED144_SURFACE_PROOF_BYTES : INSTANCE_SURFACE_PROOF_BYTES;
+		desc.output_meta_words = output_meta_buf->size / 4u;
+		desc.source_count_words = source_count_buf->size / 4u;
+		for (uint32_t g = 0; g < 4u; ++g) {
+			desc.source_gate_words[g] = gate_buf[g]->size / 4u;
+		}
+		desc.proof_surfaces_len = (proof_buf->size - PROOF_HEADER_BYTES) / surface_stride;
+		desc.scratch_words = scratch_buf->size / 4u;
+		desc.status_words = status_buf->size / 4u;
+		desc.commands_words = commands_buf->size / 4u;
+		desc.capacity = in.capacity;
+		desc.sequence_low = in.sequence_low;
+		desc.sequence_high = in.sequence_high;
+		desc.surface_count = in.surface_count;
+		desc.flags = in.flags;
+		desc.reserved = 0u;
+
+		if (scratch_buf->alloc_type != RDD::MEMORY_ALLOCATION_TYPE_GPU ||
+				status_buf->alloc_type != RDD::MEMORY_ALLOCATION_TYPE_GPU ||
+				commands_buf->alloc_type != RDD::MEMORY_ALLOCATION_TYPE_GPU) {
+			any_host_visible_dst = true;
+		}
+
+		ResolvedTrackers &rt = trackers[i];
+		rt.read[0] = output_meta_buf->draw_tracker;
+		rt.read[1] = source_count_buf->draw_tracker;
+		rt.read[2] = gate_buf[0]->draw_tracker;
+		rt.read[3] = gate_buf[1]->draw_tracker;
+		rt.read[4] = gate_buf[2]->draw_tracker;
+		rt.read[5] = gate_buf[3]->draw_tracker;
+		rt.read[6] = proof_buf->draw_tracker;
+		rt.rw[0] = scratch_buf->draw_tracker;
+		rt.rw[1] = status_buf->draw_tracker;
+		rt.rw[2] = commands_buf->draw_tracker;
+	}
+
+	// All items validated; register resource usages and record single BDA compute dispatch.
+	for (uint32_t i = 0; i < item_count; ++i) {
+		const ResolvedTrackers &rt = trackers[i];
+		for (uint32_t r = 0; r < 7u; ++r) {
+			draw_graph.add_compute_list_usage(rt.read[r], RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
+		}
+		for (uint32_t w = 0; w < 3u; ++w) {
+			draw_graph.add_compute_list_usage(rt.rw[w], RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+		}
+	}
+
+#ifdef TESTS_ENABLED
+	const RDG::RecordHandle recorded = draw_graph.add_compute_list_particles_external_guard_fused_batch(VectorView<RDD::ParticlesExternalGuardFusedDesc>(descs, item_count), any_host_visible_dst);
+	if (recorded.is_valid()) {
+		test_compute_dispatch_count++;
+	}
+#else
+	draw_graph.add_compute_list_particles_external_guard_fused_batch(VectorView<RDD::ParticlesExternalGuardFusedDesc>(descs, item_count), any_host_visible_dst);
+#endif
+
+	compute_list.state.pipeline = RID();
+	compute_list.state.pipeline_shader = RID();
+	compute_list.state.pipeline_shader_driver_id = RDD::ShaderID();
+	compute_list.state.bound_sets_mask = 0;
+	for (uint32_t i = 0; i < compute_list.state.set_count; ++i) {
+		compute_list.state.sets[i].bound = false;
+	}
+	compute_list_barrier_pipeline_pending = false;
+	compute_list_barrier_pc_pending = false;
+#ifdef DEBUG_ENABLED
+	compute_list.validation.pipeline_active = false;
+	compute_list.validation.pipeline_push_constant_supplied = false;
+#endif
+
+	compute_list.state.dispatch_count++;
+	return true;
 }
 
 void RenderingDevice::compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads) {

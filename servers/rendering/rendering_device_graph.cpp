@@ -178,7 +178,8 @@ bool RenderingDeviceGraph::contains_record(const RecordHandle &p_handle) const {
 			return false;
 		}
 		const auto *instruction = reinterpret_cast<const ComputeListInstruction *>(data + p_handle.offset);
-		return instruction->type == ComputeListInstruction::TYPE_DISPATCH || instruction->type == ComputeListInstruction::TYPE_DISPATCH_INDIRECT;
+		return instruction->type == ComputeListInstruction::TYPE_DISPATCH || instruction->type == ComputeListInstruction::TYPE_DISPATCH_INDIRECT ||
+				instruction->type == ComputeListInstruction::TYPE_PARTICLES_EXTERNAL_GUARD_FUSED_BATCH;
 	}
 	if (sizeof(DrawListInstruction) > size - p_handle.offset) {
 		return false;
@@ -1684,6 +1685,16 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 				++workarounds_state.cb_compute_dispatch_count;
 				instruction_data_cursor += sizeof(ComputeListDispatchIndirectInstruction);
 			} break;
+			case ComputeListInstruction::TYPE_PARTICLES_EXTERNAL_GUARD_FUSED_BATCH: {
+				const ComputeListParticlesExternalGuardFusedBatchInstruction *batch_instruction = reinterpret_cast<const ComputeListParticlesExternalGuardFusedBatchInstruction *>(instruction);
+				driver->command_particles_external_guard_fused_batch(r_command_buffer, VectorView<RDD::ParticlesExternalGuardFusedDesc>(batch_instruction->descs(), batch_instruction->desc_count), batch_instruction->any_host_visible_dst != 0u);
+				++workarounds_state.cb_compute_dispatch_count;
+				if (may_split) {
+					bound_pipeline = RDD::PipelineID();
+					bound_push_constant = nullptr;
+				}
+				instruction_data_cursor += sizeof(ComputeListParticlesExternalGuardFusedBatchInstruction) + sizeof(RDD::ParticlesExternalGuardFusedDesc) * batch_instruction->desc_count;
+			} break;
 			case ComputeListInstruction::TYPE_SET_PUSH_CONSTANT: {
 				const ComputeListSetPushConstantInstruction *set_push_constant_instruction = reinterpret_cast<const ComputeListSetPushConstantInstruction *>(instruction);
 				const VectorView push_constant_data_view(reinterpret_cast<const uint32_t *>(set_push_constant_instruction->data()), set_push_constant_instruction->size / sizeof(uint32_t));
@@ -2864,6 +2875,11 @@ void RenderingDeviceGraph::_print_compute_list(const uint8_t *p_instruction_data
 				print_line("\tMEMORY BARRIER (COMPUTE ONLY)");
 				instruction_data_cursor += sizeof(ComputeListInstruction);
 			} break;
+			case ComputeListInstruction::TYPE_PARTICLES_EXTERNAL_GUARD_FUSED_BATCH: {
+				const ComputeListParticlesExternalGuardFusedBatchInstruction *batch_instruction = reinterpret_cast<const ComputeListParticlesExternalGuardFusedBatchInstruction *>(instruction);
+				print_line("\tPARTICLES EXTERNAL GUARD FUSED BATCH COUNT", batch_instruction->desc_count);
+				instruction_data_cursor += sizeof(ComputeListParticlesExternalGuardFusedBatchInstruction) + sizeof(RDD::ParticlesExternalGuardFusedDesc) * batch_instruction->desc_count;
+			} break;
 			default:
 				DEV_ASSERT(false && "Unknown compute list instruction type.");
 				return;
@@ -3419,6 +3435,22 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_compute_list_dispat
 	instruction->buffer = p_buffer;
 	instruction->offset = p_offset;
 	compute_instruction_list.stages.set_flag(RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+	return { graph_instance, uint64_t(tracking_frame), 2, uint32_t(compute_instruction_list.index), instruction_offset };
+}
+
+RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_compute_list_particles_external_guard_fused_batch(VectorView<RDD::ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst) {
+	DEV_ASSERT(p_descs.size() > 0u);
+	const uint32_t instruction_offset = GRAPH_ALIGN(compute_instruction_list.data.size());
+	_insert_compute_record_offset((uint64_t(compute_instruction_list.index) << 32) | instruction_offset);
+	const uint32_t descs_bytes = uint32_t(sizeof(RDD::ParticlesExternalGuardFusedDesc)) * p_descs.size();
+	const uint32_t instruction_size = uint32_t(sizeof(ComputeListParticlesExternalGuardFusedBatchInstruction)) + descs_bytes;
+	ComputeListParticlesExternalGuardFusedBatchInstruction *instruction = reinterpret_cast<ComputeListParticlesExternalGuardFusedBatchInstruction *>(_allocate_compute_list_instruction(instruction_size));
+	instruction->type = ComputeListInstruction::TYPE_PARTICLES_EXTERNAL_GUARD_FUSED_BATCH;
+	instruction->desc_count = p_descs.size();
+	instruction->any_host_visible_dst = p_any_host_visible_dst ? 1u : 0u;
+	instruction->reserved = 0u;
+	memcpy(instruction->descs(), p_descs.ptr(), descs_bytes);
+	compute_instruction_list.stages.set_flag(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	return { graph_instance, uint64_t(tracking_frame), 2, uint32_t(compute_instruction_list.index), instruction_offset };
 }
 

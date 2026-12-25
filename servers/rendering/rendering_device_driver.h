@@ -870,6 +870,38 @@ public:
 		uint32_t or_fault = 0;
 	};
 
+	struct ParticlesExternalGuardFusedDesc {
+		static constexpr uint32_t FLAG_INDEXED144 = 1u << 0;
+		static constexpr uint32_t FLAG_INSTANCE64 = 1u << 1;
+		static constexpr uint32_t FLAG_MODE_EMPTY = 1u << 2;
+		static constexpr uint32_t FLAG_MOTION_DISABLED = 1u << 3;
+		static constexpr uint32_t FLAG_AUX_PARAMS_ENABLED = 1u << 4;
+
+		uint64_t output_meta_addr = 0;
+		uint64_t source_count_addr = 0;
+		uint64_t source_gate_addrs[4] = {};
+		uint64_t proof_addr = 0;
+		uint64_t scratch_addr = 0;
+		uint64_t status_addr = 0;
+		uint64_t commands_addr = 0;
+
+		uint32_t output_meta_words = 0;
+		uint32_t source_count_words = 0;
+		uint32_t source_gate_words[4] = {};
+		uint32_t proof_surfaces_len = 0;
+		uint32_t scratch_words = 0;
+		uint32_t status_words = 0;
+		uint32_t commands_words = 0;
+
+		uint32_t capacity = 0;
+		uint32_t sequence_low = 0;
+		uint32_t sequence_high = 0;
+		uint32_t surface_count = 0;
+		uint32_t flags = 0;
+		uint32_t reserved = 0;
+	};
+	static_assert(sizeof(ParticlesExternalGuardFusedDesc) == 144, "ParticlesExternalGuardFusedDesc must be 144 bytes");
+
 	typedef void (*WaveCompletionCallback)(void *p_userdata, uint64_t p_exec_seq, bool p_succeeded, bool p_gpu_header_written);
 
 	struct TextureCopyRegion {
@@ -920,6 +952,10 @@ public:
 	// PIPELINE_STAGE_COMPUTE_SHADER_BIT with shader read/write accesses (e.g. Vulkan BDA compute
 	// transfer), allowing RenderingDeviceGraph to synchronize them natively in compute stage.
 	virtual bool supports_compute_batch_transfers() const { return false; }
+	// Returns true when the driver can execute batched fused MODE_INIT_FINALIZE
+	// ParticlesExternalGuard items in a single BDA compute dispatch.
+	virtual bool supports_particles_external_guard_fused_batch() const { return false; }
+	virtual void command_particles_external_guard_fused_batch(CommandBufferID p_cmd_buffer, VectorView<ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst) {}
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) = 0;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) = 0;
