@@ -38,7 +38,6 @@
 #include "core/variant/callable.h"
 
 #include <cstring>
-#include <new>
 #include <type_traits>
 
 namespace NativeDrainDiagnostic {
@@ -782,7 +781,7 @@ private:
 					return k_empty;
 				} else {
 					alignas(T) static uint8_t k_empty_storage[sizeof(T)];
-					static const T *const k_empty = new (k_empty_storage) T();
+					static const T *const k_empty = memnew_placement(k_empty_storage, T());
 					return *k_empty;
 				}
 			}
