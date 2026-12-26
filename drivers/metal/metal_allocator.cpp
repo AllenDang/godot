@@ -139,7 +139,7 @@ uint64_t MetalHeapAllocator::_preferred_block_size(uint32_t p_pool) const {
 	if (local_device || tight_4gb_ios) {
 		switch (p_pool) {
 			case POOL_PRIVATE:
-				return tight_4gb_ios ? (4ull * 1024 * 1024) : (8ull * 1024 * 1024);
+				return tight_4gb_ios ? (2ull * 1024 * 1024) : (8ull * 1024 * 1024);
 			case POOL_SHARED:
 			case POOL_SHARED_WC:
 				return 4ull * 1024 * 1024;
@@ -811,6 +811,14 @@ void MetalHeapAllocator::trim_idle() {
 
 		if (pool.empty_blocks > 0) {
 			const bool is_small = _is_small_pool(p);
+			uint32_t active_blocks = 0;
+			if (is_small && tight_4gb_ios) {
+				for (const Block &b : pool.blocks) {
+					if (b.heap.get() != nullptr) {
+						active_blocks++;
+					}
+				}
+			}
 			for (Block &block : pool.blocks) {
 				if (block.heap.get() == nullptr || block.live != 0) {
 					continue;
@@ -826,7 +834,7 @@ void MetalHeapAllocator::trim_idle() {
 					}
 					continue;
 				}
-				if (!is_small) {
+				if (!is_small || (tight_4gb_ios && active_blocks > 1)) {
 #ifdef DEBUG_ENABLED
 					pool.stats.block_count--;
 					pool.stats.reserved_bytes -= block.heap->size();
@@ -837,6 +845,9 @@ void MetalHeapAllocator::trim_idle() {
 					block.empty_epoch = 0;
 					block.purgeable_empty = false;
 					pool.empty_blocks--;
+					if (active_blocks > 0) {
+						active_blocks--;
+					}
 					generation.fetch_add(1, std::memory_order_release);
 				} else if (!block.purgeable_empty && idle_age >= EMPTY_BLOCK_IDLE_EPOCHS) {
 					block.heap->setPurgeableState(MTL::PurgeableStateEmpty);
@@ -868,7 +879,7 @@ void MetalHeapAllocator::trim_idle() {
 				continue;
 			}
 			const bool is_private = _is_private_pool(p);
-			const uint64_t recycle_idle_epochs = is_private ? PRIVATE_RECYCLE_IDLE_EPOCHS : RECYCLE_IDLE_EPOCHS;
+			const uint64_t recycle_idle_epochs = tight_4gb_ios ? 1 : (is_private ? PRIVATE_RECYCLE_IDLE_EPOCHS : RECYCLE_IDLE_EPOCHS);
 			if (recycle_idle_epochs < EMPTY_BLOCK_IDLE_EPOCHS) {
 				continue;
 			}

@@ -11252,6 +11252,31 @@ Error RenderingDevice::compute_list_dispatch_fast_refresh_batch(ComputeListID p_
 	compute_list_barrier_pipeline_pending = false;
 	compute_list_barrier_pc_pending = false;
 
+	// Reset high-level compute_list.state binding cache via RAII whenever any draw_graph
+	// instruction is emitted in Phase B, so both normal completion and mid-batch early
+	// returns never leave stale CPU binding state for subsequent compute_list_bind_* calls.
+	struct ComputeListStateResetGuard {
+		ComputeList *list = nullptr;
+		bool dirty = false;
+		~ComputeListStateResetGuard() {
+			if (!dirty || !list) {
+				return;
+			}
+			list->state.pipeline = RID();
+			list->state.pipeline_shader = RID();
+			list->state.pipeline_shader_driver_id = RDD::ShaderID();
+			list->state.bound_sets_mask = 0;
+			list->state.push_constant_size = 0;
+			for (uint32_t s = 0; s < list->state.set_count; ++s) {
+				list->state.sets[s].bound = false;
+			}
+#ifdef DEBUG_ENABLED
+			list->validation.pipeline_active = false;
+			list->validation.pipeline_push_constant_supplied = false;
+#endif
+		}
+	} state_reset_guard{ &compute_list, false };
+
 	RID bound_pipe_rid;
 	RID bound_set_rids[2];
 	uint32_t bound_push_bytes = 0;
@@ -11276,6 +11301,7 @@ Error RenderingDevice::compute_list_dispatch_fast_refresh_batch(ComputeListID p_
 			} else {
 				draw_graph.add_compute_list_memory_barrier_compute_only();
 			}
+			state_reset_guard.dirty = true;
 			// Reset tracking across pass boundaries so the first dispatch of the next pass
 			// always re-emits pipeline, uniform sets, and push constants (safe across CB splits).
 			bound_pipe_rid = RID();
@@ -11287,6 +11313,7 @@ Error RenderingDevice::compute_list_dispatch_fast_refresh_batch(ComputeListID p_
 
 		if (r.pipeline_rid != bound_pipe_rid) {
 			draw_graph.add_compute_list_bind_pipeline(r.pipeline->driver_id);
+			state_reset_guard.dirty = true;
 			bound_pipe_rid = r.pipeline_rid;
 			bound_set_rids[0] = RID();
 			bound_set_rids[1] = RID();
@@ -11374,23 +11401,8 @@ Error RenderingDevice::compute_list_dispatch_fast_refresh_batch(ComputeListID p_
 		compute_list.state.dispatch_count++;
 		r_emitted_dispatches++;
 		has_emitted = true;
+		state_reset_guard.dirty = true;
 	}
-
-	// Reset high-level compute_list.state binding cache so any subsequent standard
-	// compute_list_bind_* calls (e.g. fallback guard passes in the same compute list)
-	// rebind cleanly without stale CPU state.
-	compute_list.state.pipeline = RID();
-	compute_list.state.pipeline_shader = RID();
-	compute_list.state.pipeline_shader_driver_id = RDD::ShaderID();
-	compute_list.state.bound_sets_mask = 0;
-	compute_list.state.push_constant_size = 0;
-	for (uint32_t s = 0; s < compute_list.state.set_count; ++s) {
-		compute_list.state.sets[s].bound = false;
-	}
-#ifdef DEBUG_ENABLED
-	compute_list.validation.pipeline_active = false;
-	compute_list.validation.pipeline_push_constant_supplied = false;
-#endif
 
 	return OK;
 }
@@ -11428,8 +11440,9 @@ bool RenderingDevice::compute_list_dispatch_particles_external_guard_fused_batch
 			RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
 
 	struct ResolvedTrackers {
-		RDG::ResourceTracker *read[7] = {};
-		RDG::ResourceTracker *rw[3] = {};
+		Buffer *read_buf[7] = {};
+		Buffer *rw_buf[3] = {};
+		RID rw_rid[3];
 	};
 
 	static constexpr uint32_t INLINE_CAP = 128u;
@@ -11446,20 +11459,30 @@ bool RenderingDevice::compute_list_dispatch_particles_external_guard_fused_batch
 		trackers = overflow_trackers.ptr();
 	}
 
-	auto resolve_buf = [&](RID p_rid, uint64_t p_align_mask, Buffer *&r_buf, uint64_t &r_addr) -> bool {
+	auto resolve_buf = [&](RID p_rid, uint64_t p_align_mask, bool p_writable, Buffer *&r_buf, uint64_t &r_addr) -> bool {
 		if (p_rid.is_null()) {
 			return false;
 		}
 		Buffer *buf = _production_output_storage_buffer(p_rid);
-		if (!buf || !buf->driver_id || !buf->draw_tracker || buf->transfer_worker_index >= 0) {
+		if (!buf || !buf->driver_id || buf->native_immutable_retire_requested || buf->transfer_worker_index >= 0) {
 			return false;
 		}
 		if (!buf->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT) || buf->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
 			return false;
 		}
+		if (p_writable) {
+			if (native_immutable_resource_is_retiring(p_rid) ||
+					(native_immutable_resource_is_held(p_rid) && !_production_output_fast_refresh_buffer_permitted(p_rid))) {
+				return false;
+			}
+		}
 		if (buf->qualification_return) {
-			const bool fast_refresh_live_qual = production_output_fast_refresh.active && !buf->qualification_return->use_closed.load(std::memory_order_acquire);
-			if (!fast_refresh_live_qual && !_production_resource_permitted(p_rid)) {
+			const bool qual_closed = buf->qualification_return->use_closed.load(std::memory_order_acquire) ||
+					buf->qualification_return->enqueued || buf->qualification_return->free_event;
+			if (qual_closed) {
+				return false;
+			}
+			if (!production_output_fast_refresh.active && !_production_resource_permitted(p_rid)) {
 				return false;
 			}
 		}
@@ -11488,16 +11511,16 @@ bool RenderingDevice::compute_list_dispatch_particles_external_guard_fused_batch
 
 		RDD::ParticlesExternalGuardFusedDesc &desc = descs[i];
 		desc = {};
-		if (!resolve_buf(in.output_meta, 3ull, output_meta_buf, desc.output_meta_addr) ||
-				!resolve_buf(in.source_count, 3ull, source_count_buf, desc.source_count_addr) ||
-				!resolve_buf(in.source_gates[0], 3ull, gate_buf[0], desc.source_gate_addrs[0]) ||
-				!resolve_buf(in.source_gates[1], 3ull, gate_buf[1], desc.source_gate_addrs[1]) ||
-				!resolve_buf(in.source_gates[2], 3ull, gate_buf[2], desc.source_gate_addrs[2]) ||
-				!resolve_buf(in.source_gates[3], 3ull, gate_buf[3], desc.source_gate_addrs[3]) ||
-				!resolve_buf(in.proof, 15ull, proof_buf, desc.proof_addr) ||
-				!resolve_buf(in.scratch, 3ull, scratch_buf, desc.scratch_addr) ||
-				!resolve_buf(in.status, 3ull, status_buf, desc.status_addr) ||
-				!resolve_buf(in.commands, 3ull, commands_buf, desc.commands_addr)) {
+		if (!resolve_buf(in.output_meta, 3ull, false, output_meta_buf, desc.output_meta_addr) ||
+				!resolve_buf(in.source_count, 3ull, false, source_count_buf, desc.source_count_addr) ||
+				!resolve_buf(in.source_gates[0], 3ull, false, gate_buf[0], desc.source_gate_addrs[0]) ||
+				!resolve_buf(in.source_gates[1], 3ull, false, gate_buf[1], desc.source_gate_addrs[1]) ||
+				!resolve_buf(in.source_gates[2], 3ull, false, gate_buf[2], desc.source_gate_addrs[2]) ||
+				!resolve_buf(in.source_gates[3], 3ull, false, gate_buf[3], desc.source_gate_addrs[3]) ||
+				!resolve_buf(in.proof, 15ull, false, proof_buf, desc.proof_addr) ||
+				!resolve_buf(in.scratch, 3ull, true, scratch_buf, desc.scratch_addr) ||
+				!resolve_buf(in.status, 3ull, true, status_buf, desc.status_addr) ||
+				!resolve_buf(in.commands, 3ull, true, commands_buf, desc.commands_addr)) {
 			return false;
 		}
 		if (proof_buf->size < PROOF_HEADER_BYTES) {
@@ -11528,26 +11551,47 @@ bool RenderingDevice::compute_list_dispatch_particles_external_guard_fused_batch
 		}
 
 		ResolvedTrackers &rt = trackers[i];
-		rt.read[0] = output_meta_buf->draw_tracker;
-		rt.read[1] = source_count_buf->draw_tracker;
-		rt.read[2] = gate_buf[0]->draw_tracker;
-		rt.read[3] = gate_buf[1]->draw_tracker;
-		rt.read[4] = gate_buf[2]->draw_tracker;
-		rt.read[5] = gate_buf[3]->draw_tracker;
-		rt.read[6] = proof_buf->draw_tracker;
-		rt.rw[0] = scratch_buf->draw_tracker;
-		rt.rw[1] = status_buf->draw_tracker;
-		rt.rw[2] = commands_buf->draw_tracker;
+		rt.read_buf[0] = output_meta_buf;
+		rt.read_buf[1] = source_count_buf;
+		rt.read_buf[2] = gate_buf[0];
+		rt.read_buf[3] = gate_buf[1];
+		rt.read_buf[4] = gate_buf[2];
+		rt.read_buf[5] = gate_buf[3];
+		rt.read_buf[6] = proof_buf;
+		rt.rw_buf[0] = scratch_buf;
+		rt.rw_buf[1] = status_buf;
+		rt.rw_buf[2] = commands_buf;
+		rt.rw_rid[0] = in.scratch;
+		rt.rw_rid[1] = in.status;
+		rt.rw_rid[2] = in.commands;
 	}
 
-	// All items validated; register resource usages and record single BDA compute dispatch.
+	// All items validated; ensure writable buffers are mutable before recording usages.
+	bool any_became_mutable = false;
+	for (uint32_t i = 0; i < item_count; ++i) {
+		const ResolvedTrackers &rt = trackers[i];
+		for (uint32_t w = 0; w < 3u; ++w) {
+			if (_buffer_make_mutable(rt.rw_buf[w], rt.rw_rid[w])) {
+				any_became_mutable = true;
+			}
+		}
+	}
+	if (any_became_mutable) {
+		draw_graph.add_synchronization();
+	}
+
+	// Register resource usages and record single BDA compute dispatch.
 	for (uint32_t i = 0; i < item_count; ++i) {
 		const ResolvedTrackers &rt = trackers[i];
 		for (uint32_t r = 0; r < 7u; ++r) {
-			draw_graph.add_compute_list_usage(rt.read[r], RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
+			if (rt.read_buf[r]->draw_tracker != nullptr) {
+				draw_graph.add_compute_list_usage(rt.read_buf[r]->draw_tracker, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
+			}
 		}
 		for (uint32_t w = 0; w < 3u; ++w) {
-			draw_graph.add_compute_list_usage(rt.rw[w], RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+			if (rt.rw_buf[w]->draw_tracker != nullptr) {
+				draw_graph.add_compute_list_usage(rt.rw_buf[w]->draw_tracker, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+			}
 		}
 	}
 
@@ -20353,6 +20397,8 @@ void RenderingDevice::finalize() {
 	native_height_finalization_started = true;
 	const Error entity_return = _begin_production_finalization();
 	ERR_FAIL_COND_MSG(entity_return != OK, "RenderingDevice native finalization is blocked by an original production entity obligation.");
+
+	GDExtensionDeviceExit::Registry::get_singleton().production_waves_drain_pending_buffers_rt(*this);
 
 	if (!native_height_finalization_drained) {
 		if (!frames.is_empty()) {

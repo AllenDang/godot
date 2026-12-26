@@ -1628,6 +1628,7 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 	constexpr uint32_t MAX_TRACKED_SET_BINDS = 32u;
 	const bool may_split = (driver_workarounds.max_barriers_per_command_buffer > 0 || driver_workarounds.max_dispatches_per_command_buffer > 0);
 	RDD::PipelineID bound_pipeline;
+	RDD::ShaderID bound_shader;
 	TrackedUniformSetBind tracked_set_binds[MAX_TRACKED_SET_BINDS];
 	uint32_t tracked_set_bind_count = 0u;
 	const ComputeListSetPushConstantInstruction *bound_push_constant = nullptr;
@@ -1643,6 +1644,7 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 				driver->command_bind_compute_pipeline(r_command_buffer, bind_pipeline_instruction->pipeline);
 				if (may_split && bind_pipeline_instruction->pipeline != bound_pipeline) {
 					bound_pipeline = bind_pipeline_instruction->pipeline;
+					bound_shader = RDD::ShaderID();
 					bound_push_constant = nullptr;
 				}
 				instruction_data_cursor += sizeof(ComputeListBindPipelineInstruction);
@@ -1651,6 +1653,7 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 				const ComputeListBindUniformSetsInstruction *bind_uniform_sets_instruction = reinterpret_cast<const ComputeListBindUniformSetsInstruction *>(instruction);
 				driver->command_bind_compute_uniform_sets(r_command_buffer, VectorView<RDD::UniformSetID>(bind_uniform_sets_instruction->uniform_set_ids(), bind_uniform_sets_instruction->set_count), bind_uniform_sets_instruction->shader, bind_uniform_sets_instruction->first_set_index, bind_uniform_sets_instruction->set_count, bind_uniform_sets_instruction->dynamic_offsets_mask);
 				if (may_split) {
+					bound_shader = bind_uniform_sets_instruction->shader;
 					const uint32_t first_set = bind_uniform_sets_instruction->first_set_index;
 					const uint32_t set_count = bind_uniform_sets_instruction->set_count;
 					if (set_count > 0u && first_set < 32u && set_count <= 32u - first_set) {
@@ -1691,6 +1694,8 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 				++workarounds_state.cb_compute_dispatch_count;
 				if (may_split) {
 					bound_pipeline = RDD::PipelineID();
+					bound_shader = RDD::ShaderID();
+					tracked_set_bind_count = 0u;
 					bound_push_constant = nullptr;
 				}
 				instruction_data_cursor += sizeof(ComputeListParticlesExternalGuardFusedBatchInstruction) + sizeof(RDD::ParticlesExternalGuardFusedDesc) * batch_instruction->desc_count;
@@ -1701,6 +1706,7 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 				driver->command_bind_push_constants(r_command_buffer, set_push_constant_instruction->shader, 0, push_constant_data_view);
 				if (may_split) {
 					bound_push_constant = set_push_constant_instruction;
+					bound_shader = set_push_constant_instruction->shader;
 				}
 				instruction_data_cursor += sizeof(ComputeListSetPushConstantInstruction);
 				instruction_data_cursor += set_push_constant_instruction->size;
@@ -1725,31 +1731,54 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 					driver->command_begin_compute_pass(r_command_buffer);
 					r_compute_pass_open = true;
 
-					// Restore active compute bindings only when the stream after the barrier
-					// does not immediately re-bind pipeline + set 0 (wave levels are self-contained).
+					// Scan immediately-following setup instructions up to the next dispatch/barrier/
+					// pipeline-change to compute the exact set mask and push-constant coverage.
 					const ComputeListInstruction *next_inst = reinterpret_cast<const ComputeListInstruction *>(&p_instruction_data[next_cursor]);
 					const bool next_binds_pipeline = (next_inst->type == ComputeListInstruction::TYPE_BIND_PIPELINE);
-					bool needs_set_replay = !next_binds_pipeline;
-					if (next_binds_pipeline) {
-						const uint32_t after_bind_cursor = GRAPH_ALIGN(next_cursor + sizeof(ComputeListBindPipelineInstruction));
-						if (after_bind_cursor < p_instruction_data_size) {
-							const ComputeListInstruction *after_bind_inst = reinterpret_cast<const ComputeListInstruction *>(&p_instruction_data[after_bind_cursor]);
-							if (after_bind_inst->type != ComputeListInstruction::TYPE_BIND_UNIFORM_SETS ||
-									reinterpret_cast<const ComputeListBindUniformSetsInstruction *>(after_bind_inst)->first_set_index != 0u) {
-								needs_set_replay = true;
+					const RDD::PipelineID next_pipeline = next_binds_pipeline
+							? reinterpret_cast<const ComputeListBindPipelineInstruction *>(next_inst)->pipeline
+							: RDD::PipelineID();
+
+					uint32_t covered_mask = 0u;
+					bool next_sets_push_constant = false;
+					uint32_t scan_cursor = next_binds_pipeline
+							? GRAPH_ALIGN(next_cursor + sizeof(ComputeListBindPipelineInstruction))
+							: next_cursor;
+					while (scan_cursor < p_instruction_data_size) {
+						const ComputeListInstruction *scan_inst = reinterpret_cast<const ComputeListInstruction *>(&p_instruction_data[scan_cursor]);
+						if (scan_inst->type == ComputeListInstruction::TYPE_BIND_UNIFORM_SETS) {
+							const ComputeListBindUniformSetsInstruction *set_inst = reinterpret_cast<const ComputeListBindUniformSetsInstruction *>(scan_inst);
+							const uint32_t first_set = set_inst->first_set_index;
+							const uint32_t set_count = set_inst->set_count;
+							if (set_count > 0u && first_set < 32u && set_count <= 32u - first_set) {
+								const uint32_t bind_mask = (set_count == 32u) ? UINT32_MAX : (((1u << set_count) - 1u) << first_set);
+								covered_mask |= bind_mask;
 							}
+							scan_cursor = GRAPH_ALIGN(scan_cursor + sizeof(ComputeListBindUniformSetsInstruction) + sizeof(RDD::UniformSetID) * set_count);
+						} else if (scan_inst->type == ComputeListInstruction::TYPE_SET_PUSH_CONSTANT) {
+							const ComputeListSetPushConstantInstruction *pc_inst = reinterpret_cast<const ComputeListSetPushConstantInstruction *>(scan_inst);
+							next_sets_push_constant = true;
+							scan_cursor = GRAPH_ALIGN(scan_cursor + sizeof(ComputeListSetPushConstantInstruction) + pc_inst->size);
+						} else if (scan_inst->type == ComputeListInstruction::TYPE_UNIFORM_SET_PREPARE_FOR_USE) {
+							scan_cursor = GRAPH_ALIGN(scan_cursor + sizeof(ComputeListUniformSetPrepareForUseInstruction));
+						} else {
+							break;
 						}
 					}
+
 					if (!next_binds_pipeline && bound_pipeline) {
 						driver->command_bind_compute_pipeline(r_command_buffer, bound_pipeline);
 					}
-					if (needs_set_replay) {
-						for (uint32_t s = 0u; s < tracked_set_bind_count; ++s) {
+					for (uint32_t s = 0u; s < tracked_set_bind_count; ++s) {
+						if ((tracked_set_binds[s].mask & ~covered_mask) != 0u) {
 							const ComputeListBindUniformSetsInstruction *set_inst = tracked_set_binds[s].inst;
 							driver->command_bind_compute_uniform_sets(r_command_buffer, VectorView<RDD::UniformSetID>(set_inst->uniform_set_ids(), set_inst->set_count), set_inst->shader, set_inst->first_set_index, set_inst->set_count, set_inst->dynamic_offsets_mask);
 						}
 					}
-					if (!next_binds_pipeline && bound_push_constant != nullptr) {
+					if (bound_push_constant != nullptr && bound_push_constant->size > 0u &&
+							(!bound_shader || bound_push_constant->shader == bound_shader) &&
+							(!next_binds_pipeline || next_pipeline == bound_pipeline) &&
+							!next_sets_push_constant) {
 						const VectorView push_constant_data_view(reinterpret_cast<const uint32_t *>(bound_push_constant->data()), bound_push_constant->size / sizeof(uint32_t));
 						driver->command_bind_push_constants(r_command_buffer, bound_push_constant->shader, 0, push_constant_data_view);
 					}

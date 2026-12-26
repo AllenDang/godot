@@ -150,6 +150,10 @@ protected:
 	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 6;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 120;
 #endif
+	// Tight 4 GB iOS clean AOT warm boot (zero newly compiled pipelines): drop
+	// read-only MTLBinaryArchives promptly so they don't overlap scene capture.
+	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES_4GB_IOS_CLEAN = 4;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES_4GB_IOS_CLEAN = 30;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 512;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 64;
 	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 64ull * 1024ull * 1024ull;
@@ -359,6 +363,60 @@ protected:
 
 	static bool _unspecialized_compute_key(const Ref<RenderingShaderContainerMetal> &p_container, const SHA256Digest &p_library_key, ComputePipelineCacheKey &r_key);
 
+	struct ComputePipelineHeaderKey {
+		SHA256Digest source_hash;
+		uint32_t compressed_hash_lo = 0;
+		uint32_t compressed_hash_hi = 0;
+		uint32_t compressed_size = 0;
+		uint32_t decompressed_size = 0;
+		uint32_t compression_flags = 0;
+		uint32_t source_size = 0;
+		uint32_t library_size = 0;
+		uint32_t requested_flags = 0;
+		uint32_t msl_version = 0;
+		uint32_t compiled_platform = 0;
+		uint32_t compiled_gpu_family = 0;
+		uint32_t profile_min_os_version = 0;
+		uint32_t binary_os_min_version = 0;
+		uint32_t packed_bits = 0;
+		uint32_t argument_buffer_count = 0;
+		uint64_t dynamic_buffer_mask = 0;
+		uint32_t cached_hash = 0;
+
+		bool operator==(const ComputePipelineHeaderKey &p_rhs) const {
+			return cached_hash == p_rhs.cached_hash &&
+					compressed_hash_lo == p_rhs.compressed_hash_lo &&
+					compressed_hash_hi == p_rhs.compressed_hash_hi &&
+					compressed_size == p_rhs.compressed_size &&
+					decompressed_size == p_rhs.decompressed_size &&
+					compression_flags == p_rhs.compression_flags &&
+					source_size == p_rhs.source_size &&
+					library_size == p_rhs.library_size &&
+					requested_flags == p_rhs.requested_flags &&
+					msl_version == p_rhs.msl_version &&
+					compiled_platform == p_rhs.compiled_platform &&
+					compiled_gpu_family == p_rhs.compiled_gpu_family &&
+					profile_min_os_version == p_rhs.profile_min_os_version &&
+					binary_os_min_version == p_rhs.binary_os_min_version &&
+					packed_bits == p_rhs.packed_bits &&
+					argument_buffer_count == p_rhs.argument_buffer_count &&
+					dynamic_buffer_mask == p_rhs.dynamic_buffer_mask &&
+					memcmp(source_hash.data, p_rhs.source_hash.data, sizeof(source_hash.data)) == 0;
+		}
+	};
+
+	struct ComputePipelineHeaderKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const ComputePipelineHeaderKey &p_key) {
+			return p_key.cached_hash;
+		}
+	};
+
+	static bool _unspecialized_compute_header_key(const Ref<RenderingShaderContainerMetal> &p_container,
+			const RenderingShaderContainer::Shader &p_shader,
+			const RenderingShaderContainerMetal::StageData &p_stage_data,
+			bool p_effective_disable,
+			ComputePipelineHeaderKey &r_key);
+
 	struct ComputePipelineCacheKeyHasher {
 		static _FORCE_INLINE_ uint32_t hash(const ComputePipelineCacheKey &p_key) {
 			return p_key.cached_hash;
@@ -381,6 +439,7 @@ protected:
 	uint64_t compute_pso_cache_lru_clock = 0;
 	HashMap<RenderPipelineCacheKey, RenderPipelineCacheEntry, RenderPipelineCacheKeyHasher> render_pso_cache;
 	HashMap<ComputePipelineCacheKey, ComputePipelineCacheEntry, ComputePipelineCacheKeyHasher> compute_pso_cache;
+	HashMap<ComputePipelineHeaderKey, ComputePipelineCacheKey, ComputePipelineHeaderKeyHasher> compute_pso_header_index;
 	HashSet<RenderPipelineCacheKey, RenderPipelineCacheKeyHasher> failed_render_pso_keys;
 	HashSet<ComputePipelineCacheKey, ComputePipelineCacheKeyHasher> failed_compute_pso_keys;
 	HashMap<SHA256Digest, LocalVector<ComputePipelineCacheKey>> compute_pso_keys_by_library;

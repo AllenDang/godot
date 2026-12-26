@@ -4849,6 +4849,13 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 		uint32_t fused_flags = 0;
 		bool need_validate = false;
 		bool guard_sets_verified = true;
+		bool has_host_affine = false;
+		Transform3D staged_current_host;
+		Transform3D staged_previous_host;
+		bool has_scene_cull_update = false;
+		uint64_t staged_scene_cull_version = 0;
+		AABB staged_scene_cull_local;
+		AABB staged_scene_cull_world;
 	};
 	BatchedGuardItem inline_gpu_items[INLINE_BATCH_CAPACITY];
 	LocalVector<BatchedGuardItem> overflow_gpu_items;
@@ -4876,6 +4883,13 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 		uint32_t view_idx = UINT32_MAX;
 		uint64_t next_present_seq = 0;
 		bool is_light = false;
+		bool has_host_affine = false;
+		Transform3D staged_current_host;
+		Transform3D staged_previous_host;
+		bool has_scene_cull_update = false;
+		uint64_t staged_scene_cull_version = 0;
+		AABB staged_scene_cull_local;
+		AABB staged_scene_cull_world;
 	};
 	PendingLightDecalItem inline_ld_items[INLINE_BATCH_CAPACITY];
 	LocalVector<PendingLightDecalItem> overflow_ld_items;
@@ -4899,6 +4913,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 		uint32_t status_word_offset = UINT32_MAX; // offset into pending_status_words if direct_src == nullptr and staged_byte_offset == UINT32_MAX
 		uint8_t *commit_dst = nullptr; // non-null for staged GEOMETRY_PROOF committed to slot only after Phase 2 upload succeeds
 		uint32_t staged_byte_offset = UINT32_MAX; // byte offset into pending_proof_bytes
+		uint32_t input_index = UINT32_MAX; // input item index for item_ok[] filtering
 	};
 	LocalVector<PendingInternalUpload> pending_internal_uploads;
 	LocalVector<uint32_t> pending_status_words;
@@ -5007,9 +5022,12 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 			slot.last_fast_refresh_begin_batch_gen = 0;
 		};
 
-		// Refresh committed scene cull bounds for all profiles.
+		// Stage committed scene cull bounds for all profiles; commit to slot only in Phase 4.
 		bool cull_updated = false;
 		bool cull_world_changed = false;
+		uint64_t staged_cull_version = slot.scene_cull_version;
+		AABB staged_cull_local = slot.scene_cull_local;
+		AABB staged_cull_world = slot.scene_cull_world;
 		if (slot.scene_cull_bound) {
 			if (auto *scene = static_cast<RendererSceneCull *>(RSG::scene)) {
 				RendererSceneCull::NativeParticleSceneFacts actual;
@@ -5018,9 +5036,9 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 						actual.world_aabb.is_finite() && actual.world_aabb.get_end().is_finite() && actual.world_aabb.has_volume()) {
 					cull_world_changed = (actual.world_aabb != slot.scene_cull_world);
 					if (has_host_affine || actual.version != slot.scene_cull_version || cull_world_changed) {
-						slot.scene_cull_version = actual.version;
-						slot.scene_cull_local = actual.local_aabb;
-						slot.scene_cull_world = actual.world_aabb;
+						staged_cull_version = actual.version;
+						staged_cull_local = actual.local_aabb;
+						staged_cull_world = actual.world_aabb;
 						cull_updated = true;
 					}
 				}
@@ -5031,16 +5049,12 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 		const uint32_t bank = in.parity_bank;
 
 		if (is_light || is_decal) {
-			if (has_host_affine) {
-				slot.current_host = fast_refresh_decode_transform(in.current_host_affine);
-				slot.previous_host = fast_refresh_decode_transform(in.previous_host_affine);
-			}
 			const RID status_rid = slot.storage->resources[ExternalOutputStorage::GUARD_STATUS].rid;
 			if (status_rid.is_valid()) {
 				const uint32_t word_off = pending_status_words.size();
 				pending_status_words.resize(word_off + 8u);
 				fast_refresh_encode_light64_guard_status(in.next_present_seq, &pending_status_words[word_off]);
-				pending_internal_uploads.push_back({ status_rid, 32u, nullptr, word_off });
+				pending_internal_uploads.push_back({ status_rid, 32u, nullptr, word_off, nullptr, UINT32_MAX, idx });
 			}
 			if (slot.scene_cull_viewport.is_valid() && slot.scene_cull_viewport != last_presented_viewport) {
 				ensure_fast_refresh_viewport_presentation(slot.scene_cull_viewport);
@@ -5055,6 +5069,17 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 			ld.view_idx = view_idx;
 			ld.next_present_seq = in.next_present_seq;
 			ld.is_light = is_light;
+			ld.has_host_affine = has_host_affine;
+			if (has_host_affine) {
+				ld.staged_current_host = fast_refresh_decode_transform(in.current_host_affine);
+				ld.staged_previous_host = fast_refresh_decode_transform(in.previous_host_affine);
+			}
+			ld.has_scene_cull_update = cull_updated;
+			if (cull_updated) {
+				ld.staged_scene_cull_version = staged_cull_version;
+				ld.staged_scene_cull_local = staged_cull_local;
+				ld.staged_scene_cull_world = staged_cull_world;
+			}
 			push_ld_item(ld);
 			item_ok[idx] = 1u;
 			++prepared_count;
@@ -5083,9 +5108,9 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 				memcpy(proof.previous_host_inverse_rows, prev_inv, sizeof(prev_inv));
 			}
 			if (cull_updated) {
-				const Vector3 end = slot.scene_cull_world.get_end();
+				const Vector3 end = staged_cull_world.get_end();
 				for (uint32_t axis = 0; axis < 3; ++axis) {
-					proof.cull_min[axis] = float(slot.scene_cull_world.position[axis]);
+					proof.cull_min[axis] = float(staged_cull_world.position[axis]);
 					proof.cull_max[axis] = float(end[axis]);
 				}
 				if (proof.source_accessor[3] == 1u && cull_world_changed) {
@@ -5308,11 +5333,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 				const uint32_t proof_off = pending_proof_bytes.size();
 				pending_proof_bytes.resize(proof_off + uint32_t(sizeof(proof)));
 				memcpy(pending_proof_bytes.ptr() + proof_off, &proof, sizeof(proof));
-				pending_internal_uploads.push_back({ proof_rid, uint32_t(sizeof(proof)), nullptr, UINT32_MAX, slot.guard_proof_payload, proof_off });
-			}
-			if (has_host_affine) {
-				slot.current_host = fast_refresh_decode_transform(in.current_host_affine);
-				slot.previous_host = fast_refresh_decode_transform(in.previous_host_affine);
+				pending_internal_uploads.push_back({ proof_rid, uint32_t(sizeof(proof)), nullptr, UINT32_MAX, slot.guard_proof_payload, proof_off, idx });
 			}
 			if (slot.scene_cull_viewport.is_valid() && slot.scene_cull_viewport != last_presented_viewport) {
 				ensure_fast_refresh_viewport_presentation(slot.scene_cull_viewport);
@@ -5375,6 +5396,17 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 			item.fused_flags = fused_flags;
 			item.need_validate = need_validate;
 			item.guard_sets_verified = !(cache_hit && defer_guard_set_validation);
+			item.has_host_affine = has_host_affine;
+			if (has_host_affine) {
+				item.staged_current_host = fast_refresh_decode_transform(in.current_host_affine);
+				item.staged_previous_host = fast_refresh_decode_transform(in.previous_host_affine);
+			}
+			item.has_scene_cull_update = cull_updated;
+			if (cull_updated) {
+				item.staged_scene_cull_version = staged_cull_version;
+				item.staged_scene_cull_local = staged_cull_local;
+				item.staged_scene_cull_world = staged_cull_world;
+			}
 			if (need_validate) {
 				any_need_validate = true;
 			}
@@ -5403,9 +5435,9 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 				memcpy(proof.previous_host_inverse_rows, prev_inv, sizeof(prev_inv));
 			}
 			if (cull_updated) {
-				const Vector3 end = slot.scene_cull_world.get_end();
+				const Vector3 end = staged_cull_world.get_end();
 				for (uint32_t axis = 0; axis < 3; ++axis) {
-					proof.cull_min[axis] = float(slot.scene_cull_world.position[axis]);
+					proof.cull_min[axis] = float(staged_cull_world.position[axis]);
 					proof.cull_max[axis] = float(end[axis]);
 				}
 				if (proof.source_accessor[3] == 1u && cull_world_changed) {
@@ -5642,11 +5674,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 				const uint32_t proof_off = pending_proof_bytes.size();
 				pending_proof_bytes.resize(proof_off + uint32_t(sizeof(proof)));
 				memcpy(pending_proof_bytes.ptr() + proof_off, &proof, sizeof(proof));
-				pending_internal_uploads.push_back({ proof_rid, uint32_t(sizeof(proof)), nullptr, UINT32_MAX, slot.guard_proof_payload, proof_off });
-			}
-			if (has_host_affine) {
-				slot.current_host = fast_refresh_decode_transform(in.current_host_affine);
-				slot.previous_host = fast_refresh_decode_transform(in.previous_host_affine);
+				pending_internal_uploads.push_back({ proof_rid, uint32_t(sizeof(proof)), nullptr, UINT32_MAX, slot.guard_proof_payload, proof_off, idx });
 			}
 			if (slot.scene_cull_viewport.is_valid() && slot.scene_cull_viewport != last_presented_viewport) {
 				ensure_fast_refresh_viewport_presentation(slot.scene_cull_viewport);
@@ -5689,6 +5717,17 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 			item.fused_flags = fused_flags;
 			item.need_validate = need_validate;
 			item.guard_sets_verified = !(cache_hit && defer_guard_set_validation);
+			item.has_host_affine = has_host_affine;
+			if (has_host_affine) {
+				item.staged_current_host = fast_refresh_decode_transform(in.current_host_affine);
+				item.staged_previous_host = fast_refresh_decode_transform(in.previous_host_affine);
+			}
+			item.has_scene_cull_update = cull_updated;
+			if (cull_updated) {
+				item.staged_scene_cull_version = staged_cull_version;
+				item.staged_scene_cull_local = staged_cull_local;
+				item.staged_scene_cull_world = staged_cull_world;
+			}
 			if (need_validate) {
 				any_need_validate = true;
 			}
@@ -5761,6 +5800,9 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 	tls_upload_copies.reserve(pending_internal_uploads.size() + p_input->upload_slice_count);
 	for (uint32_t i = 0; i < pending_internal_uploads.size(); ++i) {
 		const PendingInternalUpload &u = pending_internal_uploads[i];
+		if (u.input_index != UINT32_MAX && item_ok[u.input_index] == 0u) {
+			continue;
+		}
 		RD::FastRefreshUploadCopy c;
 		c.dst_buffer = u.dst_buffer;
 		c.dst_offset = 0;
@@ -5800,6 +5842,9 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 		}
 		for (uint32_t i = 0; i < pending_internal_uploads.size(); ++i) {
 			const PendingInternalUpload &u = pending_internal_uploads[i];
+			if (u.input_index != UINT32_MAX && item_ok[u.input_index] == 0u) {
+				continue;
+			}
 			if (u.commit_dst && u.staged_byte_offset != UINT32_MAX) {
 				memcpy(u.commit_dst, pending_proof_bytes.ptr() + u.staged_byte_offset, u.byte_size);
 			}
@@ -5811,8 +5856,32 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 	tls_rd_dispatches.clear();
 	if (p_input->dispatch_count > 0u) {
 		tls_rd_dispatches.reserve(p_input->dispatch_count);
+		bool has_in_pass = false;
+		uint32_t in_pass = 0;
+		uint64_t in_pipe_rid = 0;
+		uint64_t in_set_rids[2] = { 0, 0 };
+
+		bool has_out_pass = false;
+		uint32_t out_pass = 0;
+		uint64_t out_pipe_rid = 0;
+		uint64_t out_set_rids[2] = { 0, 0 };
+
 		for (uint32_t i = 0; i < p_input->dispatch_count; ++i) {
 			const AngeFastRefreshDispatchItemV1 &d = p_input->dispatches[i];
+			if (!has_in_pass || d.pass_index != in_pass || d.pipeline_rid != in_pipe_rid) {
+				in_pass = d.pass_index;
+				in_pipe_rid = d.pipeline_rid;
+				in_set_rids[0] = 0;
+				in_set_rids[1] = 0;
+				has_in_pass = true;
+			}
+			if ((d.set_mask_and_flags & 1u) != 0u) {
+				in_set_rids[0] = d.uniform_set_rids[0];
+			}
+			if ((d.set_mask_and_flags & 2u) != 0u) {
+				in_set_rids[1] = d.uniform_set_rids[1];
+			}
+
 			if (d.item_index != UINT32_MAX) {
 				if (d.item_index >= item_count) {
 					return fail_prepared_items(ERR_INVALID_PARAMETER);
@@ -5821,13 +5890,34 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 					continue;
 				}
 			}
+
+			if (!has_out_pass || d.pass_index != out_pass || d.pipeline_rid != out_pipe_rid) {
+				out_pass = d.pass_index;
+				out_pipe_rid = d.pipeline_rid;
+				out_set_rids[0] = 0;
+				out_set_rids[1] = 0;
+				has_out_pass = true;
+			}
+
+			uint32_t effective_mask = d.set_mask_and_flags;
+			uint64_t effective_sets[2] = { d.uniform_set_rids[0], d.uniform_set_rids[1] };
+			for (uint32_t s = 0; s < 2u; ++s) {
+				if ((effective_mask & (1u << s)) == 0u && in_set_rids[s] != 0ull && out_set_rids[s] != in_set_rids[s]) {
+					effective_mask |= (1u << s);
+					effective_sets[s] = in_set_rids[s];
+				}
+				if ((effective_mask & (1u << s)) != 0u) {
+					out_set_rids[s] = effective_sets[s];
+				}
+			}
+
 			RD::FastRefreshDispatchItem rd_d;
 			rd_d.pipeline = RID::from_uint64(d.pipeline_rid);
-			rd_d.uniform_sets[0] = RID::from_uint64(d.uniform_set_rids[0]);
-			rd_d.uniform_sets[1] = RID::from_uint64(d.uniform_set_rids[1]);
+			rd_d.uniform_sets[0] = RID::from_uint64(effective_sets[0]);
+			rd_d.uniform_sets[1] = RID::from_uint64(effective_sets[1]);
 			rd_d.indirect_args = RID::from_uint64(d.indirect_args_rid);
 			rd_d.pass_index = d.pass_index;
-			rd_d.set_mask = d.set_mask_and_flags;
+			rd_d.set_mask = effective_mask;
 			rd_d.indirect_byte_offset = d.indirect_byte_offset;
 			rd_d.groups_x = d.groups_x;
 			rd_d.groups_y = d.groups_y;
@@ -6087,6 +6177,15 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 	uint32_t succeeded_count = 0;
 	for (uint32_t k = 0; k < gpu_item_count; ++k) {
 		const BatchedGuardItem &item = get_gpu_item(k);
+		if (item.has_host_affine) {
+			item.slot->current_host = item.staged_current_host;
+			item.slot->previous_host = item.staged_previous_host;
+		}
+		if (item.has_scene_cull_update) {
+			item.slot->scene_cull_version = item.staged_scene_cull_version;
+			item.slot->scene_cull_local = item.staged_scene_cull_local;
+			item.slot->scene_cull_world = item.staged_scene_cull_world;
+		}
 		item.slot->request.common.present_seq = item.next_present_seq;
 		if (item.view_idx < item.owner->config.max_views && item.owner->views[item.view_idx].occupied) {
 			item.owner->views[item.view_idx].last_present = MAX(item.owner->views[item.view_idx].last_present, item.next_present_seq);
@@ -6105,6 +6204,15 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 
 	for (uint32_t k = 0; k < ld_item_count; ++k) {
 		const PendingLightDecalItem &ld = get_ld_item(k);
+		if (ld.has_host_affine) {
+			ld.slot->current_host = ld.staged_current_host;
+			ld.slot->previous_host = ld.staged_previous_host;
+		}
+		if (ld.has_scene_cull_update) {
+			ld.slot->scene_cull_version = ld.staged_scene_cull_version;
+			ld.slot->scene_cull_local = ld.staged_scene_cull_local;
+			ld.slot->scene_cull_world = ld.staged_scene_cull_world;
+		}
 		ld.slot->request.common.present_seq = ld.next_present_seq;
 		if (ld.view_idx < ld.owner->config.max_views && ld.owner->views[ld.view_idx].occupied) {
 			ld.owner->views[ld.view_idx].last_present = MAX(ld.owner->views[ld.view_idx].last_present, ld.next_present_seq);

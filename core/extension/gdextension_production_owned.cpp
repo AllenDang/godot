@@ -30,6 +30,7 @@
 
 #include "core/config/engine.h"
 #include "core/extension/gdextension_production_request.h"
+#include "core/extension/gdextension_production_wave.h"
 #include "core/extension/gdextension_scene_late_depth.h"
 #include "core/io/native_drain_diagnostic.h"
 #include "core/os/os.h"
@@ -703,8 +704,25 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 	LocalVector<RID> to_free;
 	LocalVector<PersistentSetEntry *> to_free_entries;
 	LocalVector<ProductionAttachment *> to_free_attachments;
+	ProductionWaveCloseDeferred deferred_wave_close;
 	{
 		Lock lock(*this);
+		for (uint32_t dev_slot = 0; dev_slot < RECORD_CAPACITY; ++dev_slot) {
+			if (!device_records.is_allocated(dev_slot)) {
+				continue;
+			}
+			DeviceRecord &dev = device_records[dev_slot];
+			if (dev.object == p_rd && !dev.pending_wave_buffers_to_dispose.is_empty()) {
+				for (uint32_t bi = 0; bi < dev.pending_wave_buffers_to_dispose.size(); ++bi) {
+					RDD::BufferID buf_id;
+					buf_id.id = dev.pending_wave_buffers_to_dispose[bi];
+					if (buf_id.id) {
+						deferred_wave_close.buffers_to_dispose.push_back(buf_id);
+					}
+				}
+				dev.pending_wave_buffers_to_dispose.clear();
+			}
+		}
 		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
 			for (uint32_t a_slot : *active_att) {
 				ProductionAttachment *attachment = production_attachments[a_slot];
@@ -713,7 +731,7 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 				}
 				const bool is_closing = production_attachment_is_closing_locked(*attachment, p_rd);
 				if (is_closing) {
-					production_waves_close_attachment_locked(*attachment, p_rd);
+					production_waves_close_attachment_locked(*attachment, deferred_wave_close);
 					// During natural close / ExitPrepare / production_close, engine_frame
 					// no longer advances; bulk-evict all cached sets once so dependent
 					// storage buffers and shaders unblock in a single frame cycle.
@@ -818,6 +836,37 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 		if (!to_free.is_empty()) {
 			bump_resource_permission_epoch();
 		}
+	}
+	if (!deferred_wave_close.leases_to_release.is_empty()) {
+		if (p_unlock_rd_around_free) {
+			p_rd->_thread_safe_.unlock();
+		}
+		for (uint32_t li = 0; li < deferred_wave_close.leases_to_release.size(); ++li) {
+			if (deferred_wave_close.leases_to_release[li].is_valid()) {
+				(void)deferred_wave_close.leases_to_release[li]->return_after_reads();
+				deferred_wave_close.leases_to_release[li].unref();
+			}
+		}
+		deferred_wave_close.leases_to_release.clear();
+		if (p_unlock_rd_around_free) {
+			p_rd->_thread_safe_.lock();
+		}
+	}
+	if (!deferred_wave_close.buffers_to_dispose.is_empty()) {
+		std::optional<MutexLock<Mutex>> rd_lock;
+		if (!p_unlock_rd_around_free) {
+			rd_lock.emplace(p_rd->_thread_safe_);
+		}
+		if (p_rd->driver && !p_rd->frames.is_empty()) {
+			for (uint32_t bi = 0; bi < deferred_wave_close.buffers_to_dispose.size(); ++bi) {
+				RenderingDevice::Buffer dispose_buf;
+				dispose_buf.driver_id = deferred_wave_close.buffers_to_dispose[bi];
+				dispose_buf.size = 0;
+				p_rd->frames[p_rd->frame].buffers_to_dispose_of.push_back(dispose_buf);
+			}
+			p_rd->frames_pending_resources_for_processing = uint32_t(p_rd->frames.size());
+		}
+		deferred_wave_close.buffers_to_dispose.clear();
 	}
 	if (to_free.is_empty()) {
 		return;

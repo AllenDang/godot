@@ -1937,6 +1937,78 @@ bool RenderingDeviceDriverMetal::_unspecialized_compute_key(const Ref<RenderingS
 	return true;
 }
 
+bool RenderingDeviceDriverMetal::_unspecialized_compute_header_key(const Ref<RenderingShaderContainerMetal> &p_container,
+		const RenderingShaderContainer::Shader &p_shader,
+		const RenderingShaderContainerMetal::StageData &p_stage_data,
+		bool p_effective_disable,
+		ComputePipelineHeaderKey &r_key) {
+	if (p_shader.code_compressed_bytes.size() > int64_t(INT32_MAX)) {
+		return false;
+	}
+	const ShaderReflection refl = p_container->get_shader_reflection();
+	const uint32_t uniform_sets_count = p_container->get_metal_shader_reflection().uniform_sets.size();
+	const bool uses_arg_bufs = p_container->mtl_reflection_data.uses_argument_buffers();
+	if (!refl.specialization_constants.is_empty() || (uses_arg_bufs && uniform_sets_count > 64u) || uniform_sets_count > refl.uniform_sets.size()) {
+		return false;
+	}
+	const RenderingShaderContainerMetal::HeaderData &hdr = p_container->mtl_reflection_data;
+	r_key = ComputePipelineHeaderKey{};
+	r_key.source_hash = p_stage_data.hash;
+	const int compressed_len = int(p_shader.code_compressed_bytes.size());
+	r_key.compressed_size = uint32_t(compressed_len);
+	if (compressed_len > 0) {
+		r_key.compressed_hash_lo = hash_murmur3_buffer(p_shader.code_compressed_bytes.ptr(), compressed_len, HASH_MURMUR3_SEED);
+		r_key.compressed_hash_hi = hash_murmur3_buffer(p_shader.code_compressed_bytes.ptr(), compressed_len, 0x9e3779b9u);
+	}
+	r_key.decompressed_size = p_shader.code_decompressed_size;
+	r_key.compression_flags = p_shader.code_compression_flags;
+	r_key.source_size = p_stage_data.source_size;
+	r_key.library_size = p_stage_data.library_size;
+	r_key.requested_flags = static_cast<uint32_t>(p_container->get_compile_flags());
+	r_key.msl_version = hdr.msl_version;
+	r_key.compiled_platform = uint32_t(hdr.profile.platform);
+	r_key.compiled_gpu_family = uint32_t(hdr.profile.gpu);
+	r_key.profile_min_os_version = hdr.profile.min_os_version;
+	r_key.binary_os_min_version = p_stage_data.library_size ? uint32_t(hdr.os_min_version) : UINT32_MAX;
+	r_key.packed_bits = (p_stage_data.compile_path_version & 0xffu) |
+			(p_effective_disable ? (1u << 8) : 0u) |
+			(p_stage_data.is_position_invariant ? (1u << 9) : 0u) |
+			(hdr.needs_debug_logging() ? (1u << 10) : 0u) |
+			(uses_arg_bufs ? (1u << 11) : 0u);
+	if (uses_arg_bufs) {
+		r_key.argument_buffer_count = uniform_sets_count;
+		for (uint32_t si = 0; si < uniform_sets_count; ++si) {
+			const Vector<ShaderUniform> &refl_set = refl.uniform_sets.ptr()[si];
+			for (uint32_t ui = 0; ui < refl_set.size(); ++ui) {
+				const UniformType ut = refl_set.ptr()[ui].type;
+				if (ut == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC || ut == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+					r_key.dynamic_buffer_mask |= (uint64_t(1) << si);
+					break;
+				}
+			}
+		}
+	}
+	uint32_t h = hash_murmur3_buffer(r_key.source_hash.data, sizeof(r_key.source_hash.data));
+	h = hash_murmur3_one_32(r_key.compressed_hash_lo, h);
+	h = hash_murmur3_one_32(r_key.compressed_hash_hi, h);
+	h = hash_murmur3_one_32(r_key.compressed_size, h);
+	h = hash_murmur3_one_32(r_key.decompressed_size, h);
+	h = hash_murmur3_one_32(r_key.compression_flags, h);
+	h = hash_murmur3_one_32(r_key.source_size, h);
+	h = hash_murmur3_one_32(r_key.library_size, h);
+	h = hash_murmur3_one_32(r_key.requested_flags, h);
+	h = hash_murmur3_one_32(r_key.msl_version, h);
+	h = hash_murmur3_one_32(r_key.compiled_platform, h);
+	h = hash_murmur3_one_32(r_key.compiled_gpu_family, h);
+	h = hash_murmur3_one_32(r_key.profile_min_os_version, h);
+	h = hash_murmur3_one_32(r_key.binary_os_min_version, h);
+	h = hash_murmur3_one_32(r_key.packed_bits, h);
+	h = hash_murmur3_one_32(r_key.argument_buffer_count, h);
+	h = hash_murmur3_one_64(r_key.dynamic_buffer_mask, h);
+	r_key.cached_hash = hash_fmix32(h);
+	return true;
+}
+
 Error RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready) {
 	if (archive_tearing_down.load(std::memory_order_acquire) || p_shader_container.is_null() || device == nullptr || device_properties == nullptr) {
 		return ERR_UNAVAILABLE;
@@ -1979,6 +2051,28 @@ Error RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Rende
 				(shader_data.library_size && (mtl_reflection_data.os_min_version.is_null() || mtl_reflection_data.os_min_version > device_properties->os_version))) {
 			return ERR_INVALID_DATA;
 		}
+		ComputePipelineHeaderKey header_key;
+		bool header_key_valid = false;
+		if (p_wait_ready && (shader_data.library_size || _shader_load_strategy == ShaderLoadStrategy::LAZY)) {
+			header_key_valid = _unspecialized_compute_header_key(shader_container, shader, shader_data, effective_disable, header_key);
+			if (header_key_valid) {
+				bool fast_cached = false;
+				{
+					MutexLock lock(pipeline_state_cache_mutex);
+					if (const ComputePipelineCacheKey *mapped_key = compute_pso_header_index.getptr(header_key)) {
+						if (ComputePipelineCacheEntry *existing_pso = compute_pso_cache.getptr(*mapped_key)) {
+							existing_pso->last_used_tick = ++compute_pso_cache_lru_clock;
+							fast_cached = true;
+						} else {
+							compute_pso_header_index.erase(header_key);
+						}
+					}
+				}
+				if (fast_cached) {
+					continue;
+				}
+			}
+		}
 		if (shader.code_decompressed_size > 0) {
 			decompressed_code.resize(shader.code_decompressed_size);
 			if (!shader_container->decompress_code(shader.code_compressed_bytes.ptr(), shader.code_compressed_bytes.size(), shader.code_compression_flags, decompressed_code.ptrw(), decompressed_code.size())) {
@@ -2009,6 +2103,12 @@ Error RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Rende
 					MutexLock lock(pipeline_state_cache_mutex);
 					if (ComputePipelineCacheEntry *existing_pso = compute_pso_cache.getptr(cache_key)) {
 						existing_pso->last_used_tick = ++compute_pso_cache_lru_clock;
+						if (header_key_valid) {
+							if (compute_pso_header_index.size() >= _max_compute_pso_cache_entries() * 2u) {
+								compute_pso_header_index.clear();
+							}
+							compute_pso_header_index.insert(header_key, cache_key);
+						}
 						already_cached = true;
 					}
 				}
@@ -2175,11 +2275,17 @@ Error RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Rende
 							entry.state = state;
 							entry.last_used_tick = ++compute_pso_cache_lru_clock;
 							ComputePipelineCacheKey key_copy;
-							if (inserted_new) {
+							if (inserted_new || header_key_valid) {
 								key_copy = cache_key;
 							}
 							_erase_failed_compute_pso_locked(cache_key);
 							compute_pso_cache.insert(std::move(cache_key), std::move(entry));
+							if (header_key_valid) {
+								if (compute_pso_header_index.size() >= _max_compute_pso_cache_entries() * 2u) {
+									compute_pso_header_index.clear();
+								}
+								compute_pso_header_index.insert(header_key, key_copy);
+							}
 							if (inserted_new) {
 								compute_pso_keys_by_library[key_copy.library_key].push_back(std::move(key_copy));
 							}
@@ -2374,6 +2480,31 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 		ERR_FAIL_COND_V(shader.code_compression_flags & ~uint32_t(RenderingShaderContainer::COMPRESSION_FLAG_ZSTD), RDD::ShaderID());
 		ERR_FAIL_COND_V(shader.code_compression_flags && !shader.code_decompressed_size, RDD::ShaderID());
 		ERR_FAIL_COND_V(shader_data.library_size > 0 && (mtl_reflection_data.os_min_version.is_null() || mtl_reflection_data.os_min_version > device_properties->os_version), RDD::ShaderID());
+
+#ifndef TESTS_ENABLED
+		if (shader_data.library_size && shader.shader_stage == RDD::ShaderStage::SHADER_STAGE_COMPUTE) {
+			ComputePipelineHeaderKey header_key;
+			if (_unspecialized_compute_header_key(shader_container, shader, shader_data, effective_disable, header_key)) {
+				bool fast_hit = false;
+				{
+					MutexLock lock(pipeline_state_cache_mutex);
+					if (const ComputePipelineCacheKey *mapped_key = compute_pso_header_index.getptr(header_key)) {
+						if (ComputePipelineCacheEntry *entry = compute_pso_cache.getptr(*mapped_key)) {
+							entry->last_used_tick = ++compute_pso_cache_lru_clock;
+							prewarmed_state = entry->state;
+							prewarmed_key = mapped_key->library_key;
+							fast_hit = true;
+						} else {
+							compute_pso_header_index.erase(header_key);
+						}
+					}
+				}
+				if (fast_hit) {
+					continue;
+				}
+			}
+		}
+#endif
 
 		if (shader.code_decompressed_size > 0) {
 			decompressed_code.resize(shader.code_decompressed_size);
@@ -3719,10 +3850,7 @@ void RenderingDeviceDriverMetal::_ios_maybe_relief_after_archive_release(bool p_
 		// so transient libMTLCompiler / MTLBinaryArchive slabs don't stay pinned on iOS.
 		// begin_segment() remains 100% free of synchronous malloc_zone_pressure_relief calls.
 		(void)_sweep_warm_lazy_libraries(last_segment_frame.load(std::memory_order_acquire), /*p_force_all=*/false);
-		const uint64_t relief_threshold = tight_4gb_ios
-				? IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES
-				: IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES_HIGH_MEM;
-		if (_ios_query_phys_footprint_bytes() > relief_threshold) {
+		if (tight_4gb_ios || _ios_query_phys_footprint_bytes() > IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES_HIGH_MEM) {
 			malloc_zone_pressure_relief(nullptr, 0);
 		}
 		ios_last_relief_cold_count.store(burst_count, std::memory_order_release);
@@ -5271,9 +5399,12 @@ void RenderingDeviceDriverMetal::_maybe_flush_compute_archive() {
 			}
 			const bool had_compute_activity = compute_archive_added_pipelines > 0 ||
 					total_compute_archive_hits.load(std::memory_order_relaxed) > 0;
+			const bool fast_aot_release = tight_4gb_ios && !compute_archive_dirty;
+			const uint32_t idle_limit = fast_aot_release ? ARCHIVE_WARMUP_IDLE_FRAMES_4GB_IOS_CLEAN : COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES;
+			const uint32_t max_frames_limit = fast_aot_release ? ARCHIVE_WARMUP_MAX_FRAMES_4GB_IOS_CLEAN : COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES;
 			const bool idle_ready = had_compute_activity &&
-					compute_archive_idle_frames >= COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES;
-			const bool ceiling_reached = compute_archive_open_frames >= COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES;
+					compute_archive_idle_frames >= idle_limit;
+			const bool ceiling_reached = compute_archive_open_frames >= max_frames_limit;
 			const bool pipeline_cap_reached = compute_archive_added_pipelines >= COMPUTE_ARCHIVE_MAX_PIPELINES;
 			if (!idle_ready && !ceiling_reached && !pipeline_cap_reached) {
 				return;
@@ -5616,10 +5747,14 @@ void RenderingDeviceDriverMetal::_maybe_release_pipeline_archive(uint32_t p_fram
 			++archive_idle_frames;
 		}
 		const bool had_render_activity = archive_added_pipelines > 0 || archive_count > 0;
+		const bool fast_aot_release = tight_4gb_ios && !archive_dirty;
+		const uint32_t idle_limit = fast_aot_release ? MIN(archive_warmup_idle_frames, ARCHIVE_WARMUP_IDLE_FRAMES_4GB_IOS_CLEAN) : archive_warmup_idle_frames;
+		const uint32_t min_frames_limit = fast_aot_release ? MIN(archive_warmup_min_frames, ARCHIVE_WARMUP_IDLE_FRAMES_4GB_IOS_CLEAN) : archive_warmup_min_frames;
+		const uint32_t max_frames_limit = fast_aot_release ? ARCHIVE_WARMUP_MAX_FRAMES_4GB_IOS_CLEAN : ARCHIVE_WARMUP_MAX_FRAMES;
 		const bool idle_ready = had_render_activity &&
-				archive_idle_frames >= archive_warmup_idle_frames &&
-				p_frames_drawn >= archive_warmup_min_frames;
-		const bool ceiling_reached = archive_open_frames >= ARCHIVE_WARMUP_MAX_FRAMES;
+				archive_idle_frames >= idle_limit &&
+				p_frames_drawn >= min_frames_limit;
+		const bool ceiling_reached = archive_open_frames >= max_frames_limit;
 		const bool pipeline_cap_reached = archive_added_pipelines >= ARCHIVE_WARMUP_MAX_PIPELINES;
 		if (!idle_ready && !ceiling_reached && !pipeline_cap_reached) {
 			return;
@@ -9105,6 +9240,7 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 			NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 			render_pso_cache.clear();
 			compute_pso_cache.clear();
+			compute_pso_header_index.clear();
 			failed_render_pso_keys.clear();
 			failed_compute_pso_keys.clear();
 			scatter_copy_pipeline_raw.store(nullptr, std::memory_order_release);

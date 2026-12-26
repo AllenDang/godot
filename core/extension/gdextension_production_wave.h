@@ -169,4 +169,15 @@ struct ResidentWavePool {
 	HashMap<uint64_t, Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> shared_depth_leases;
 };
 
+struct ProductionWaveCloseDeferred {
+	LocalVector<Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> leases_to_release;
+	LocalVector<RDD::BufferID> buffers_to_dispose;
+	uint32_t device_index = UINT32_MAX;
+	uint64_t device_epoch = 0;
+
+	bool is_empty() const {
+		return leases_to_release.is_empty() && buffers_to_dispose.is_empty();
+	}
+};
+
 } // namespace GDExtensionDeviceExit
