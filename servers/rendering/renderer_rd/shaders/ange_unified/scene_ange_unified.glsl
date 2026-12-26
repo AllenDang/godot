@@ -1285,12 +1285,12 @@ hvec4 fog_process(vec3 vertex) {
 #define ANGE_SCENE_INLINE_CAMERA_WATER
 #include "camera_water_inc.glsl"
 #endif
-#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM) && !defined(MODE_RENDER_MOTION_VECTORS) && !defined(MODE_WATER_PREPASS) && !defined(MODE_UNSHADED)
-#ifdef MODE_GBUFFER
+#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM) && !defined(MODE_RENDER_MOTION_VECTORS) && (!defined(MODE_WATER_PREPASS) || defined(SINGLE_LAYER_WATER)) && !defined(MODE_UNSHADED)
+#if defined(MODE_GBUFFER) && !defined(SINGLE_LAYER_WATER)
 #define ANGE_WATER_RECEIVER_WET_ONLY
 #endif
 #include "water_receiver_inc.glsl"
-#ifdef MODE_GBUFFER
+#if defined(MODE_GBUFFER) && !defined(SINGLE_LAYER_WATER)
 #undef ANGE_WATER_RECEIVER_WET_ONLY
 #endif
 #endif
