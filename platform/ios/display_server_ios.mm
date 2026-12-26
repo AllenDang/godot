@@ -71,7 +71,9 @@ int DisplayServerIOS::screen_get_dpi(int p_screen) const {
 	ERR_FAIL_INDEX_V(p_screen, screen_count, 72);
 
 	static int cached_dpi = 0;
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
 	static int cached_dpi_internal = 0;
+#endif
 	static dispatch_once_t once_token;
 	dispatch_once(&once_token, ^{
 		struct utsname systemInfo;
