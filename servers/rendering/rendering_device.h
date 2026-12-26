@@ -2329,8 +2329,13 @@ private:
 
 	bool pipeline_cache_enabled = false;
 	size_t pipeline_cache_size = 0;
-	uint64_t pipeline_cache_dirty_pipelines = 0;
+	std::atomic<uint64_t> pipeline_cache_dirty_pipelines{ 0 };
+	uint64_t pipeline_cache_saving_dirty_pipelines = 0;
+	size_t pipeline_cache_saving_target_size = 0;
+	bool pipeline_cache_saving_was_explicit_flush = false;
 	bool pipeline_cache_sync_saving = false;
+	std::atomic<bool> pipeline_cache_save_in_flight{ false };
+	std::atomic<bool> pipeline_cache_async_flush_requested{ false };
 #ifdef ANDROID_ENABLED
 	bool pipeline_cache_ram_released = false;
 	std::atomic<bool> pipeline_cache_ever_released_ram{ false };
@@ -2339,6 +2344,7 @@ private:
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 
 	Vector<uint8_t> _load_pipeline_cache();
+	bool _dispatch_pipeline_cache_save_async_locked(size_t p_target_size, bool p_explicit_flush);
 	static void _save_pipeline_cache(void *p_data);
 
 	struct ComputePipeline {
@@ -2402,8 +2408,10 @@ public:
 	bool raytracing_pipeline_is_valid(RID p_pipeline);
 
 	void update_pipeline_cache(bool p_closing = false, bool p_force_sync_flush = false);
+	Error flush_pipeline_cache_async();
 	void flush_and_stall_for_background();
 	void wait_pipeline_cache_pending_tasks();
+	bool wait_pipeline_cache_pending_tasks_bounded(uint32_t p_timeout_ms);
 	bool release_transition_memory(bool p_flush_pipeline_cache = true, bool p_release_pipeline_cache_ram = true, bool p_purge_compiler_heap = true, bool p_trim_cached_shader_ir = false);
 	static bool should_skip_post_release_pipeline_cache_save(bool p_ever_released_ram, bool p_ram_released, uint64_t p_dirty_pipelines);
 	static bool should_skip_post_release_pipeline_cache_overwrite(bool p_ever_released_ram, uint64_t p_new_blob_bytes, uint64_t p_existing_file_bytes);

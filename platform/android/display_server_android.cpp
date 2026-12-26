@@ -835,12 +835,26 @@ void DisplayServerAndroid::notify_surface_changed(int p_width, int p_height) {
 
 void DisplayServerAndroid::notify_application_paused() {
 #if defined(RD_ENABLED)
+	constexpr uint32_t kPauseFlushWaitBudgetMs = 800u;
+	OS *os = OS::get_singleton();
+	const uint64_t wait_start_ms = os != nullptr ? os->get_ticks_msec() : 0u;
 	if (std::shared_ptr<RendererRD::DeferredShaderWarmup> warmup = RendererRD::DeferredShaderWarmup::acquire_singleton()) {
 		warmup->set_paused(true);
-		warmup->wait_idle_bounded(300);
+		warmup->wait_idle_bounded(kPauseFlushWaitBudgetMs);
 	}
 	if (rendering_device && rendering_device->is_pipeline_cache_enabled()) {
-		rendering_device->update_pipeline_cache(false, true);
+		uint32_t remaining_ms = kPauseFlushWaitBudgetMs;
+		if (os != nullptr) {
+			const uint64_t now_ms = os->get_ticks_msec();
+			const uint64_t elapsed_ms = now_ms >= wait_start_ms ? (now_ms - wait_start_ms) : 0u;
+			remaining_ms = elapsed_ms < kPauseFlushWaitBudgetMs ? uint32_t(kPauseFlushWaitBudgetMs - elapsed_ms) : 0u;
+		}
+		const bool cache_idle = rendering_device->wait_pipeline_cache_pending_tasks_bounded(remaining_ms);
+		if (cache_idle) {
+			rendering_device->update_pipeline_cache(false, true);
+		} else {
+			(void)rendering_device->flush_pipeline_cache_async();
+		}
 	}
 #endif // defined(RD_ENABLED)
 }

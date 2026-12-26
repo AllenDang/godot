@@ -958,6 +958,10 @@ private:
 	String pipeline_cache_id;
 	HashMap<uint64_t, bool> has_comp_alpha;
 
+	void _fill_pipeline_cache_header(PipelineCacheHeader &r_header, uint32_t p_data_size, uint64_t p_data_hash) const;
+	bool _validate_pipeline_cache_blob(const Vector<uint8_t> &p_data, const uint8_t *&r_payload_ptr, size_t &r_payload_size) const;
+	Vector<uint8_t> _serialize_vk_pipeline_cache(VkPipelineCache p_vk_cache, size_t *r_actual_size, bool p_allow_reset_oversized, PipelineCacheSerializeStatus *r_status);
+
 public:
 	virtual void pipeline_free(PipelineID p_pipeline) override final;
 
@@ -971,9 +975,15 @@ public:
 	virtual void pipeline_cache_free() override final;
 	virtual size_t pipeline_cache_query_size() override final;
 	virtual Vector<uint8_t> pipeline_cache_serialize() override final;
+	virtual Vector<uint8_t> pipeline_cache_serialize_merged(const Vector<uint8_t> &p_existing_disk_blob, PipelineCacheSerializeStatus *r_status = nullptr) override final;
 	virtual bool pipeline_cache_has_active_compiles() const override final { return active_pipeline_compiles.load(std::memory_order_acquire) > 0; }
 	virtual bool pipeline_cache_tracks_dirty_compiles() const override final { return pipeline_cache_control_support; }
-	virtual uint64_t pipeline_cache_take_dirty_count() override final { return prewarm_dirty_pipelines.exchange(0u, std::memory_order_acq_rel); }
+	virtual uint64_t pipeline_cache_take_dirty_count() override final {
+		if (prewarm_dirty_pipelines.load(std::memory_order_acquire) == 0) {
+			return 0;
+		}
+		return prewarm_dirty_pipelines.exchange(0u, std::memory_order_acq_rel);
+	}
 	virtual bool pipeline_cache_release_ram() override final;
 	virtual void purge_compiler_heap() override final;
 	virtual uint64_t shader_trim_cached_ir() override final;
@@ -983,6 +993,8 @@ public:
 		pipelines_cache.load_rejected = false;
 		return rejected;
 	}
+	virtual void pipeline_cache_wait_pending_tasks() override final;
+	virtual bool pipeline_cache_wait_idle_bounded(uint32_t p_timeout_ms) override final;
 
 	/*******************/
 	/**** RENDERING ****/

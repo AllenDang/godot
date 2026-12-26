@@ -378,9 +378,21 @@ void Registry::production_native_stage_latch_budget_locked(ProductionRequest &p_
 			p_request.native_stage_latched_deadline_micros == p_budget.deadline_micros;
 	p_request.native_stage_budget = p_budget;
 	if (!same_latched) {
+		constexpr uint64_t kMinLatchedBudgetSliceUs = 16000u;
 		p_request.native_stage_latched_deadline_micros = p_budget.deadline_micros;
-		p_request.native_stage_budget_duration_us = p_budget.deadline_micros > now_us ? (p_budget.deadline_micros - now_us) : 0;
-		p_request.native_stage_slice_deadline_micros = p_budget.deadline_micros;
+		if (p_budget.deadline_micros == 0) {
+			p_request.native_stage_budget_duration_us = 0;
+			p_request.native_stage_slice_deadline_micros = 0;
+		} else if (p_budget.deadline_micros > now_us) {
+			p_request.native_stage_budget_duration_us = p_budget.deadline_micros - now_us;
+			p_request.native_stage_slice_deadline_micros = p_budget.deadline_micros;
+		} else {
+			// A wall-clock stall on the main thread or GPU crossed deadline_micros
+			// between entry validation and latch; preserve latching with a minimum
+			// positive slice so staged RECORD requests still get one valid attempt.
+			p_request.native_stage_budget_duration_us = kMinLatchedBudgetSliceUs;
+			p_request.native_stage_slice_deadline_micros = now_us + kMinLatchedBudgetSliceUs;
+		}
 		p_request.native_stage_slice_capture_ordinal = 0;
 		p_request.native_stage_slice_view_id = 0;
 		p_request.native_stage_slice_view_epoch = 0;

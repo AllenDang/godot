@@ -707,6 +707,14 @@ int32_t ange_rendering_device_release_transition_memory_v1(uint32_t p_flags) {
 #endif
 }
 
+int32_t ange_rendering_device_flush_pipeline_cache_async_v1() {
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (rd == nullptr) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	return int32_t(rd->flush_pipeline_cache_async());
+}
+
 void register_production_interfaces() {
 	GDExtension::register_interface_function("device_session_production_stage_output_history_static_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_stage_output_history_static_v2));
 	GDExtension::register_interface_function("device_session_production_prepare_output_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_prepare_output_v2));
@@ -961,6 +969,8 @@ void register_production_interfaces() {
 	GDExtension::register_interface_function("ange_pump_compute_frame_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_pump_compute_frame_v1));
 	static_assert(std::is_same_v<decltype(&ange_rendering_device_release_transition_memory_v1), int32_t (*)(uint32_t)>);
 	GDExtension::register_interface_function("ange_rendering_device_release_transition_memory_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_rendering_device_release_transition_memory_v1));
+	static_assert(std::is_same_v<decltype(&ange_rendering_device_flush_pipeline_cache_async_v1), int32_t (*)()>);
+	GDExtension::register_interface_function("ange_rendering_device_flush_pipeline_cache_async_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_rendering_device_flush_pipeline_cache_async_v1));
 	static_assert(std::is_same_v<decltype(&ange_invoke_frame_start_camera_v1), int32_t (*)(uint64_t, uint64_t)>);
 	GDExtension::register_interface_function("ange_invoke_frame_start_camera_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_invoke_frame_start_camera_v1));
 	GDExtension::register_interface_function("ange_production_prepare_batch_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_production_prepare_batch_v1));
