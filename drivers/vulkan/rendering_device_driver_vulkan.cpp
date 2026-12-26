@@ -171,9 +171,9 @@ static uint64_t _vulkan_respv_shader_bytes(const respv::Shader &p_shader) {
 #endif
 
 uint32_t vulkan_resolve_max_descriptor_sets_per_pool(uint32_t p_configured, bool p_is_mobile) {
-	constexpr uint32_t kMobileMinDescriptorSetsPerPool = 256u;
-	constexpr uint32_t kDesktopMinDescriptorSetsPerPool = 256u;
-	return MAX<uint32_t>(p_configured, p_is_mobile ? kMobileMinDescriptorSetsPerPool : kDesktopMinDescriptorSetsPerPool);
+	constexpr uint32_t kMinDescriptorSetsPerPool = 256u;
+	(void)p_is_mobile;
+	return MAX<uint32_t>(p_configured, kMinDescriptorSetsPerPool);
 }
 
 #include <thirdparty/misc/smolv.h>
