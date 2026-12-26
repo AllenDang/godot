@@ -1096,6 +1096,9 @@ void ShaderRD::_rollback_cache_load(Vector<RID> &r_variants, Vector<Vector<uint8
 void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) {
 	uint32_t variant = group_to_variant_map[p_data.group][p_variant];
 	if (!variants_enabled[variant]) {
+		if (p_data.version->variants[variant].is_valid()) {
+			RD::get_singleton()->free_rid(p_data.version->variants[variant]);
+		}
 		p_data.version->variants.write[variant] = RID();
 		return; // Variant is disabled, return.
 	}
@@ -1207,6 +1210,10 @@ void ShaderRD::_allocate_placeholders(Version *p_version, int p_group) {
 
 	for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
 		int variant_id = group_to_variant_map[p_group][i];
+		if (!variants_enabled[variant_id]) {
+			p_version->variants.write[variant_id] = RID();
+			continue;
+		}
 		RID shader = RD::get_singleton()->shader_create_placeholder();
 		{
 			p_version->variants.write[variant_id] = shader;
@@ -1272,11 +1279,8 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 
 	if (!all_valid) {
 		// Clear versions if they exist.
-		for (int i = 0; i < variant_defines.size(); i++) {
-			if (!variants_enabled[i] || !_version_group_enabled(p_version, variant_defines[i].group)) {
-				continue; // Disabled.
-			}
-			if (!p_version->variants[i].is_null()) {
+		for (int i = 0; i < p_version->variants.size(); i++) {
+			if (p_version->variants[i].is_valid()) {
 				RD::get_singleton()->free_rid(p_version->variants[i]);
 			}
 		}

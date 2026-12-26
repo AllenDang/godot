@@ -1095,9 +1095,12 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_release(GDExtensionQual
 	ticket->admission_closed = true;
 	bridge->acknowledge_ticket_locked(ticket);
 	if (ticket->ticket_slot < QualificationBridge::TICKET_CAPACITY && bridge->tickets.get_const(ticket->ticket_slot) == ticket) {
-		bridge->record_acknowledged_ticket_origin_locked(ticket);
+		bridge->record_acknowledged_ticket_origin_locked(ticket, bridge->has_live_swapchain(rd) ? QualificationBridge::TICKET_LIVE_RETIRED_CAP : UINT32_MAX);
 		bridge->untrack_ticket_locked(ticket->ticket_slot, ticket);
 		memdelete(ticket);
+	}
+	if (bridge->resource_acknowledged_count > 0) {
+		bridge->collect_retired_children_locked(bridge->storage_retired_cap_for(rd), bridge->has_live_swapchain(rd));
 	}
 	--bridge->children;
 	--records[bridge->library].private_refs;

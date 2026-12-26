@@ -649,6 +649,12 @@ RID RenderAngeUnified::_render_buffers_get_normal_texture(Ref<RenderSceneBuffers
 	return RID();
 }
 
+RID RenderAngeUnified::_render_buffers_get_particle_collision_normal_texture(Ref<RenderSceneBuffersRD> p_render_buffers) {
+	// RenderAngeUnified stores world-space octahedral compact normals rather than ForwardClustered
+	// view-space RGB normals; return RID() so particle collision uses the 3-tap depth-derivative fallback.
+	return RID();
+}
+
 RID RenderAngeUnified::_render_buffers_get_velocity_texture(Ref<RenderSceneBuffersRD> p_render_buffers) {
 	if (p_render_buffers.is_null() || !p_render_buffers->has_velocity_buffer(false)) {
 		return RID();

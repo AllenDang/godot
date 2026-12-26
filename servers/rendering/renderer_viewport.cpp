@@ -501,13 +501,14 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 		num_viewports_with_motion_vectors += int(_viewport_requires_motion_vectors(p_viewport)) - int(before);
 	}
 	if ((scenario_draw_canvas_bg || can_draw_3d) && (!p_viewport->render_buffers.is_valid() || blur_changed || physical != p_viewport->postfx.physical_dof)) {
+		const bool had_render_buffers = p_viewport->render_buffers.is_valid();
 		p_viewport->postfx.physical_dof = physical;
-		if (p_viewport->render_buffers.is_null()) {
+		if (!had_render_buffers) {
 			p_viewport->render_buffers = RSG::scene->render_buffers_create();
 		}
 
 		const RID viewport_rid = p_viewport->self;
-		_configure_3d_render_buffers(p_viewport);
+		_configure_3d_render_buffers(p_viewport, !had_render_buffers);
 		p_viewport = viewport_owner.get_or_null(viewport_rid);
 		if (!p_viewport) {
 			return;
@@ -2803,6 +2804,16 @@ void RendererViewport::ensure_active_3d_viewport_render_buffers() {
 				vp->size.width <= 1 || vp->size.height <= 1 || !RSG::scene->is_camera(vp->camera)) {
 			continue;
 		}
+		const bool physical = !vp->transparent_bg && vp->postfx.profile == ViewportPostFX::MOBILE &&
+				RSG::scene->camera_uses_physical_dof(vp->camera, vp->scenario);
+		const bool blur = RendererEnvironmentStorage::get_singleton()->has_motion_blur() &&
+				RSG::scene->camera_uses_motion_blur(vp->camera, vp->scenario);
+		if (blur != vp->postfx.motion_blur) {
+			const bool before = _viewport_requires_motion_vectors(vp);
+			vp->postfx.motion_blur = blur;
+			num_viewports_with_motion_vectors += int(_viewport_requires_motion_vectors(vp)) - int(before);
+		}
+		vp->postfx.physical_dof = physical;
 		vp->render_buffers = RSG::scene->render_buffers_create();
 		_configure_3d_render_buffers(vp, true);
 	}
@@ -2822,6 +2833,16 @@ bool RendererViewport::viewport_prepare_frame_start_camera_target(RID p_viewport
 		return false;
 	}
 	if (!viewport->render_buffers.is_valid()) {
+		const bool physical = !viewport->transparent_bg && viewport->postfx.profile == ViewportPostFX::MOBILE &&
+				RSG::scene->camera_uses_physical_dof(viewport->camera, viewport->scenario);
+		const bool blur = RendererEnvironmentStorage::get_singleton()->has_motion_blur() &&
+				RSG::scene->camera_uses_motion_blur(viewport->camera, viewport->scenario);
+		if (blur != viewport->postfx.motion_blur) {
+			const bool before = _viewport_requires_motion_vectors(viewport);
+			viewport->postfx.motion_blur = blur;
+			num_viewports_with_motion_vectors += int(_viewport_requires_motion_vectors(viewport)) - int(before);
+		}
+		viewport->postfx.physical_dof = physical;
 		viewport->render_buffers = RSG::scene->render_buffers_create();
 		_configure_3d_render_buffers(viewport, true);
 		viewport = viewport_owner.get_or_null(p_viewport);
@@ -2853,6 +2874,16 @@ bool RendererViewport::viewport_ensure_frame_start_camera_capture(RID p_viewport
 		return false;
 	}
 	if (!viewport->render_buffers.is_valid()) {
+		const bool physical = !viewport->transparent_bg && viewport->postfx.profile == ViewportPostFX::MOBILE &&
+				RSG::scene->camera_uses_physical_dof(viewport->camera, viewport->scenario);
+		const bool blur = RendererEnvironmentStorage::get_singleton()->has_motion_blur() &&
+				RSG::scene->camera_uses_motion_blur(viewport->camera, viewport->scenario);
+		if (blur != viewport->postfx.motion_blur) {
+			const bool before = _viewport_requires_motion_vectors(viewport);
+			viewport->postfx.motion_blur = blur;
+			num_viewports_with_motion_vectors += int(_viewport_requires_motion_vectors(viewport)) - int(before);
+		}
+		viewport->postfx.physical_dof = physical;
 		viewport->render_buffers = RSG::scene->render_buffers_create();
 		_configure_3d_render_buffers(viewport, true);
 		viewport = viewport_owner.get_or_null(p_viewport);

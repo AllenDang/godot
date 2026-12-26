@@ -1384,10 +1384,7 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 				}
 			}
 			if (reg.viewport_rid.is_valid()) {
-				if (effective_reflection_probe) {
-					continue;
-				}
-				if (p_source_viewport.is_valid() && p_source_viewport != reg.viewport_rid) {
+				if (effective_reflection_probe || p_source_viewport != reg.viewport_rid) {
 					continue;
 				}
 			}

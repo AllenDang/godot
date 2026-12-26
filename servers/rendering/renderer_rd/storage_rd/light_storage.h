@@ -214,6 +214,7 @@ public:
 		float sort_weight = 1.0f;
 		bool is_gpu_topk = false;
 		uint32_t count = 1;
+		bool volumetric = false;
 	};
 
 private:

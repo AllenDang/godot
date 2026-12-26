@@ -1374,7 +1374,28 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					attachment->persistent_set_mark_evicted(entry);
 					cleanup_wave_on_error(true);
 				} else {
-					// Attachment was already closed; clear wave without touching attachment.
+					// Attachment was already closed; free RID, release free-event reservation, and delete entry.
+					if (rd != nullptr) {
+						if (entry->physical.event_capacity_reserved) {
+							rd->_qualification_release_free_event(&entry->physical);
+						}
+						unlock_mutex_for_call();
+						bool should_free = false;
+						{
+							MutexLock rd_lock(rd->_thread_safe_);
+							if (RenderingDevice::UniformSet *us = rd->uniform_set_owner.get_or_null(rid)) {
+								if (us->qualification_return == &entry->physical) {
+									us->qualification_return = nullptr;
+								}
+								should_free = true;
+							}
+						}
+						if (should_free) {
+							rd->free_rid(rid);
+						}
+						relock_mutex_after_call();
+					}
+					memdelete(entry);
 					cleanup_wave_on_error(false);
 				}
 				return fail(3u, wave_result(ERR_BUSY, 16u));
@@ -2440,6 +2461,28 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 					rechecked_att->persistent_set_push_live(new_entry);
 					production_persistent_set_index_deps_locked(*rechecked_att, *new_entry);
 					rechecked_att->persistent_set_mark_evicted(new_entry);
+				} else {
+					if (target_rd != nullptr) {
+						if (new_entry->physical.event_capacity_reserved) {
+							target_rd->_qualification_release_free_event(&new_entry->physical);
+						}
+						unlock_mutex_for_call();
+						bool should_free = false;
+						{
+							MutexLock rd_lock(target_rd->_thread_safe_);
+							if (RenderingDevice::UniformSet *us = target_rd->uniform_set_owner.get_or_null(created_rid)) {
+								if (us->qualification_return == &new_entry->physical) {
+									us->qualification_return = nullptr;
+								}
+								should_free = true;
+							}
+						}
+						if (should_free) {
+							target_rd->free_rid(created_rid);
+						}
+						relock_mutex_after_call();
+					}
+					memdelete(new_entry);
 				}
 				r_result->exec_state = ANGE_WAVE_EXEC_STALE_DEVICE_EPOCH_V1;
 				r_result->status = wave_result(OK);

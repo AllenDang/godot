@@ -539,6 +539,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			uint32_t buf_idx = 0u;
 			Vector3 world_pos;
 			float radius = 0.0f;
+			bool volumetric = false;
 		};
 		auto inject_particle_lights = [&](const LocalVector<RendererRD::LightStorage::ParticleOmniLightEntry> &p_entries, uint32_t p_type_code, uint32_t &r_min_idx) {
 			if (p_entries.is_empty()) {
@@ -558,6 +559,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 					uint32_t *existing_slot = slot_by_buf_idx.getptr(buf_idx);
 					if (existing_slot) {
 						MergedParticleLight &m = merged[*existing_slot];
+						m.volumetric |= pe.volumetric;
 						const Vector3 delta = pe.world_position - m.world_pos;
 						const float dist = delta.length();
 						if (dist + rad <= m.radius) {
@@ -574,7 +576,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 						}
 					} else {
 						slot_by_buf_idx.insert(buf_idx, merged.size());
-						merged.push_back({ buf_idx, pe.world_position, rad });
+						merged.push_back({ buf_idx, pe.world_position, rad, pe.volumetric });
 					}
 				}
 			}
@@ -595,8 +597,9 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 				ze.radius = rad;
 				ze.min_view_z = min_vz;
 				ze.max_view_z = max_vz;
-				ze.contributes = (p_has_water || all_gbuf_receivers_or != 0u);
-				ze.volumetric = false;
+				ze.volumetric = m.volumetric;
+				ze.contributes = (p_has_water || all_gbuf_receivers_or != 0u) ||
+						(ze.volumetric && (NearVolumetricFog::mode(rb.ptr()) == 2 || (p_render_data->fog_volumes && p_render_data->fog_volumes->size() != 0)));
 				scratch_zbin_entries.push_back(ze);
 				lights.types |= 1u << p_type_code;
 				lights.visible_types |= 1u << p_type_code;
@@ -604,6 +607,20 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		};
 		inject_particle_lights(light_storage->get_frame_particle_omni_lights(), 0u, particle_omni_min_idx);
 		inject_particle_lights(light_storage->get_frame_particle_spot_lights(), 1u, particle_spot_min_idx);
+	}
+
+	// When total lights exceed the 128-light Z-bin cap, prioritize contributing
+	// nearest-to-camera lights first so tail spot/particle lights are not starved.
+	if (scratch_zbin_entries.size() > ANGE_ZBIN_MAX_LIGHTS) {
+		std::sort(
+				scratch_zbin_entries.ptr(),
+				scratch_zbin_entries.ptr() + scratch_zbin_entries.size(),
+				[](const ZBinLightGrid::LightEntry &a, const ZBinLightGrid::LightEntry &b) {
+					if (a.contributes != b.contributes) {
+						return a.contributes;
+					}
+					return a.min_view_z < b.min_view_z;
+				});
 	}
 
 	// Match RenderSceneDataRD's framebuffer Y flip and clip-space TAA jitter.
@@ -2915,6 +2932,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				if (!defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
 					RID rp_cf_set = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_CUSTOM_FORWARD, true);
 					RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_cf_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+					params.allow_reflection_probes = quality.local_reflections;
 					params.forward_features = base_forward_features;
 					params.framebuffer_format = post_fmt;
 					params.subpass = 0;
@@ -2955,6 +2973,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (!defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
 				RID rp_cf_set = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_CUSTOM_FORWARD, true);
 				RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_cf_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+				params.allow_reflection_probes = quality.local_reflections;
 				params.forward_features = base_forward_features;
 				params.framebuffer_format = main_fb_fmt;
 				params.subpass = forward_subpass;

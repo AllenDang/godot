@@ -619,6 +619,13 @@ void vertex_shader(in vec3 vertex,
 		if (light_index == 0xFF) {
 			break;
 		}
+		float omni_inv_radius = omni_lights.data[light_index].inv_radius;
+		if (omni_inv_radius < 0.0) {
+			break;
+		}
+		if (omni_inv_radius == 0.0) {
+			continue;
+		}
 		light_process_omni_vertex(light_index, vertex, view, normal, roughness, diffuse_light.rgb, specular_light.rgb);
 	}
 
@@ -628,6 +635,13 @@ void vertex_shader(in vec3 vertex,
 		uint light_index = (i > 3) ? ((spot_light_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_light_indices.x >> (i * 8)) & 0xFF);
 		if (light_index == 0xFF) {
 			break;
+		}
+		float spot_inv_radius = spot_lights.data[light_index].inv_radius;
+		if (spot_inv_radius < 0.0) {
+			break;
+		}
+		if (spot_inv_radius == 0.0) {
+			continue;
 		}
 		light_process_spot_vertex(light_index, vertex, view, normal, roughness, diffuse_light.rgb, specular_light.rgb);
 	}
@@ -1203,7 +1217,12 @@ mat4 ange_get_view_matrix() {
 
 #endif
 
-#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM) && !defined(MODE_RENDER_MOTION_VECTORS) && !defined(MODE_WATER_PREPASS) && !defined(FOG_DISABLED) && (!defined(MODE_GBUFFER) || defined(MODE_UNSHADED) || defined(EMISSION_USED) || defined(USE_MULTIVIEW))
+#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM) && !defined(MODE_RENDER_MOTION_VECTORS) && !defined(MODE_WATER_PREPASS) && (!defined(MODE_GBUFFER) || defined(MODE_UNSHADED) || defined(EMISSION_USED) || defined(USE_MULTIVIEW))
+#ifdef FOG_DISABLED
+#define SKY_RADIANCE_SAMPLE_ONLY
+#include "../environment/mobile_fog_transport_inc.glsl"
+#undef SKY_RADIANCE_SAMPLE_ONLY
+#else
 #define ANGE_SCENE_INLINE_FOG_FUNCS
 #include "../environment/mobile_fog_transport_inc.glsl"
 #include "native_local_fog_inc.glsl"
@@ -1257,6 +1276,7 @@ hvec4 fog_process(vec3 vertex) {
 	return hvec4(fog_color, fog_amount);
 }
 
+#endif
 #endif
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM) && !defined(MODE_RENDER_MOTION_VECTORS) && !defined(MODE_WATER_PREPASS) && (!defined(MODE_GBUFFER) || defined(MODE_UNSHADED) || defined(EMISSION_USED) || defined(USE_MULTIVIEW))
@@ -1875,13 +1895,24 @@ void main() {
 		hvec3 geo_normal = normalize(raw_geo_normal);
 #endif
 		uvec2 decal_indices_gb = instances.data[draw_call.instance_index].decals;
+		uint instance_layer_mask_gb = instances.data[draw_call.instance_index].layer_mask;
 		for (uint i = 0; i < decal_count_gb; i++) {
 			uint decal_index = (i > 3) ? ((decal_indices_gb.y >> ((i - 4) * 8)) & 0xFF) : ((decal_indices_gb.x >> (i * 8)) & 0xFF);
 			if (decal_index == 0xFF) {
 				break;
 			}
+			float decal_inv_ext_x = decals.data[decal_index].inv_extents.x;
+			if (decal_inv_ext_x < 0.0) {
+				break;
+			}
+			if (decal_inv_ext_x == 0.0) {
+				continue;
+			}
 			vec3 uv_local = (decals.data[decal_index].xform * vec4(vertex, 1.0)).xyz;
 			if (any(lessThan(uv_local, vec3(0.0, -1.0, 0.0))) || any(greaterThan(uv_local, vec3(1.0)))) {
+				continue;
+			}
+			if (!bool(decals.data[decal_index].mask & instance_layer_mask_gb)) {
 				continue;
 			}
 			float fade = pow(1.0 - abs(uv_local.y), uv_local.y > 0.0 ? decals.data[decal_index].upper_fade : decals.data[decal_index].lower_fade);
@@ -1918,11 +1949,14 @@ void main() {
 				}
 			}
 			if (decals.data[decal_index].emission_rect != vec4(0.0)) {
-				vec3 dem = (sc_decal_use_mipmaps()
-								? textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, ddx * decals.data[decal_index].emission_rect.zw, ddy * decals.data[decal_index].emission_rect.zw)
-								: textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0))
-								   .xyz;
-				emission += hvec3(dem * decals.data[decal_index].emission_energy * fade);
+				vec4 decal_emission = sc_decal_use_mipmaps()
+						? textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, ddx * decals.data[decal_index].emission_rect.zw, ddy * decals.data[decal_index].emission_rect.zw)
+						: textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0);
+#ifdef PREMUL_ALPHA_USED
+				emission += hvec3(decal_emission.rgb * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * decal_emission.a * fade * float(alpha));
+#else
+				emission += hvec3(decal_emission.rgb * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * decal_emission.a * fade);
+#endif
 			}
 		}
 	}
@@ -2152,13 +2186,24 @@ void main() {
 	uint decal_count = sc_decals(8);
 	if (decal_count > 0u) {
 		uvec2 decal_indices = instances.data[draw_call.instance_index].decals;
+		uint instance_layer_mask = instances.data[draw_call.instance_index].layer_mask;
 		for (uint i = 0; i < decal_count; i++) {
 			uint decal_index = (i > 3) ? ((decal_indices.y >> ((i - 4) * 8)) & 0xFF) : ((decal_indices.x >> (i * 8)) & 0xFF);
 			if (decal_index == 0xFF) {
 				break;
 			}
+			float decal_inv_ext_x = decals.data[decal_index].inv_extents.x;
+			if (decal_inv_ext_x < 0.0) {
+				break;
+			}
+			if (decal_inv_ext_x == 0.0) {
+				continue;
+			}
 			vec3 uv_local = (decals.data[decal_index].xform * vec4(vertex, 1.0)).xyz;
 			if (any(lessThan(uv_local, vec3(0.0, -1.0, 0.0))) || any(greaterThan(uv_local, vec3(1.0)))) {
+				continue;
+			}
+			if (!bool(decals.data[decal_index].mask & instance_layer_mask)) {
 				continue;
 			}
 			float fade = pow(1.0 - abs(uv_local.y), uv_local.y > 0.0 ? decals.data[decal_index].upper_fade : decals.data[decal_index].lower_fade);
@@ -2174,13 +2219,35 @@ void main() {
 				decal_albedo *= decals.data[decal_index].modulate;
 				decal_albedo.a *= fade;
 				albedo = hvec3(mix(vec3(albedo), decal_albedo.rgb, decal_albedo.a * decals.data[decal_index].albedo_mix));
+				if (decals.data[decal_index].normal_rect != vec4(0.0)) {
+					vec3 dn = (sc_decal_use_mipmaps()
+									? textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].normal_rect.zw + decals.data[decal_index].normal_rect.xy, ddx * decals.data[decal_index].normal_rect.zw, ddy * decals.data[decal_index].normal_rect.zw)
+									: textureLod(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].normal_rect.zw + decals.data[decal_index].normal_rect.xy, 0.0))
+									  .xyz;
+					dn.xy = dn.xy * vec2(2.0, -2.0) - vec2(1.0, -1.0);
+					dn.z = sqrt(max(0.0, 1.0 - dot(dn.xy, dn.xy)));
+					dn = (decals.data[decal_index].normal_xform * dn.xzy).xyz;
+					normal = hvec3(normalize(mix(vec3(normal), dn, decal_albedo.a)));
+				}
+				if (decals.data[decal_index].orm_rect != vec4(0.0)) {
+					vec3 dorm = (sc_decal_use_mipmaps()
+									? textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].orm_rect.zw + decals.data[decal_index].orm_rect.xy, ddx * decals.data[decal_index].orm_rect.zw, ddy * decals.data[decal_index].orm_rect.zw)
+									: textureLod(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].orm_rect.zw + decals.data[decal_index].orm_rect.xy, 0.0))
+										.xyz;
+					ao = half(mix(float(ao), dorm.r, decal_albedo.a));
+					roughness = half(mix(float(roughness), dorm.g, decal_albedo.a));
+					metallic = half(mix(float(metallic), dorm.b, decal_albedo.a));
+				}
 			}
 			if (decals.data[decal_index].emission_rect != vec4(0.0)) {
-				vec3 dem = (sc_decal_use_mipmaps()
-								? textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, ddx * decals.data[decal_index].emission_rect.zw, ddy * decals.data[decal_index].emission_rect.zw)
-								: textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0))
-								   .xyz;
-				emission += hvec3(dem * decals.data[decal_index].emission_energy * fade);
+				vec4 decal_emission = sc_decal_use_mipmaps()
+						? textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, ddx * decals.data[decal_index].emission_rect.zw, ddy * decals.data[decal_index].emission_rect.zw)
+						: textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0);
+#ifdef PREMUL_ALPHA_USED
+				emission += hvec3(decal_emission.rgb * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * decal_emission.a * fade * float(alpha));
+#else
+				emission += hvec3(decal_emission.rgb * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * decal_emission.a * fade);
+#endif
 			}
 		}
 	}
@@ -2682,13 +2749,14 @@ void main() {
 		uint zbin_light_count = ange_unified.capsule_and_zbin_counts.w;
 		uvec2 tiles = max(ange_unified.capsule_and_zbin_counts.yz, uvec2(1u));
 		uvec2 tile = min(uvec2(gl_FragCoord.xy * ange_unified.zbin_depth_params.z), tiles - 1u);
-		uint tile_base = 256u + 4u * (tile.y * tiles.x + tile.x);
+		uint tile_base = 192u + 4u * (tile.y * tiles.x + tile.x);
 		bool tile_empty = (water_grid != 0u) && (zbin_light_count == 0u || (zbin_light_count <= 32u && zbin_grid.data[tile_base] == 0u));
 		if (!tile_empty) {
 			int slice = clamp(int(floor(log2(max(-vertex.z, 0.001)) * ange_unified.zbin_depth_params.x + ange_unified.zbin_depth_params.y)), 0, 63);
 			uvec2 slots = uvec2(128u, 0u);
 			if (water_grid != 0u && zbin_light_count != 0u) {
-				slots = uvec2(zbin_grid.data[128u + uint(slice) * 2u], min(127u, zbin_grid.data[129u + uint(slice) * 2u]));
+				uint packed_slots = zbin_grid.data[128u + uint(slice)];
+				slots = uvec2(packed_slots & 0xffffu, min(127u, packed_slots >> 16u));
 			}
 			uint word = slots.x >> 5u;
 			uint mask = 0u;
@@ -2715,10 +2783,10 @@ void main() {
 					type = packed >> 30u;
 					light_index = packed & 0x3fffffffu;
 					uint layers = instances.data[draw_call.instance_index].layer_mask;
-					if (omni_count != 0u && type == 0u && (omni_lights.data[light_index].mask & layers) == 0u) {
+					if (omni_count != 0u && type == 0u && ((omni_lights.data[light_index].mask & layers) == 0u || omni_lights.data[light_index].inv_radius <= 0.0)) {
 						continue;
 					}
-					if (spot_count != 0u && type == 1u && (spot_lights.data[light_index].mask & layers) == 0u) {
+					if (spot_count != 0u && type == 1u && ((spot_lights.data[light_index].mask & layers) == 0u || spot_lights.data[light_index].inv_radius <= 0.0)) {
 						continue;
 					}
 					if (area_count != 0u && type == 2u && (area_lights.data[light_index].mask & layers) == 0u) {
@@ -2739,6 +2807,9 @@ void main() {
 					if (light_index == 255u) {
 						continue;
 					}
+					if ((type == 0u && omni_lights.data[light_index].inv_radius <= 0.0) || (type == 1u && spot_lights.data[light_index].inv_radius <= 0.0)) {
+						continue;
+					}
 				}
 				if (omni_count != 0u && type == 0u) {
 #else
@@ -2751,6 +2822,13 @@ void main() {
 		uint light_index = (i > 3) ? ((omni_indices.y >> ((i - 4) * 8)) & 0xFF) : ((omni_indices.x >> (i * 8)) & 0xFF);
 		if (light_index == 0xFF) {
 			break;
+		}
+		float omni_inv_radius = omni_lights.data[light_index].inv_radius;
+		if (omni_inv_radius < 0.0) {
+			break;
+		}
+		if (omni_inv_radius == 0.0) {
+			continue;
 		}
 #endif
 					light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
@@ -2786,6 +2864,13 @@ void main() {
 		uint light_index = (i > 3) ? ((spot_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_indices.x >> (i * 8)) & 0xFF);
 		if (light_index == 0xFF) {
 			break;
+		}
+		float spot_inv_radius = spot_lights.data[light_index].inv_radius;
+		if (spot_inv_radius < 0.0) {
+			break;
+		}
+		if (spot_inv_radius == 0.0) {
+			continue;
 		}
 #endif
 					light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),

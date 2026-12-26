@@ -661,8 +661,15 @@ void vertex_shader(in vec3 vertex,
 	uvec2 omni_light_indices = instances.data[instance_index].omni_lights;
 	for (uint i = 0; i < omni_light_count; i++) {
 		uint light_index = (i > 3) ? ((omni_light_indices.y >> ((i - 4) * 8)) & 0xFF) : ((omni_light_indices.x >> (i * 8)) & 0xFF);
-		if (i > 0 && light_index == 0xFF) {
+		if (light_index == 0xFF) {
 			break;
+		}
+		float omni_inv_radius = omni_lights.data[light_index].inv_radius;
+		if (omni_inv_radius < 0.0) {
+			break;
+		}
+		if (omni_inv_radius == 0.0) {
+			continue;
 		}
 
 		light_process_omni_vertex(light_index, vertex, view, normal, roughness, diffuse_light.rgb, specular_light.rgb);
@@ -672,8 +679,15 @@ void vertex_shader(in vec3 vertex,
 	uvec2 spot_light_indices = instances.data[instance_index].spot_lights;
 	for (uint i = 0; i < spot_light_count; i++) {
 		uint light_index = (i > 3) ? ((spot_light_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_light_indices.x >> (i * 8)) & 0xFF);
-		if (i > 0 && light_index == 0xFF) {
+		if (light_index == 0xFF) {
 			break;
+		}
+		float spot_inv_radius = spot_lights.data[light_index].inv_radius;
+		if (spot_inv_radius < 0.0) {
+			break;
+		}
+		if (spot_inv_radius == 0.0) {
+			continue;
 		}
 
 		light_process_spot_vertex(light_index, vertex, view, normal, roughness, diffuse_light.rgb, specular_light.rgb);
