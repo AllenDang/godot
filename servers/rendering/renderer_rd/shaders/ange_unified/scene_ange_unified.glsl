@@ -1220,11 +1220,13 @@ mat4 ange_get_view_matrix() {
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM) && !defined(MODE_RENDER_MOTION_VECTORS) && !defined(MODE_WATER_PREPASS) && (!defined(MODE_GBUFFER) || defined(MODE_UNSHADED) || defined(EMISSION_USED) || defined(USE_MULTIVIEW))
 #ifdef FOG_DISABLED
 #define SKY_RADIANCE_SAMPLE_ONLY
+#endif
 #include "../environment/mobile_fog_transport_inc.glsl"
+#ifdef FOG_DISABLED
 #undef SKY_RADIANCE_SAMPLE_ONLY
-#else
+#endif
+#ifndef FOG_DISABLED
 #define ANGE_SCENE_INLINE_FOG_FUNCS
-#include "../environment/mobile_fog_transport_inc.glsl"
 #include "native_local_fog_inc.glsl"
 
 hvec4 fog_process(vec3 vertex) {
