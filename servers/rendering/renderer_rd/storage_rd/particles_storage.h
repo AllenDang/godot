@@ -146,6 +146,8 @@ private:
 		uint64_t viewport_rid = 0;
 	};
 	static uint32_t particles_external_select_fast_refresh_slot(const ExternalOutputOwner &p_owner, const FastRefreshViewFilter &p_filter);
+	uint32_t fast_refresh_batch_gen_counter = 0;
+	uint32_t _next_fast_refresh_batch_gen();
 	Error _particles_external_prepare_fast_refresh_slot(
 			RenderingDevice *p_rd,
 			uint64_t p_particles_rid,
@@ -154,7 +156,10 @@ private:
 			const float p_current_host_affine[12],
 			const float p_previous_host_affine[12],
 			bool p_batch_mode,
-			GDExtensionFastRefreshTargetsV1 &r_out_targets);
+			GDExtensionFastRefreshTargetsV1 &r_out_targets,
+			uint32_t p_batch_gen = 0,
+			bool p_skip_deferred_flush = false,
+			RID *r_last_presented_viewport = nullptr);
 	static ParticlesStorage *singleton;
 
 	/* EFFECTS */
@@ -718,6 +723,7 @@ public:
 	int32_t particles_external_begin_fast_refresh_batch_v1(uint32_t p_count, const GDExtensionFastRefreshBeginInputV1 *p_inputs, GDExtensionFastRefreshTargetsV1 *p_out_targets);
 	int32_t particles_external_begin_fast_refresh_batch_v2(uint32_t p_count, const GDExtensionFastRefreshBeginInputV2 *p_inputs, GDExtensionFastRefreshTargetsV1 *p_out_targets);
 	int32_t particles_external_end_fast_refresh_batch_v1(uint32_t p_count, const GDExtensionFastRefreshEndInputV1 *p_inputs, uint32_t p_flags, int32_t *p_out_errors);
+	int32_t particles_external_fast_refresh_execute_batch_v1(const AngeFastRefreshExecuteBatchInputV1 *p_input, AngeFastRefreshExecuteItemResultV1 *p_out_results);
 #ifdef TESTS_ENABLED
 	struct Gap30MultiViewTestFixture {
 		struct SlotSpec {

@@ -88,7 +88,9 @@ struct AngeProductionWaveHandleV1;
 struct AngeProductionWaveCompileInputV1;
 struct AngeProductionWaveCompileResultV1;
 struct AngeProductionWaveExecuteInputV1;
+struct AngeProductionWaveExecuteBatchInputV1;
 struct AngeProductionWaveExecuteResultV1;
+struct AngeProductionWavePollStatusBatchInputV1;
 struct AngeProductionWavePollStatusResultV1;
 #ifdef TESTS_ENABLED
 namespace TestDeviceExitEntry {
@@ -1486,7 +1488,9 @@ public:
 	GDExtensionDeviceSessionResultV1 production_prepare_batch_v1(const AngeProductionPrepareBatchInputV1 *p_input, AngeProductionPrepareBatchResultV1 *r_result);
 	GDExtensionDeviceSessionResultV1 production_wave_compile_v1(const AngeProductionWaveCompileInputV1 *p_input, AngeProductionWaveCompileResultV1 *r_result);
 	GDExtensionDeviceSessionResultV1 production_wave_execute_v1(const AngeProductionWaveExecuteInputV1 *p_input, AngeProductionWaveExecuteResultV1 *r_result);
+	GDExtensionDeviceSessionResultV1 production_wave_execute_batch_v1(const AngeProductionWaveExecuteBatchInputV1 *p_input, AngeProductionWaveExecuteResultV1 *r_results);
 	GDExtensionDeviceSessionResultV1 production_wave_poll_status_v1(const AngeProductionWaveHandleV1 &p_wave, AngeProductionWavePollStatusResultV1 *r_result);
+	GDExtensionDeviceSessionResultV1 production_wave_poll_status_batch_v1(const AngeProductionWavePollStatusBatchInputV1 *p_input, AngeProductionWavePollStatusResultV1 *r_results);
 	GDExtensionDeviceSessionResultV1 production_wave_destroy_v1(const AngeProductionWaveHandleV1 &p_wave);
 	bool production_persistent_sets_evict_for_external_rids_rt(RenderingDevice *, const RID *, uint32_t);
 	GDExtensionDeviceSessionResultV1 production_read_revision(ProductionPhysicalContextRef, GDExtensionProductionRequestRefV1, uint64_t *);

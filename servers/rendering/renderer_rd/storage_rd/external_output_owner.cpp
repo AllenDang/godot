@@ -152,6 +152,8 @@ Error ExternalOutputOwner::validate_native_selection(const ExternalOutputConfig 
 
 void ExternalOutputOwner::Slot::release_fast_refresh_resources(RenderingDevice *p_rd) {
 	fast_refresh_active = false;
+	last_fast_refresh_begin_batch_gen = 0;
+	last_fast_refresh_end_batch_gen = 0;
 	for (uint32_t b = 0; b < 2; ++b) {
 		fast_refresh_source_count_rid[b] = 0;
 		for (uint32_t g = 0; g < 4; ++g) {

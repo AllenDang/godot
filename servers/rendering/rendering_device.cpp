@@ -1933,6 +1933,200 @@ Error RenderingDevice::buffer_update_retained_material_ubo(RID p_buffer, uint32_
 	return _buffer_update(buffer, p_buffer, p_offset, p_size, p_data, nullptr, nullptr, true);
 }
 
+Error RenderingDevice::buffer_update_batch_fast_refresh(VectorView<FastRefreshUploadCopy> p_copies) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	if (p_copies.size() == 0) {
+		return OK;
+	}
+	ERR_FAIL_COND_V_MSG(draw_list.active, ERR_INVALID_PARAMETER,
+			"Updating buffers is forbidden during creation of a draw list.");
+	ERR_FAIL_COND_V_MSG(compute_list.active, ERR_INVALID_PARAMETER,
+			"Updating buffers is forbidden during creation of a compute list.");
+	ERR_FAIL_COND_V_MSG(raytracing_list.active, ERR_INVALID_PARAMETER,
+			"Updating buffers is forbidden during creation of a raytracing list.");
+
+	const Error rec_error = (!qualification_recording && !production_recording_request) ? _ensure_recording_ready() : _recording_error();
+	if (rec_error != OK) {
+		return rec_error;
+	}
+
+#ifdef TESTS_ENABLED
+	if (unlikely(test_buffer_update_fault_count > 0)) {
+		for (uint32_t i = 0; i < p_copies.size(); ++i) {
+			const FastRefreshUploadCopy &c = p_copies[i];
+			if (c.byte_size == 0) {
+				continue;
+			}
+			const Error err = buffer_update(c.dst_buffer, c.dst_offset, c.byte_size, c.src_data);
+			if (err != OK) {
+				return err;
+			}
+		}
+		return OK;
+	}
+#endif
+
+	const bool any_retiring = (native_immutable_retiring_count_atomic.load(std::memory_order_acquire) != 0u);
+	const bool any_held = (native_immutable_hold_count_atomic.load(std::memory_order_acquire) != 0u);
+	if (unlikely(any_retiring || any_held)) {
+		MutexLock lock(_thread_safe_);
+		for (uint32_t i = 0; i < p_copies.size(); ++i) {
+			const FastRefreshUploadCopy &c = p_copies[i];
+			if (c.byte_size == 0) {
+				continue;
+			}
+			bool *retiring = nullptr;
+			const uint32_t *holds = _native_immutable_counter(c.dst_buffer, &retiring);
+			if (holds) {
+				if (*retiring) {
+					return ERR_BUSY;
+				}
+				if (*holds && !_production_output_fast_refresh_buffer_permitted(c.dst_buffer)) {
+					return ERR_BUSY;
+				}
+			}
+		}
+	}
+
+	struct ResolvedUpload {
+		Buffer *buffer = nullptr;
+		RID rid;
+		uint32_t dst_offset = 0;
+		uint32_t byte_size = 0;
+		uint32_t packed_src_offset = 0;
+		const uint8_t *src_data = nullptr;
+	};
+	thread_local LocalVector<ResolvedUpload> tls_resolved;
+	tls_resolved.clear();
+	tls_resolved.reserve(p_copies.size());
+
+	uint64_t total_packed_bytes_u64 = 0;
+	uint64_t total_raw_bytes_u64 = 0;
+	bool need_fallback = qualification_recording || (production_recording_request != nullptr);
+	for (uint32_t i = 0; i < p_copies.size(); ++i) {
+		const FastRefreshUploadCopy &c = p_copies[i];
+		if (c.byte_size == 0) {
+			continue;
+		}
+		if (!c.src_data || c.dst_buffer.is_null()) {
+			return ERR_INVALID_PARAMETER;
+		}
+		Buffer *buffer = _get_buffer_from_owner(c.dst_buffer);
+		if (!buffer || !buffer->driver_id) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (uint64_t(c.dst_offset) + uint64_t(c.byte_size) > buffer->size) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (buffer->qualification_return) {
+			const bool fast_ok = production_output_fast_refresh.active && !buffer->qualification_return->use_closed.load(std::memory_order_acquire);
+			if (!fast_ok && !_production_resource_permitted(c.dst_buffer)) {
+				return ERR_UNAUTHORIZED;
+			}
+		}
+		const Error dep_err = _check_transfer_worker_buffer(buffer);
+		if (dep_err != OK) {
+			return dep_err;
+		}
+		if (buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+			need_fallback = true;
+		}
+		const uint32_t packed_off = uint32_t(total_packed_bytes_u64);
+		total_packed_bytes_u64 += (uint64_t(c.byte_size) + 3ull) & ~3ull;
+		total_raw_bytes_u64 += uint64_t(c.byte_size);
+		if (total_packed_bytes_u64 > upload_staging_buffers.block_size) {
+			need_fallback = true;
+		}
+		tls_resolved.push_back({ buffer, c.dst_buffer, c.dst_offset, c.byte_size, packed_off, c.src_data });
+	}
+
+	if (tls_resolved.is_empty()) {
+		return OK;
+	}
+
+	if (unlikely(need_fallback)) {
+		for (uint32_t i = 0; i < tls_resolved.size(); ++i) {
+			const ResolvedUpload &r = tls_resolved[i];
+			const Error fb_err = _buffer_update(r.buffer, r.rid, r.dst_offset, r.byte_size, r.src_data);
+			if (fb_err != OK) {
+				return fb_err;
+			}
+		}
+		return OK;
+	}
+
+	const uint32_t total_packed_bytes = uint32_t(total_packed_bytes_u64);
+	uint32_t alloc_offset = 0;
+	uint32_t alloc_size = 0;
+	StagingRequiredAction required_action = STAGING_REQUIRED_ACTION_NONE;
+	const Error alloc_err = _staging_buffer_allocate(upload_staging_buffers, total_packed_bytes, 32, alloc_offset, alloc_size, required_action, false);
+	if (unlikely(alloc_err != OK || alloc_size < total_packed_bytes)) {
+		for (uint32_t i = 0; i < tls_resolved.size(); ++i) {
+			const ResolvedUpload &r = tls_resolved[i];
+			const Error fb_err = _buffer_update(r.buffer, r.rid, r.dst_offset, r.byte_size, r.src_data);
+			if (fb_err != OK) {
+				return fb_err;
+			}
+		}
+		return OK;
+	}
+
+	const Error staging_error = _staging_buffer_execute_required_action(upload_staging_buffers, required_action);
+	if (staging_error != OK) {
+		return staging_error;
+	}
+
+	bool any_became_mutable = false;
+	for (uint32_t i = 0; i < tls_resolved.size(); ++i) {
+		if (_buffer_make_mutable(tls_resolved[i].buffer, tls_resolved[i].rid)) {
+			any_became_mutable = true;
+		}
+	}
+	if (any_became_mutable) {
+		draw_graph.add_synchronization();
+	}
+
+	StagingBufferBlock &block = upload_staging_buffers.blocks.write[upload_staging_buffers.current];
+	uint8_t *dst_base = block.data_ptr + alloc_offset;
+	const RDD::BufferID src_driver_id = block.driver_id;
+
+	thread_local LocalVector<RDG::RecordedBufferBatchCopy> tls_batch_copies;
+	thread_local LocalVector<RDG::ResourceTracker *> tls_dst_trackers;
+	thread_local HashSet<RDG::ResourceTracker *> tls_dst_tracker_set;
+	tls_batch_copies.clear();
+	tls_dst_trackers.clear();
+	tls_dst_tracker_set.clear();
+	tls_batch_copies.reserve(tls_resolved.size());
+	tls_dst_trackers.reserve(tls_resolved.size());
+
+	for (uint32_t i = 0; i < tls_resolved.size(); ++i) {
+		const ResolvedUpload &r = tls_resolved[i];
+		memcpy(dst_base + r.packed_src_offset, r.src_data, r.byte_size);
+		RDG::RecordedBufferBatchCopy bc;
+		bc.source = src_driver_id;
+		bc.destination = r.buffer->driver_id;
+		bc.region.src_offset = uint64_t(alloc_offset) + uint64_t(r.packed_src_offset);
+		bc.region.dst_offset = uint64_t(r.dst_offset);
+		bc.region.size = uint64_t(r.byte_size);
+		tls_batch_copies.push_back(bc);
+		if (r.buffer->draw_tracker && !tls_dst_tracker_set.has(r.buffer->draw_tracker)) {
+			tls_dst_tracker_set.insert(r.buffer->draw_tracker);
+			tls_dst_trackers.push_back(r.buffer->draw_tracker);
+		}
+#if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
+		RenderCaptureTestHooks::observe_buffer_write(r.rid.get_id(), r.dst_offset, r.byte_size, true, uint64_t(get_instance_id()), r.buffer->driver_id.id, r.buffer->capture_test_allocation_serial);
+#endif
+	}
+
+	block.fill_amount = alloc_offset + total_packed_bytes;
+	draw_graph.add_buffer_update_batch(
+			VectorView<RDG::RecordedBufferBatchCopy>(tls_batch_copies.ptr(), tls_batch_copies.size()),
+			VectorView<RDG::ResourceTracker *>(tls_dst_trackers.ptr(), tls_dst_trackers.size()));
+	copy_bytes_count += total_raw_bytes_u64;
+	gpu_copy_count += tls_resolved.size();
+	return OK;
+}
+
 Error RenderingDevice::driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 	if (_recording_error() != OK) {
@@ -10898,6 +11092,309 @@ bool RenderingDevice::supports_particles_external_guard_fused_batch() const {
 	return driver != nullptr && driver->supports_particles_external_guard_fused_batch();
 }
 
+Error RenderingDevice::compute_list_dispatch_fast_refresh_batch(ComputeListID p_list, VectorView<FastRefreshDispatchItem> p_dispatches, uint32_t &r_emitted_dispatches) {
+	r_emitted_dispatches = 0;
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	if (_recording_error() != OK || p_list != ID_TYPE_COMPUTE_LIST || !compute_list.active) {
+		return ERR_BUSY;
+	}
+	if (qualification_recording || native_height_active_checked_range.is_valid()) {
+		return ERR_UNAVAILABLE;
+	}
+	if (p_dispatches.size() == 0) {
+		return OK;
+	}
+	if (!p_dispatches.ptr()) {
+		return ERR_INVALID_PARAMETER;
+	}
+
+	const bool any_retiring = (native_immutable_retiring_count_atomic.load(std::memory_order_acquire) != 0u);
+	const bool any_held = (native_immutable_hold_count_atomic.load(std::memory_order_acquire) != 0u);
+	const bool check_immutable_writes = (any_retiring || any_held);
+
+	struct ResolvedDispatch {
+		const ComputePipeline *pipeline = nullptr;
+		RID pipeline_rid;
+		UniformSet *sets[2] = {};
+		RID set_rids[2];
+		Buffer *indirect_buf = nullptr;
+		uint32_t pass_index = 0;
+		uint32_t indirect_byte_offset = 0;
+		uint32_t groups_x = 0;
+		uint32_t groups_y = 0;
+		uint32_t groups_z = 0;
+		uint32_t push_bytes = 0;
+		uint8_t push_data[16] = {};
+	};
+
+	thread_local LocalVector<ResolvedDispatch> tls_resolved;
+	tls_resolved.clear();
+	tls_resolved.reserve(p_dispatches.size());
+
+	// Phase A: Pre-validate and resolve every dispatch before mutating draw_graph.
+	RID track_pipe_rid;
+	uint32_t track_pass = 0;
+	bool has_track_pass = false;
+	UniformSet *track_sets[2] = {};
+	for (uint32_t i = 0; i < p_dispatches.size(); ++i) {
+		const FastRefreshDispatchItem &d = p_dispatches[i];
+		if ((d.set_mask & ~3u) != 0u || d.push_bytes > 16u || (d.push_bytes & 3u) != 0u) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (has_track_pass && d.pass_index != track_pass) {
+			track_pipe_rid = RID();
+			track_sets[0] = nullptr;
+			track_sets[1] = nullptr;
+		}
+		track_pass = d.pass_index;
+		has_track_pass = true;
+
+		const ComputePipeline *pipe = compute_pipeline_owner.get_or_null(d.pipeline);
+		if (!pipe || !pipe->driver_id || !pipe->shader_driver_id) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (pipe->qualification_return) {
+			if (pipe->qualification_return->use_closed.load(std::memory_order_acquire)) {
+				return ERR_UNAUTHORIZED;
+			}
+			if (!production_output_fast_refresh.active && !_production_resource_permitted(d.pipeline)) {
+				return ERR_UNAUTHORIZED;
+			}
+		}
+		if (d.push_bytes != pipe->push_constant_size) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (d.pipeline != track_pipe_rid) {
+			track_pipe_rid = d.pipeline;
+			track_sets[0] = nullptr;
+			track_sets[1] = nullptr;
+		}
+
+		ResolvedDispatch rd_item;
+		rd_item.pipeline = pipe;
+		rd_item.pipeline_rid = d.pipeline;
+		rd_item.pass_index = d.pass_index;
+		rd_item.indirect_byte_offset = d.indirect_byte_offset;
+		rd_item.groups_x = d.groups_x;
+		rd_item.groups_y = d.groups_y;
+		rd_item.groups_z = d.groups_z;
+		rd_item.push_bytes = d.push_bytes;
+		if (d.push_bytes > 0) {
+			memcpy(rd_item.push_data, d.push_data, d.push_bytes);
+		}
+
+		for (uint32_t s = 0; s < 2; ++s) {
+			if ((d.set_mask & (1u << s)) == 0u) {
+				continue;
+			}
+			if (s >= uint32_t(pipe->set_formats.size()) || pipe->set_formats[s] == 0u) {
+				return ERR_INVALID_PARAMETER;
+			}
+			UniformSet *us = uniform_set_owner.get_or_null(d.uniform_sets[s]);
+			if (!us || !us->driver_id || us->format != pipe->set_formats[s]) {
+				return ERR_INVALID_PARAMETER;
+			}
+			if (unlikely(check_immutable_writes && _native_immutable_uniform_set_writes(*us))) {
+				return ERR_BUSY;
+			}
+			if (us->qualification_return || !us->qualification_dependencies.is_empty()) {
+				bool closed = us->qualification_return && us->qualification_return->use_closed.load(std::memory_order_acquire);
+				if (!closed) {
+					for (auto *cell : us->qualification_dependencies) {
+						if (!cell || cell->use_closed.load(std::memory_order_acquire)) {
+							closed = true;
+							break;
+						}
+					}
+				}
+				if (closed || (!production_output_fast_refresh.active && !_production_resource_permitted(d.uniform_sets[s]))) {
+					return ERR_UNAUTHORIZED;
+				}
+			}
+			rd_item.sets[s] = us;
+			rd_item.set_rids[s] = d.uniform_sets[s];
+			track_sets[s] = us;
+		}
+
+		for (uint32_t s = 0; s < uint32_t(pipe->set_formats.size()); ++s) {
+			if (pipe->set_formats[s] == 0u) {
+				continue;
+			}
+			if (s >= 2u || !track_sets[s] || track_sets[s]->format != pipe->set_formats[s]) {
+				return ERR_INVALID_PARAMETER;
+			}
+		}
+
+		if (d.indirect_args.is_valid()) {
+			Buffer *ind_buf = storage_buffer_owner.get_or_null(d.indirect_args);
+			if (!ind_buf || !ind_buf->driver_id || !ind_buf->draw_tracker ||
+					ind_buf->transfer_worker_index >= 0 || ind_buf->native_immutable_retire_requested ||
+					!ind_buf->usage.has_flag(RDD::BUFFER_USAGE_INDIRECT_BIT) ||
+					(d.indirect_byte_offset & 3u) != 0u ||
+					uint64_t(d.indirect_byte_offset) + 12ull > ind_buf->size) {
+				return ERR_INVALID_PARAMETER;
+			}
+			if (ind_buf->qualification_return) {
+				if (ind_buf->qualification_return->use_closed.load(std::memory_order_acquire)) {
+					return ERR_UNAUTHORIZED;
+				}
+				if (!production_output_fast_refresh.active && !_production_resource_permitted(d.indirect_args)) {
+					return ERR_UNAUTHORIZED;
+				}
+			}
+			rd_item.indirect_buf = ind_buf;
+		}
+
+		tls_resolved.push_back(rd_item);
+	}
+
+	// Phase B: Emit all RDG instructions tightly inside the active compute list.
+	compute_list_barrier_pipeline_pending = false;
+	compute_list_barrier_pc_pending = false;
+
+	RID bound_pipe_rid;
+	RID bound_set_rids[2];
+	uint32_t bound_push_bytes = 0;
+	uint8_t bound_push_data[16] = {};
+	bool bound_push_valid = false;
+	uint32_t current_pass = 0;
+	bool has_emitted = false;
+
+	for (uint32_t i = 0; i < tls_resolved.size(); ++i) {
+		const ResolvedDispatch &r = tls_resolved[i];
+
+		if (has_emitted && r.pass_index != current_pass) {
+			bool next_pass_has_indirect = false;
+			for (uint32_t m = i; m < tls_resolved.size() && tls_resolved[m].pass_index == r.pass_index; ++m) {
+				if (tls_resolved[m].indirect_buf != nullptr) {
+					next_pass_has_indirect = true;
+					break;
+				}
+			}
+			if (next_pass_has_indirect) {
+				draw_graph.add_compute_list_memory_barrier();
+			} else {
+				draw_graph.add_compute_list_memory_barrier_compute_only();
+			}
+			// Reset tracking across pass boundaries so the first dispatch of the next pass
+			// always re-emits pipeline, uniform sets, and push constants (safe across CB splits).
+			bound_pipe_rid = RID();
+			bound_set_rids[0] = RID();
+			bound_set_rids[1] = RID();
+			bound_push_valid = false;
+		}
+		current_pass = r.pass_index;
+
+		if (r.pipeline_rid != bound_pipe_rid) {
+			draw_graph.add_compute_list_bind_pipeline(r.pipeline->driver_id);
+			bound_pipe_rid = r.pipeline_rid;
+			bound_set_rids[0] = RID();
+			bound_set_rids[1] = RID();
+			bound_push_valid = false;
+		}
+
+		bool bind_s[2] = { false, false };
+		for (uint32_t s = 0; s < 2; ++s) {
+			if (r.sets[s] != nullptr) {
+				UniformSet *us = r.sets[s];
+				if (us->qualification_return && us->production_output_dependencies.is_empty()) {
+					_track_native_disposal_uniform_set_use(r.set_rids[s]);
+				}
+				if (r.set_rids[s] != bound_set_rids[s]) {
+					bind_s[s] = true;
+					bound_set_rids[s] = r.set_rids[s];
+				}
+				if (us->last_compute_list_usage_epoch != compute_list_usage_epoch) {
+					if (unlikely(!us->pending_clear_textures.is_empty())) {
+						const Error admit_err = _uniform_set_admit_clear_transfers(us);
+						if (admit_err != OK) {
+							return admit_err;
+						}
+					}
+					if (unlikely(!us->shared_textures_to_update.is_empty())) {
+						_uniform_set_update_shared(us);
+					}
+					if (unlikely(!us->pending_clear_textures.is_empty())) {
+						const Error dep_err = _uniform_set_update_clears(us);
+						if (dep_err != OK) {
+							return dep_err;
+						}
+					}
+					us->last_compute_list_usage_epoch = compute_list_usage_epoch;
+					draw_graph.add_compute_list_usages(us->draw_trackers, us->draw_trackers_usage);
+				}
+				if (unlikely(!driver_honors_pipeline_barriers)) {
+					draw_graph.add_compute_list_uniform_set_prepare_for_use(r.pipeline->shader_driver_id, us->driver_id, s);
+				}
+			}
+		}
+
+		if (bind_s[0] && bind_s[1] && descriptor_set_batching) {
+			RDD::UniformSetID ids[2] = { r.sets[0]->driver_id, r.sets[1]->driver_id };
+			const bool has_dyn = r.sets[0]->has_dynamic_buffers || r.sets[1]->has_dynamic_buffers;
+			draw_graph.add_compute_list_bind_uniform_sets(r.pipeline->shader_driver_id, VectorView<RDD::UniformSetID>(ids, 2), 0, 2, has_dyn);
+		} else {
+			if (bind_s[0]) {
+				draw_graph.add_compute_list_bind_uniform_set(r.pipeline->shader_driver_id, r.sets[0]->driver_id, 0, r.sets[0]->has_dynamic_buffers);
+			}
+			if (bind_s[1]) {
+				draw_graph.add_compute_list_bind_uniform_set(r.pipeline->shader_driver_id, r.sets[1]->driver_id, 1, r.sets[1]->has_dynamic_buffers);
+			}
+		}
+
+		if (r.push_bytes > 0u) {
+			if (!bound_push_valid || r.push_bytes != bound_push_bytes || memcmp(bound_push_data, r.push_data, r.push_bytes) != 0) {
+				draw_graph.add_compute_list_set_push_constant(r.pipeline->shader_driver_id, r.push_data, r.push_bytes);
+				memcpy(bound_push_data, r.push_data, r.push_bytes);
+				bound_push_bytes = r.push_bytes;
+				bound_push_valid = true;
+			}
+		}
+
+		if (r.indirect_buf != nullptr) {
+			draw_graph.add_compute_list_dispatch_indirect(r.indirect_buf->driver_id, r.indirect_byte_offset);
+			draw_graph.add_compute_list_usage(r.indirect_buf->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ);
+		} else {
+			draw_graph.add_compute_list_dispatch(r.groups_x, r.groups_y, r.groups_z);
+		}
+
+#ifdef TESTS_ENABLED
+		test_compute_dispatch_count++;
+#endif
+#if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
+		if (RenderCaptureTestHooks::write_census_active()) {
+			const auto kind = r.indirect_buf != nullptr ? RenderCaptureTestHooks::COMPUTE_INDIRECT : RenderCaptureTestHooks::COMPUTE;
+			for (uint32_t s = 0; s < 2; ++s) {
+				if (bound_set_rids[s].is_valid()) {
+					_capture_test_record_writable_set(bound_set_rids[s], kind);
+				}
+			}
+		}
+#endif
+		compute_list.state.dispatch_count++;
+		r_emitted_dispatches++;
+		has_emitted = true;
+	}
+
+	// Reset high-level compute_list.state binding cache so any subsequent standard
+	// compute_list_bind_* calls (e.g. fallback guard passes in the same compute list)
+	// rebind cleanly without stale CPU state.
+	compute_list.state.pipeline = RID();
+	compute_list.state.pipeline_shader = RID();
+	compute_list.state.pipeline_shader_driver_id = RDD::ShaderID();
+	compute_list.state.bound_sets_mask = 0;
+	compute_list.state.push_constant_size = 0;
+	for (uint32_t s = 0; s < compute_list.state.set_count; ++s) {
+		compute_list.state.sets[s].bound = false;
+	}
+#ifdef DEBUG_ENABLED
+	compute_list.validation.pipeline_active = false;
+	compute_list.validation.pipeline_push_constant_supplied = false;
+#endif
+
+	return OK;
+}
+
 bool RenderingDevice::compute_list_dispatch_particles_external_guard_fused_batch(ComputeListID p_list, VectorView<ParticlesExternalGuardFusedBatchItem> p_items) {
 	ERR_RENDER_THREAD_GUARD_V(false);
 	if (_recording_error() != OK || p_list != ID_TYPE_COMPUTE_LIST || !compute_list.active) {
@@ -10960,8 +11457,11 @@ bool RenderingDevice::compute_list_dispatch_particles_external_guard_fused_batch
 		if (!buf->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT) || buf->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
 			return false;
 		}
-		if (buf->qualification_return && !_production_resource_permitted(p_rid)) {
-			return false;
+		if (buf->qualification_return) {
+			const bool fast_refresh_live_qual = production_output_fast_refresh.active && !buf->qualification_return->use_closed.load(std::memory_order_acquire);
+			if (!fast_refresh_live_qual && !_production_resource_permitted(p_rid)) {
+				return false;
+			}
 		}
 		const uint64_t addr = driver->buffer_get_device_address(buf->driver_id);
 		if (addr == 0ull || (addr & p_align_mask) != 0ull) {
@@ -21563,17 +22063,11 @@ bool RenderingDevice::_production_output_fast_refresh_buffer_permitted(RID p_rid
 	if (physical.state != NativeDisposalWitness::State::LIVE) {
 		return false;
 	}
-	const uint32_t count = production_output_fast_refresh.count;
-	for (uint32_t i = 0; i < count; ++i) {
-		const ProductionOutputFastRefreshEntry &entry = production_output_fast_refresh.entry_at(i);
-		if (physical.production_request == entry.request &&
-				physical.production_request_serial == entry.request_serial &&
-				physical.production_pin_serial == entry.pin_serial &&
-				physical.production_group_serial == entry.owned_group) {
-			return true;
-		}
-	}
-	return false;
+	return production_output_fast_refresh.matches_permission(
+			physical.production_request,
+			physical.production_request_serial,
+			physical.production_pin_serial,
+			physical.production_group_serial);
 }
 
 // An existing request's exact reverse pins permit these mechanical resources

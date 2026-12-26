@@ -2647,6 +2647,24 @@ static void ensure_fast_refresh_viewport_presentation(RID p_viewport_rid) {
 	(void)RSG::viewport->viewport_receive_host_view(p_viewport_rid, vp->camera, ignored_key);
 }
 
+uint32_t ParticlesStorage::_next_fast_refresh_batch_gen() {
+	++fast_refresh_batch_gen_counter;
+	if (unlikely(fast_refresh_batch_gen_counter == 0u)) {
+		const LocalVector<RID> owned = particles_owner.get_owned_list();
+		for (uint32_t i = 0; i < owned.size(); ++i) {
+			Particles *p = particles_owner.get_or_null(owned[i]);
+			if (p && p->external) {
+				for (uint32_t s = 0; s < p->external->slot_count; ++s) {
+					p->external->slots[s].last_fast_refresh_begin_batch_gen = 0;
+					p->external->slots[s].last_fast_refresh_end_batch_gen = 0;
+				}
+			}
+		}
+		fast_refresh_batch_gen_counter = 1u;
+	}
+	return fast_refresh_batch_gen_counter;
+}
+
 Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 		RenderingDevice *p_rd,
 		uint64_t p_particles_rid,
@@ -2655,7 +2673,10 @@ Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 		const float p_current_host_affine[12],
 		const float p_previous_host_affine[12],
 		bool p_batch_mode,
-		GDExtensionFastRefreshTargetsV1 &r_out_targets) {
+		GDExtensionFastRefreshTargetsV1 &r_out_targets,
+		uint32_t p_batch_gen,
+		bool p_skip_deferred_flush,
+		RID *r_last_presented_viewport) {
 	const RID particles_rid = RID::from_uint64(p_particles_rid);
 	Particles *particles = particles_owner.get_or_null(particles_rid);
 	if (!particles || !particles->external) {
@@ -2690,13 +2711,14 @@ Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 	}
 
 	bool already_in_scope = false;
+	uint32_t prev_begin_gen = 0;
 	if (p_batch_mode) {
-		for (uint32_t s = 0; s < p_rd->production_output_fast_refresh.count; ++s) {
-			const auto &existing = p_rd->production_output_fast_refresh.entry_at(s);
-			if (existing.owner == &owner && existing.slot_index == best_slot) {
-				already_in_scope = true;
-				break;
-			}
+		if (p_batch_gen != 0u) {
+			already_in_scope = (slot.last_fast_refresh_begin_batch_gen == p_batch_gen);
+			prev_begin_gen = slot.last_fast_refresh_begin_batch_gen;
+			slot.last_fast_refresh_begin_batch_gen = p_batch_gen;
+		} else {
+			already_in_scope = p_rd->production_output_fast_refresh.contains_owner(&owner, best_slot);
 		}
 	}
 	RenderingDevice::ProductionOutputFastRefreshEntry scope_entry;
@@ -2713,7 +2735,9 @@ Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 		p_rd->production_output_fast_refresh.set_single(scope_entry);
 	}
 
-	flush_deferred_fast_refresh_guard_sets(p_rd, nullptr, UINT32_MAX, false);
+	if (!p_skip_deferred_flush) {
+		flush_deferred_fast_refresh_guard_sets(p_rd, nullptr, UINT32_MAX, false);
+	}
 
 	// Refresh committed scene cull bounds for ALL profiles (even when p_has_host_affine == false
 	// for world-space moving emitters whose custom_aabb was recentered, S-01 / Route A A2).
@@ -2780,6 +2804,9 @@ Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 					if (p_batch_mode) {
 						if (!already_in_scope) {
 							p_rd->production_output_fast_refresh.remove_owner(&owner, best_slot);
+							if (p_batch_gen != 0u) {
+								slot.last_fast_refresh_begin_batch_gen = prev_begin_gen;
+							}
 						}
 					} else {
 						p_rd->production_output_fast_refresh.clear();
@@ -2791,7 +2818,14 @@ Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 	}
 
 	slot.fast_refresh_active = true;
-	ensure_fast_refresh_viewport_presentation(slot.scene_cull_viewport);
+	if (slot.scene_cull_viewport.is_valid()) {
+		if (!r_last_presented_viewport || *r_last_presented_viewport != slot.scene_cull_viewport) {
+			ensure_fast_refresh_viewport_presentation(slot.scene_cull_viewport);
+			if (r_last_presented_viewport) {
+				*r_last_presented_viewport = slot.scene_cull_viewport;
+			}
+		}
+	}
 	r_out_targets.native_error = int32_t(OK);
 	r_out_targets.slot_index = best_slot;
 	r_out_targets.lease_serial = slot.lease_serial;
@@ -3504,6 +3538,9 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_batch_v1(
 	}
 
 	rd->production_output_fast_refresh.clear();
+	flush_deferred_fast_refresh_guard_sets(rd, nullptr, UINT32_MAX, false);
+	const uint32_t batch_gen = _next_fast_refresh_batch_gen();
+	RID last_presented_viewport;
 	uint32_t succeeded_count = 0;
 	Error first_error = OK;
 	auto record_item_error = [&](uint32_t p_idx, Error p_err) {
@@ -3528,7 +3565,10 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_batch_v1(
 				in.current_host_affine,
 				in.previous_host_affine,
 				true,
-				p_out_targets[idx]);
+				p_out_targets[idx],
+				batch_gen,
+				true,
+				&last_presented_viewport);
 		if (err != OK) {
 			record_item_error(idx, err);
 			continue;
@@ -3576,6 +3616,9 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_batch_v2(
 	}
 
 	rd->production_output_fast_refresh.clear();
+	flush_deferred_fast_refresh_guard_sets(rd, nullptr, UINT32_MAX, false);
+	const uint32_t batch_gen = _next_fast_refresh_batch_gen();
+	RID last_presented_viewport;
 	uint32_t succeeded_count = 0;
 	Error first_error = OK;
 	auto record_item_error = [&](uint32_t p_idx, Error p_err) {
@@ -3604,7 +3647,10 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_batch_v2(
 				in.current_host_affine,
 				in.previous_host_affine,
 				true,
-				p_out_targets[idx]);
+				p_out_targets[idx],
+				batch_gen,
+				true,
+				&last_presented_viewport);
 		if (err != OK) {
 			record_item_error(idx, err);
 			continue;
@@ -3664,6 +3710,9 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 
 	const uint32_t max_groups_x = uint32_t(MIN(uint64_t(UINT32_MAX), rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X)));
 	const bool skip_validate = (p_flags & GDEXTENSION_FAST_REFRESH_END_FLAG_TRUSTED_TIER2) != 0;
+	const uint32_t end_batch_gen = _next_fast_refresh_batch_gen();
+	const bool bda_fused_candidate = skip_validate && rd->supports_particles_external_guard_fused_batch() &&
+			!rd->qualification_recording && !rd->native_height_active_checked_range.is_valid();
 
 	struct BatchedGuardItem {
 		uint32_t input_index = 0;
@@ -3691,6 +3740,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 		RID proof_rid;
 		uint32_t fused_flags = 0;
 		bool need_validate = false;
+		bool guard_sets_verified = true;
 	};
 	static constexpr uint32_t INLINE_BATCH_CAPACITY = 128;
 	BatchedGuardItem inline_gpu_items[INLINE_BATCH_CAPACITY];
@@ -3836,16 +3886,8 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			continue;
 		}
 
-		// Guard against duplicate (owner, slot) within the same batch racing on GUARD_SCRATCH.
-		bool duplicate_slot = false;
-		for (uint32_t k = 0; k < gpu_item_count; ++k) {
-			const BatchedGuardItem &prev = get_gpu_item(k);
-			if (prev.owner == &owner && prev.slot_index == in.slot_index) {
-				duplicate_slot = true;
-				break;
-			}
-		}
-		if (duplicate_slot) {
+		// Guard against duplicate (owner, slot) within the same batch racing on GUARD_SCRATCH (O(1) generation stamp).
+		if (slot.last_fast_refresh_end_batch_gen == end_batch_gen) {
 			set_item_result(idx, ERR_ALREADY_IN_USE);
 			continue;
 		}
@@ -3926,13 +3968,20 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				check_modes[check_count++] = fused_mode;
 			}
 
+			const bool defer_guard_set_validation = bda_fused_candidate && !need_validate && !any_need_validate;
 			bool cache_hit = (slot.fast_refresh_source_count_rid[bank] == in.source_count_rid) && in.source_count_rid != 0;
 			for (uint32_t g = 0; g < 4 && cache_hit; ++g) {
 				cache_hit = (slot.fast_refresh_source_gate_rids[bank][g] == in.source_gate_rids[g]) && in.source_gate_rids[g] != 0;
 			}
-			for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
-				const RID set = slot.fast_refresh_guard_sets[bank][check_modes[i]];
-				cache_hit = set.is_valid() && rd->uniform_set_is_valid(set) && rd->_production_resource_permitted(set);
+			if (cache_hit && !defer_guard_set_validation) {
+				for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
+					const RID set = slot.fast_refresh_guard_sets[bank][check_modes[i]];
+					cache_hit = set.is_valid() && rd->uniform_set_is_valid(set) && rd->_production_resource_permitted(set);
+				}
+			} else if (cache_hit) {
+				for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
+					cache_hit = slot.fast_refresh_guard_sets[bank][check_modes[i]].is_valid();
+				}
 			}
 
 			if (!cache_hit || proof_dirty) {
@@ -4114,12 +4163,14 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			item.proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
 			item.fused_flags = fused_flags;
 			item.need_validate = need_validate;
+			item.guard_sets_verified = !(cache_hit && defer_guard_set_validation);
 			if (need_validate) {
 				any_need_validate = true;
 			}
 			if (fused_pipe.is_null() || fused_set.is_null()) {
 				all_fused_ready = false;
 			}
+			slot.last_fast_refresh_end_batch_gen = end_batch_gen;
 			push_gpu_item(item);
 			continue;
 		}
@@ -4187,13 +4238,20 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				check_modes[check_count++] = fused_mode;
 			}
 
+			const bool defer_guard_set_validation = bda_fused_candidate && !need_validate && !any_need_validate;
 			bool cache_hit = (slot.fast_refresh_source_count_rid[bank] == in.source_count_rid) && in.source_count_rid != 0;
 			for (uint32_t g = 0; g < 4 && cache_hit; ++g) {
 				cache_hit = (slot.fast_refresh_source_gate_rids[bank][g] == in.source_gate_rids[g]) && in.source_gate_rids[g] != 0;
 			}
-			for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
-				const RID set = slot.fast_refresh_guard_sets[bank][check_modes[i]];
-				cache_hit = set.is_valid() && rd->uniform_set_is_valid(set) && rd->_production_resource_permitted(set);
+			if (cache_hit && !defer_guard_set_validation) {
+				for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
+					const RID set = slot.fast_refresh_guard_sets[bank][check_modes[i]];
+					cache_hit = set.is_valid() && rd->uniform_set_is_valid(set) && rd->_production_resource_permitted(set);
+				}
+			} else if (cache_hit) {
+				for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
+					cache_hit = slot.fast_refresh_guard_sets[bank][check_modes[i]].is_valid();
+				}
 			}
 
 			if (!cache_hit || proof_dirty) {
@@ -4381,17 +4439,48 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			item.proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
 			item.fused_flags = fused_flags;
 			item.need_validate = need_validate;
+			item.guard_sets_verified = !(cache_hit && defer_guard_set_validation);
 			if (need_validate) {
 				any_need_validate = true;
 			}
 			if (fused_pipe.is_null() || fused_set.is_null()) {
 				all_fused_ready = false;
 			}
+			slot.last_fast_refresh_end_batch_gen = end_batch_gen;
 			push_gpu_item(item);
 			continue;
 		}
 
 		set_item_result(idx, ERR_UNAVAILABLE);
+	}
+
+	// If fallback non-BDA guard path will execute (e.g. a later item required VALIDATE or count > 4096),
+	// verify any items whose fast_refresh_guard_sets checks were deferred during Phase 1.
+	if (gpu_item_count > 0 && (any_need_validate || !bda_fused_candidate || gpu_item_count > 4096u)) {
+		uint32_t valid_gpu_count = 0;
+		for (uint32_t k = 0; k < gpu_item_count; ++k) {
+			BatchedGuardItem &item = get_gpu_item(k);
+			bool sets_ok = true;
+			if (!item.guard_sets_verified) {
+				const bool init_ok = item.init_set.is_valid() && rd->uniform_set_is_valid(item.init_set) && rd->_production_resource_permitted(item.init_set);
+				const bool fin_ok = item.finalize_set.is_valid() && rd->uniform_set_is_valid(item.finalize_set) && rd->_production_resource_permitted(item.finalize_set);
+				const bool val_ok = !item.need_validate || (item.validate_set.is_valid() && rd->uniform_set_is_valid(item.validate_set) && rd->_production_resource_permitted(item.validate_set));
+				const bool fused_ok = item.fused_set.is_null() || (rd->uniform_set_is_valid(item.fused_set) && rd->_production_resource_permitted(item.fused_set));
+				sets_ok = init_ok && fin_ok && val_ok && fused_ok;
+				if (sets_ok) {
+					item.guard_sets_verified = true;
+				}
+			}
+			if (!sets_ok) {
+				set_item_result(item.input_index, ERR_UNAVAILABLE);
+				continue;
+			}
+			if (valid_gpu_count != k) {
+				get_gpu_item(valid_gpu_count) = item;
+			}
+			++valid_gpu_count;
+		}
+		gpu_item_count = valid_gpu_count;
 	}
 
 	// Phase 2: Single compute_list executing all INSTANCE_192, INSTANCE_64, and INDEXED_144 guards:
@@ -4438,142 +4527,169 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			}
 
 			if (!dispatched_bda_fused_batch) {
-				// Group items by pipeline RID (stable insertion sort) so INSTANCE_192 / INSTANCE_64 / INDEXED_144
-				// do not thrash compute pipeline binds across consecutive items.
-				uint32_t inline_order[INLINE_BATCH_CAPACITY];
-				LocalVector<uint32_t> overflow_order;
-				uint32_t *order = inline_order;
-				if (gpu_item_count > INLINE_BATCH_CAPACITY) {
-					overflow_order.resize(gpu_item_count);
-					order = overflow_order.ptr();
-				}
-				const bool use_fused = (!any_need_validate && all_fused_ready);
+				// Defensive verification if BDA fused batch unexpectedly declined while guard sets were deferred.
+				uint32_t verified_fallback_count = 0;
 				for (uint32_t k = 0; k < gpu_item_count; ++k) {
-					order[k] = k;
-				}
-				for (uint32_t k = 1; k < gpu_item_count; ++k) {
-					const uint32_t cur_idx = order[k];
-					const uint64_t cur_pipe = use_fused ? get_gpu_item(cur_idx).fused_pipe.get_id() : get_gpu_item(cur_idx).init_pipe.get_id();
-					uint32_t j = k;
-					while (j > 0) {
-						const uint32_t prev_idx = order[j - 1];
-						const uint64_t prev_pipe = use_fused ? get_gpu_item(prev_idx).fused_pipe.get_id() : get_gpu_item(prev_idx).init_pipe.get_id();
-						if (prev_pipe <= cur_pipe) {
-							break;
+					BatchedGuardItem &item = get_gpu_item(k);
+					if (!item.guard_sets_verified) {
+						const bool init_ok = item.init_set.is_valid() && rd->uniform_set_is_valid(item.init_set) && rd->_production_resource_permitted(item.init_set);
+						const bool fin_ok = item.finalize_set.is_valid() && rd->uniform_set_is_valid(item.finalize_set) && rd->_production_resource_permitted(item.finalize_set);
+						const bool val_ok = !item.need_validate || (item.validate_set.is_valid() && rd->uniform_set_is_valid(item.validate_set) && rd->_production_resource_permitted(item.validate_set));
+						const bool fused_ok = item.fused_set.is_null() || (rd->uniform_set_is_valid(item.fused_set) && rd->_production_resource_permitted(item.fused_set));
+						if (!init_ok || !fin_ok || !val_ok || !fused_ok) {
+							set_item_result(item.input_index, ERR_UNAVAILABLE);
+							continue;
 						}
-						order[j] = prev_idx;
-						--j;
+						item.guard_sets_verified = true;
 					}
-					order[j] = cur_idx;
+					if (verified_fallback_count != k) {
+						get_gpu_item(verified_fallback_count) = item;
+					}
+					++verified_fallback_count;
 				}
-
-				struct GuardPushConstant32 {
-					uint32_t capacity = 0;
-					uint32_t sequence_low = 0;
-					uint32_t sequence_high = 0;
-					uint32_t surface_count = 0;
-					uint32_t base = 0;
-					uint32_t count = 0;
-					uint32_t reserved0 = 0;
-					uint32_t reserved1 = 0;
-				};
-				static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuard::PushConstant));
-				static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuardIndexed144::PushConstant));
-
-				if (use_fused) {
-					// Fused single pass: INIT + FINALIZE in one 1-thread invocation per output (0 barriers).
-					RID bound_pipe;
-					for (uint32_t k = 0; k < gpu_item_count; ++k) {
-						const BatchedGuardItem &item = get_gpu_item(order[k]);
-						GuardPushConstant32 stage_pc;
-						stage_pc.capacity = item.capacity;
-						stage_pc.sequence_low = uint32_t(item.next_present_seq);
-						stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
-						stage_pc.surface_count = item.surface_count;
-						if (item.fused_pipe != bound_pipe) {
-							rd->compute_list_bind_compute_pipeline(cl, item.fused_pipe);
-							bound_pipe = item.fused_pipe;
-						}
-						rd->compute_list_bind_uniform_set(cl, item.fused_set, 0);
-						rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
-						rd->compute_list_dispatch(cl, 1, 1, 1);
-					}
+				gpu_item_count = verified_fallback_count;
+				if (gpu_item_count == 0) {
+					rd->compute_list_end();
 				} else {
-					// Pass 1: All INITs (0 barriers between independent outputs).
-					RID bound_pipe;
-					for (uint32_t k = 0; k < gpu_item_count; ++k) {
-						const BatchedGuardItem &item = get_gpu_item(order[k]);
-						GuardPushConstant32 stage_pc;
-						stage_pc.capacity = item.capacity;
-						stage_pc.sequence_low = uint32_t(item.next_present_seq);
-						stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
-						stage_pc.surface_count = item.surface_count;
-						if (item.init_pipe != bound_pipe) {
-							rd->compute_list_bind_compute_pipeline(cl, item.init_pipe);
-							bound_pipe = item.init_pipe;
-						}
-						rd->compute_list_bind_uniform_set(cl, item.init_set, 0);
-						rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
-						rd->compute_list_dispatch(cl, 1, 1, 1);
+					// Group items by pipeline RID (stable insertion sort) so INSTANCE_192 / INSTANCE_64 / INDEXED_144
+					// do not thrash compute pipeline binds across consecutive items.
+					uint32_t inline_order[INLINE_BATCH_CAPACITY];
+					LocalVector<uint32_t> overflow_order;
+					uint32_t *order = inline_order;
+					if (gpu_item_count > INLINE_BATCH_CAPACITY) {
+						overflow_order.resize(gpu_item_count);
+						order = overflow_order.ptr();
 					}
-					rd->compute_list_add_intra_pass_barrier(cl, true);
+					const bool use_fused = (!any_need_validate && all_fused_ready);
+					for (uint32_t k = 0; k < gpu_item_count; ++k) {
+						order[k] = k;
+					}
+					for (uint32_t k = 1; k < gpu_item_count; ++k) {
+						const uint32_t cur_idx = order[k];
+						const uint64_t cur_pipe = use_fused ? get_gpu_item(cur_idx).fused_pipe.get_id() : get_gpu_item(cur_idx).init_pipe.get_id();
+						uint32_t j = k;
+						while (j > 0) {
+							const uint32_t prev_idx = order[j - 1];
+							const uint64_t prev_pipe = use_fused ? get_gpu_item(prev_idx).fused_pipe.get_id() : get_gpu_item(prev_idx).init_pipe.get_id();
+							if (prev_pipe <= cur_pipe) {
+								break;
+							}
+							order[j] = prev_idx;
+							--j;
+						}
+						order[j] = cur_idx;
+					}
 
-					// Pass 2: All VALIDATEs required by this batch (skipped completely when every item has need_validate == false,
-					// e.g. single-mesh TRUSTED_TIER2 batches; multi-mesh INSTANCE_192 items always need VALIDATE for mesh_first/mesh_count).
-					if (any_need_validate) {
-						bool any_validated = false;
+					struct GuardPushConstant32 {
+						uint32_t capacity = 0;
+						uint32_t sequence_low = 0;
+						uint32_t sequence_high = 0;
+						uint32_t surface_count = 0;
+						uint32_t base = 0;
+						uint32_t count = 0;
+						uint32_t reserved0 = 0;
+						uint32_t reserved1 = 0;
+					};
+					static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuard::PushConstant));
+					static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuardIndexed144::PushConstant));
+
+					if (use_fused) {
+						// Fused single pass: INIT + FINALIZE in one 1-thread invocation per output (0 barriers).
+						RID bound_pipe;
+						for (uint32_t k = 0; k < gpu_item_count; ++k) {
+							const BatchedGuardItem &item = get_gpu_item(order[k]);
+							GuardPushConstant32 stage_pc;
+							stage_pc.capacity = item.capacity;
+							stage_pc.sequence_low = uint32_t(item.next_present_seq);
+							stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+							stage_pc.surface_count = item.surface_count;
+							if (item.fused_pipe != bound_pipe) {
+								rd->compute_list_bind_compute_pipeline(cl, item.fused_pipe);
+								bound_pipe = item.fused_pipe;
+							}
+							rd->compute_list_bind_uniform_set(cl, item.fused_set, 0);
+							rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
+							rd->compute_list_dispatch(cl, 1, 1, 1);
+						}
+					} else {
+						// Pass 1: All INITs (0 barriers between independent outputs).
+						RID bound_pipe;
+						for (uint32_t k = 0; k < gpu_item_count; ++k) {
+							const BatchedGuardItem &item = get_gpu_item(order[k]);
+							GuardPushConstant32 stage_pc;
+							stage_pc.capacity = item.capacity;
+							stage_pc.sequence_low = uint32_t(item.next_present_seq);
+							stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+							stage_pc.surface_count = item.surface_count;
+							if (item.init_pipe != bound_pipe) {
+								rd->compute_list_bind_compute_pipeline(cl, item.init_pipe);
+								bound_pipe = item.init_pipe;
+							}
+							rd->compute_list_bind_uniform_set(cl, item.init_set, 0);
+							rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
+							rd->compute_list_dispatch(cl, 1, 1, 1);
+						}
+						rd->compute_list_add_intra_pass_barrier(cl, true);
+
+						// Pass 2: All VALIDATEs required by this batch (skipped completely when every item has need_validate == false,
+						// e.g. single-mesh TRUSTED_TIER2 batches; multi-mesh INSTANCE_192 items always need VALIDATE for mesh_first/mesh_count).
+						if (any_need_validate) {
+							bool any_validated = false;
+							bound_pipe = RID();
+							for (uint32_t k = 0; k < gpu_item_count; ++k) {
+								const BatchedGuardItem &item = get_gpu_item(order[k]);
+								if (!item.need_validate || item.capacity == 0) {
+									continue;
+								}
+								any_validated = true;
+								if (item.validate_pipe != bound_pipe) {
+									rd->compute_list_bind_compute_pipeline(cl, item.validate_pipe);
+									bound_pipe = item.validate_pipe;
+								}
+								rd->compute_list_bind_uniform_set(cl, item.validate_set, 0);
+								const uint64_t chunk_capacity = MIN(uint64_t(max_groups_x) * 64ull, uint64_t(item.capacity));
+								for (uint32_t base = 0; base < item.capacity;) {
+									GuardPushConstant32 chunk;
+									chunk.capacity = item.capacity;
+									chunk.sequence_low = uint32_t(item.next_present_seq);
+									chunk.sequence_high = uint32_t(item.next_present_seq >> 32);
+									chunk.surface_count = item.surface_count;
+									chunk.base = base;
+									chunk.count = uint32_t(MIN(chunk_capacity, uint64_t(item.capacity - base)));
+									const uint32_t groups_x = (chunk.count + 63u) / 64u;
+									rd->compute_list_set_push_constant(cl, &chunk, sizeof(chunk));
+									rd->compute_list_dispatch(cl, groups_x, 1, 1);
+									base += chunk.count;
+								}
+							}
+							if (any_validated) {
+								rd->compute_list_add_intra_pass_barrier(cl, true);
+							}
+						}
+
+						// Pass 3: All FINALIZEs (0 barriers between independent outputs).
 						bound_pipe = RID();
 						for (uint32_t k = 0; k < gpu_item_count; ++k) {
 							const BatchedGuardItem &item = get_gpu_item(order[k]);
-							if (!item.need_validate || item.capacity == 0) {
-								continue;
+							GuardPushConstant32 stage_pc;
+							stage_pc.capacity = item.capacity;
+							stage_pc.sequence_low = uint32_t(item.next_present_seq);
+							stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+							stage_pc.surface_count = item.surface_count;
+							if (item.finalize_pipe != bound_pipe) {
+								rd->compute_list_bind_compute_pipeline(cl, item.finalize_pipe);
+								bound_pipe = item.finalize_pipe;
 							}
-							any_validated = true;
-							if (item.validate_pipe != bound_pipe) {
-								rd->compute_list_bind_compute_pipeline(cl, item.validate_pipe);
-								bound_pipe = item.validate_pipe;
-							}
-							rd->compute_list_bind_uniform_set(cl, item.validate_set, 0);
-							const uint64_t chunk_capacity = MIN(uint64_t(max_groups_x) * 64ull, uint64_t(item.capacity));
-							for (uint32_t base = 0; base < item.capacity;) {
-								GuardPushConstant32 chunk;
-								chunk.capacity = item.capacity;
-								chunk.sequence_low = uint32_t(item.next_present_seq);
-								chunk.sequence_high = uint32_t(item.next_present_seq >> 32);
-								chunk.surface_count = item.surface_count;
-								chunk.base = base;
-								chunk.count = uint32_t(MIN(chunk_capacity, uint64_t(item.capacity - base)));
-								const uint32_t groups_x = (chunk.count + 63u) / 64u;
-								rd->compute_list_set_push_constant(cl, &chunk, sizeof(chunk));
-								rd->compute_list_dispatch(cl, groups_x, 1, 1);
-								base += chunk.count;
-							}
-						}
-						if (any_validated) {
-							rd->compute_list_add_intra_pass_barrier(cl, true);
+							rd->compute_list_bind_uniform_set(cl, item.finalize_set, 0);
+							rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
+							rd->compute_list_dispatch(cl, 1, 1, 1);
 						}
 					}
-
-					// Pass 3: All FINALIZEs (0 barriers between independent outputs).
-					bound_pipe = RID();
-					for (uint32_t k = 0; k < gpu_item_count; ++k) {
-						const BatchedGuardItem &item = get_gpu_item(order[k]);
-						GuardPushConstant32 stage_pc;
-						stage_pc.capacity = item.capacity;
-						stage_pc.sequence_low = uint32_t(item.next_present_seq);
-						stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
-						stage_pc.surface_count = item.surface_count;
-						if (item.finalize_pipe != bound_pipe) {
-							rd->compute_list_bind_compute_pipeline(cl, item.finalize_pipe);
-							bound_pipe = item.finalize_pipe;
-						}
-						rd->compute_list_bind_uniform_set(cl, item.finalize_set, 0);
-						rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
-						rd->compute_list_dispatch(cl, 1, 1, 1);
-					}
+					rd->compute_list_end();
 				}
+			} else {
+				rd->compute_list_end();
 			}
-			rd->compute_list_end();
 
 			// Phase 3: Commit present_seq metadata for all succeeded GPU outputs.
 			for (uint32_t k = 0; k < gpu_item_count; ++k) {
@@ -4627,6 +4743,1418 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 		return int32_t(OK);
 	}
 	if (p_out_errors != nullptr && succeeded_count > 0) {
+		return int32_t(OK);
+	}
+	return int32_t(first_error != OK ? first_error : ERR_UNAVAILABLE);
+}
+
+int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
+		const AngeFastRefreshExecuteBatchInputV1 *p_input,
+		AngeFastRefreshExecuteItemResultV1 *p_out_results) {
+	const uint32_t item_count = p_input ? p_input->item_count : 0u;
+	if (p_out_results && item_count > 0u) {
+		for (uint32_t i = 0; i < item_count; ++i) {
+			p_out_results[i].native_error = int32_t(ERR_INVALID_PARAMETER);
+			p_out_results[i].slot_index = UINT32_MAX;
+			p_out_results[i].lease_serial = 0;
+			p_out_results[i].current_present_seq = 0;
+		}
+	}
+	auto fail_all = [&](Error p_err) -> int32_t {
+		if (p_out_results && item_count > 0u) {
+			for (uint32_t i = 0; i < item_count; ++i) {
+				p_out_results[i].native_error = int32_t(p_err);
+			}
+		}
+		return int32_t(p_err);
+	};
+
+	const uint32_t allowed_exec_flags = ANGE_FAST_REFRESH_EXEC_FLAG_TRUSTED_TIER2 | ANGE_FAST_REFRESH_EXEC_FLAG_FUSE_EXPORT_AND_GUARD_CL;
+	if (!p_input ||
+			p_input->abi_version != 1u ||
+			p_input->struct_size != sizeof(AngeFastRefreshExecuteBatchInputV1) ||
+			p_input->reserved != 0u ||
+			(p_input->flags & ~allowed_exec_flags) != 0u ||
+			p_input->item_count == 0u ||
+			!p_input->items ||
+			(p_input->upload_slice_count > 0u && (!p_input->upload_slices || (p_input->upload_blob_bytes > 0u && !p_input->upload_blob))) ||
+			(p_input->dispatch_count > 0u && !p_input->dispatches)) {
+		return fail_all(ERR_INVALID_PARAMETER);
+	}
+
+	RenderingServer *rs = RenderingServer::get_singleton();
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (!rs || !rs->is_on_render_thread() || !rd || rs->get_rendering_device() != rd) {
+		return fail_all(ERR_UNAUTHORIZED);
+	}
+	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
+		return fail_all(ERR_BUSY);
+	}
+	if (rd->_ensure_recording_ready() != OK) {
+		return fail_all(ERR_BUSY);
+	}
+
+	struct FastRefreshScopeExit {
+		RenderingDevice *device = nullptr;
+		~FastRefreshScopeExit() {
+			if (device) {
+				device->production_output_fast_refresh.clear();
+			}
+		}
+	} scope_exit{ rd };
+	rd->production_output_fast_refresh.clear();
+	flush_deferred_fast_refresh_guard_sets(rd, nullptr, UINT32_MAX, false);
+
+	const uint32_t max_groups_x = uint32_t(MIN(uint64_t(UINT32_MAX), rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X)));
+	const bool skip_validate = (p_input->flags & ANGE_FAST_REFRESH_EXEC_FLAG_TRUSTED_TIER2) != 0u;
+	const bool fuse_cl = (p_input->flags & ANGE_FAST_REFRESH_EXEC_FLAG_FUSE_EXPORT_AND_GUARD_CL) != 0u;
+	const uint32_t batch_gen = _next_fast_refresh_batch_gen();
+	const bool bda_fused_candidate = skip_validate && rd->supports_particles_external_guard_fused_batch() &&
+			!rd->qualification_recording && !rd->native_height_active_checked_range.is_valid();
+
+	static constexpr uint32_t INLINE_BATCH_CAPACITY = 128;
+	uint8_t inline_item_ok[INLINE_BATCH_CAPACITY] = {};
+	LocalVector<uint8_t> overflow_item_ok;
+	uint8_t *item_ok = inline_item_ok;
+	if (item_count > INLINE_BATCH_CAPACITY) {
+		overflow_item_ok.resize(item_count);
+		memset(overflow_item_ok.ptr(), 0, item_count);
+		item_ok = overflow_item_ok.ptr();
+	}
+
+	struct BatchedGuardItem {
+		uint32_t input_index = 0;
+		ExternalOutputOwner *owner = nullptr;
+		ExternalOutputOwner::Slot *slot = nullptr;
+		uint32_t slot_index = UINT32_MAX;
+		uint32_t view_idx = UINT32_MAX;
+		uint32_t capacity = 0;
+		uint32_t surface_count = 0;
+		uint64_t next_present_seq = 0;
+		RID init_pipe;
+		RID validate_pipe;
+		RID finalize_pipe;
+		RID fused_pipe;
+		RID init_set;
+		RID validate_set;
+		RID finalize_set;
+		RID fused_set;
+		RID source_count_rid;
+		RID source_gate_rids[4];
+		RID output_meta_rid;
+		RID scratch_rid;
+		RID status_rid;
+		RID commands_rid;
+		RID proof_rid;
+		uint32_t fused_flags = 0;
+		bool need_validate = false;
+		bool guard_sets_verified = true;
+	};
+	BatchedGuardItem inline_gpu_items[INLINE_BATCH_CAPACITY];
+	LocalVector<BatchedGuardItem> overflow_gpu_items;
+	uint32_t gpu_item_count = 0;
+	bool any_need_validate = false;
+	bool all_fused_ready = true;
+	auto get_gpu_item = [&](uint32_t p_idx) -> BatchedGuardItem & {
+		return p_idx < INLINE_BATCH_CAPACITY ? inline_gpu_items[p_idx] : overflow_gpu_items[p_idx - INLINE_BATCH_CAPACITY];
+	};
+	auto push_gpu_item = [&](const BatchedGuardItem &p_item) {
+		if (gpu_item_count < INLINE_BATCH_CAPACITY) {
+			inline_gpu_items[gpu_item_count++] = p_item;
+		} else {
+			overflow_gpu_items.push_back(p_item);
+			++gpu_item_count;
+		}
+	};
+
+	struct PendingLightDecalItem {
+		uint32_t input_index = 0;
+		uint64_t particles_rid = 0;
+		ExternalOutputOwner *owner = nullptr;
+		ExternalOutputOwner::Slot *slot = nullptr;
+		uint32_t slot_index = UINT32_MAX;
+		uint32_t view_idx = UINT32_MAX;
+		uint64_t next_present_seq = 0;
+		bool is_light = false;
+	};
+	PendingLightDecalItem inline_ld_items[INLINE_BATCH_CAPACITY];
+	LocalVector<PendingLightDecalItem> overflow_ld_items;
+	uint32_t ld_item_count = 0;
+	auto get_ld_item = [&](uint32_t p_idx) -> PendingLightDecalItem & {
+		return p_idx < INLINE_BATCH_CAPACITY ? inline_ld_items[p_idx] : overflow_ld_items[p_idx - INLINE_BATCH_CAPACITY];
+	};
+	auto push_ld_item = [&](const PendingLightDecalItem &p_item) {
+		if (ld_item_count < INLINE_BATCH_CAPACITY) {
+			inline_ld_items[ld_item_count++] = p_item;
+		} else {
+			overflow_ld_items.push_back(p_item);
+			++ld_item_count;
+		}
+	};
+
+	struct PendingInternalUpload {
+		RID dst_buffer;
+		uint32_t byte_size = 0;
+		const uint8_t *direct_src = nullptr; // non-null for slot.guard_proof_payload
+		uint32_t status_word_offset = UINT32_MAX; // offset into pending_status_words if direct_src == nullptr
+	};
+	LocalVector<PendingInternalUpload> pending_internal_uploads;
+	LocalVector<uint32_t> pending_status_words;
+
+	Error first_error = OK;
+	auto set_item_result = [&](uint32_t p_idx, Error p_err, uint32_t p_slot_index = UINT32_MAX, uint64_t p_lease_serial = 0, uint64_t p_present_seq = 0) {
+		if (p_out_results) {
+			p_out_results[p_idx].native_error = int32_t(p_err);
+			if (p_slot_index != UINT32_MAX) {
+				p_out_results[p_idx].slot_index = p_slot_index;
+				p_out_results[p_idx].lease_serial = p_lease_serial;
+				p_out_results[p_idx].current_present_seq = p_present_seq;
+			}
+		}
+		if (p_err != OK && first_error == OK) {
+			first_error = p_err;
+		}
+	};
+
+	RID last_presented_viewport;
+	uint32_t prepared_count = 0;
+	const uint32_t allowed_item_flags = ANGE_FAST_REFRESH_ITEM_HAS_HOST_AFFINE | ANGE_FAST_REFRESH_ITEM_USE_VIEWPORT_RID;
+
+	// Phase 1: Begin + Slot Verify + Guard Prep (hoisted flush + deduplicated viewport presentation + O(1) gen stamps).
+	for (uint32_t idx = 0; idx < item_count; ++idx) {
+		const AngeFastRefreshExecuteItemV1 &in = p_input->items[idx];
+		if (in.particles_rid == 0ull || in.next_present_seq == 0ull || in.parity_bank > 1u ||
+				(in.item_flags & ~allowed_item_flags) != 0u ||
+				((in.item_flags & ANGE_FAST_REFRESH_ITEM_USE_VIEWPORT_RID) != 0u && in.target_viewport_rid == 0ull)) {
+			set_item_result(idx, ERR_INVALID_PARAMETER);
+			continue;
+		}
+
+		const RID particles_rid = RID::from_uint64(in.particles_rid);
+		Particles *particles = particles_owner.get_or_null(particles_rid);
+		if (!particles || !particles->external) {
+			set_item_result(idx, ERR_DOES_NOT_EXIST);
+			continue;
+		}
+		ExternalOutputOwner &owner = *particles->external;
+		if (owner.device != rd || owner.state != ExternalOutputOwner::GenerationState::ACTIVE) {
+			set_item_result(idx, ERR_UNAVAILABLE);
+			continue;
+		}
+		const bool is_instance = ExternalOutputConfig::is_instance_profile(owner.config.profile);
+		const bool is_indexed144 = (owner.config.profile == ExternalOutputConfig::INDEXED_144);
+		const bool is_light = (owner.config.profile == ExternalOutputConfig::PARTICLE_LIGHT_64);
+		const bool is_decal = (owner.config.profile == ExternalOutputConfig::PARTICLE_DECAL_128);
+		if (!is_instance && !is_indexed144 && !is_light && !is_decal) {
+			set_item_result(idx, ERR_UNAVAILABLE);
+			continue;
+		}
+
+		FastRefreshViewFilter filter;
+		if ((in.item_flags & ANGE_FAST_REFRESH_ITEM_USE_VIEWPORT_RID) != 0u) {
+			filter.mode = GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID;
+			filter.viewport_rid = in.target_viewport_rid;
+		} else {
+			filter.mode = GDEXTENSION_FAST_REFRESH_VIEW_SELECT_LEGACY_ANY;
+		}
+		const uint32_t best_slot = particles_external_select_fast_refresh_slot(owner, filter);
+		if (best_slot == UINT32_MAX) {
+			set_item_result(idx, ERR_UNAVAILABLE);
+			continue;
+		}
+		ExternalOutputOwner::Slot &slot = owner.slots[best_slot];
+
+		// Verify caller's expected slot & lease serial BEFORE modifying any slot state.
+		if (best_slot != in.expected_slot_index ||
+				(in.expected_slot_lease_serial != 0ull && slot.lease_serial != in.expected_slot_lease_serial)) {
+			set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
+			continue;
+		}
+
+		// O(1) duplicate-slot check within this batch.
+		if (slot.last_fast_refresh_begin_batch_gen == batch_gen) {
+			set_item_result(idx, ERR_ALREADY_IN_USE, best_slot, slot.lease_serial, slot.request.common.present_seq);
+			continue;
+		}
+
+		const bool has_host_affine = (in.item_flags & ANGE_FAST_REFRESH_ITEM_HAS_HOST_AFFINE) != 0u;
+		float cur_inv[12] = {};
+		float prev_inv[12] = {};
+		if (has_host_affine) {
+			if (!fast_refresh_invert_affine_f32(in.current_host_affine, cur_inv) ||
+					!fast_refresh_invert_affine_f32(in.previous_host_affine, prev_inv)) {
+				set_item_result(idx, ERR_INVALID_DATA, best_slot, slot.lease_serial, slot.request.common.present_seq);
+				continue;
+			}
+		}
+
+		RenderingDevice::ProductionOutputFastRefreshEntry scope_entry;
+		scope_entry.owner = &owner;
+		scope_entry.slot_index = best_slot;
+		scope_entry.lease_serial = slot.lease_serial;
+		scope_entry.request = owner.preparation_request(best_slot);
+		scope_entry.request_serial = owner.preparation_request_serial(best_slot);
+		scope_entry.pin_serial = owner.preparation_pin_serial(best_slot);
+		scope_entry.owned_group = slot.owned_group;
+		rd->production_output_fast_refresh.push(scope_entry);
+		slot.last_fast_refresh_begin_batch_gen = batch_gen;
+
+		auto rollback_item_scope = [&]() {
+			rd->production_output_fast_refresh.remove_owner(&owner, best_slot);
+			slot.last_fast_refresh_begin_batch_gen = 0;
+		};
+
+		// Refresh committed scene cull bounds for all profiles.
+		bool cull_updated = false;
+		bool cull_world_changed = false;
+		if (slot.scene_cull_bound) {
+			if (auto *scene = static_cast<RendererSceneCull *>(RSG::scene)) {
+				RendererSceneCull::NativeParticleSceneFacts actual;
+				if (scene->instance_get_committed_particle_scene_facts(slot.scene_cull_instance, slot.scene_cull_particles, actual) == OK &&
+						actual.scenario == slot.scene_cull_scenario &&
+						actual.world_aabb.is_finite() && actual.world_aabb.get_end().is_finite() && actual.world_aabb.has_volume()) {
+					cull_world_changed = (actual.world_aabb != slot.scene_cull_world);
+					if (has_host_affine || actual.version != slot.scene_cull_version || cull_world_changed) {
+						slot.scene_cull_version = actual.version;
+						slot.scene_cull_local = actual.local_aabb;
+						slot.scene_cull_world = actual.world_aabb;
+						cull_updated = true;
+					}
+				}
+			}
+		}
+
+		const uint32_t view_idx = best_slot / owner.config.max_inflight;
+		const uint32_t bank = in.parity_bank;
+
+		if (is_light || is_decal) {
+			if (has_host_affine) {
+				slot.current_host = fast_refresh_decode_transform(in.current_host_affine);
+				slot.previous_host = fast_refresh_decode_transform(in.previous_host_affine);
+			}
+			const RID status_rid = slot.storage->resources[ExternalOutputStorage::GUARD_STATUS].rid;
+			if (status_rid.is_valid()) {
+				const uint32_t word_off = pending_status_words.size();
+				pending_status_words.resize(word_off + 8u);
+				fast_refresh_encode_light64_guard_status(in.next_present_seq, &pending_status_words[word_off]);
+				pending_internal_uploads.push_back({ status_rid, 32u, nullptr, word_off });
+			}
+			if (slot.scene_cull_viewport.is_valid() && slot.scene_cull_viewport != last_presented_viewport) {
+				ensure_fast_refresh_viewport_presentation(slot.scene_cull_viewport);
+				last_presented_viewport = slot.scene_cull_viewport;
+			}
+			PendingLightDecalItem ld;
+			ld.input_index = idx;
+			ld.particles_rid = in.particles_rid;
+			ld.owner = &owner;
+			ld.slot = &slot;
+			ld.slot_index = best_slot;
+			ld.view_idx = view_idx;
+			ld.next_present_seq = in.next_present_seq;
+			ld.is_light = is_light;
+			push_ld_item(ld);
+			item_ok[idx] = 1u;
+			++prepared_count;
+			continue;
+		}
+
+		if (max_groups_x == 0u) {
+			rollback_item_scope();
+			set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
+			continue;
+		}
+
+		if (is_instance) {
+			using Guard = ParticlesExternalGuard;
+			const bool is_instance64 = (owner.config.profile == ExternalOutputConfig::INSTANCE_64);
+			if (!external_guard || !external_guard->is_prepared() || !slot.guard_resources_ready ||
+					!slot.guard_proof_payload || slot.guard_proof_bytes < sizeof(Guard::GeometryProofHeader)) {
+				rollback_item_scope();
+				set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
+				continue;
+			}
+			Guard::GeometryProofHeader proof;
+			memcpy(&proof, slot.guard_proof_payload, sizeof(proof));
+			if (has_host_affine) {
+				memcpy(proof.current_host_inverse_rows, cur_inv, sizeof(cur_inv));
+				memcpy(proof.previous_host_inverse_rows, prev_inv, sizeof(prev_inv));
+			}
+			if (cull_updated) {
+				const Vector3 end = slot.scene_cull_world.get_end();
+				for (uint32_t axis = 0; axis < 3; ++axis) {
+					proof.cull_min[axis] = float(slot.scene_cull_world.position[axis]);
+					proof.cull_max[axis] = float(end[axis]);
+				}
+				if (proof.source_accessor[3] == 1u && cull_world_changed) {
+					if (proof.options[0] != 0u) {
+						for (uint32_t axis = 0; axis < 3; ++axis) {
+							proof.previous_decl_min[axis] = MIN(proof.previous_decl_min[axis], proof.current_decl_min[axis]);
+							proof.previous_decl_max[axis] = MAX(proof.previous_decl_max[axis], proof.current_decl_max[axis]);
+						}
+					}
+					for (uint32_t axis = 0; axis < 3; ++axis) {
+						proof.current_decl_min[axis] = proof.cull_min[axis];
+						proof.current_decl_max[axis] = proof.cull_max[axis];
+					}
+				}
+			}
+			bool word_offsets_dirty = false;
+			if (in.source_count_word_offset != UINT32_MAX && proof.source_accessor[0] != in.source_count_word_offset) {
+				proof.source_accessor[0] = in.source_count_word_offset;
+				word_offsets_dirty = true;
+			}
+			for (uint32_t g = 0; g < 4; ++g) {
+				if (in.source_gate_word_offsets[g] != UINT32_MAX && proof.source_gate_words[g] != in.source_gate_word_offsets[g]) {
+					proof.source_gate_words[g] = in.source_gate_word_offsets[g];
+					word_offsets_dirty = true;
+				}
+			}
+			const bool proof_dirty = (memcmp(slot.guard_proof_payload, &proof, sizeof(proof)) != 0);
+
+			Guard::PushConstant push;
+			push.capacity = owner.config.capacity;
+			push.sequence_low = uint32_t(in.next_present_seq);
+			push.sequence_high = uint32_t(in.next_present_seq >> 32);
+			push.surface_count = slot.surface_count;
+			push.record_base = 0;
+			push.record_count = push.capacity;
+
+			const bool no_previous_records = push.capacity != 0 && (is_instance64 || (proof.options[0] == 0 && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.is_null() && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0));
+			const bool aux_enabled = push.capacity != 0 && proof.options[1] == 1;
+			Guard::Mode init_mode = Guard::INIT;
+			Guard::Mode validate_mode = Guard::VALIDATE;
+			Guard::Mode finalize_mode = Guard::FINALIZE;
+			Guard::Mode fused_mode = Guard::INIT_FINALIZE;
+			if (is_instance64) {
+				if (push.capacity == 0) {
+					init_mode = Guard::INIT_INSTANCE64_EMPTY;
+					finalize_mode = Guard::FINALIZE_EMPTY;
+					fused_mode = Guard::INIT_FINALIZE_INSTANCE64_EMPTY;
+				} else {
+					init_mode = aux_enabled ? Guard::INIT_INSTANCE64_AUX : Guard::INIT_INSTANCE64;
+					validate_mode = aux_enabled ? Guard::VALIDATE_INSTANCE64_AUX : Guard::VALIDATE_INSTANCE64;
+					finalize_mode = aux_enabled ? Guard::FINALIZE_NO_MOTION_AUX : Guard::FINALIZE_NO_MOTION;
+					fused_mode = aux_enabled ? Guard::INIT_FINALIZE_INSTANCE64_AUX : Guard::INIT_FINALIZE_INSTANCE64;
+				}
+			} else if (push.capacity == 0) {
+				init_mode = Guard::INIT_EMPTY;
+				finalize_mode = Guard::FINALIZE_EMPTY;
+				fused_mode = Guard::INIT_FINALIZE_EMPTY;
+			} else if (no_previous_records) {
+				init_mode = aux_enabled ? Guard::INIT_NO_MOTION_AUX : Guard::INIT_NO_MOTION;
+				validate_mode = aux_enabled ? Guard::VALIDATE_NO_MOTION_AUX : Guard::VALIDATE_NO_MOTION;
+				finalize_mode = aux_enabled ? Guard::FINALIZE_NO_MOTION_AUX : Guard::FINALIZE_NO_MOTION;
+				fused_mode = aux_enabled ? Guard::INIT_FINALIZE_NO_MOTION_AUX : Guard::INIT_FINALIZE_NO_MOTION;
+			} else if (aux_enabled) {
+				init_mode = Guard::INIT_AUX;
+				validate_mode = Guard::VALIDATE_AUX;
+				finalize_mode = Guard::FINALIZE_AUX;
+				fused_mode = Guard::INIT_FINALIZE_AUX;
+			}
+
+			const bool need_validate = fast_refresh_item_needs_validate(skip_validate, push.capacity, proof.options[2]);
+			const bool fused_supported = external_guard->get_pipeline(fused_mode).is_valid();
+			Guard::Mode check_modes[4];
+			uint32_t check_count = 0;
+			check_modes[check_count++] = init_mode;
+			if (need_validate) {
+				check_modes[check_count++] = validate_mode;
+			}
+			check_modes[check_count++] = finalize_mode;
+			if (!need_validate && fused_supported) {
+				check_modes[check_count++] = fused_mode;
+			}
+
+			const bool defer_guard_set_validation = bda_fused_candidate && !need_validate && !any_need_validate;
+			bool cache_hit = (slot.fast_refresh_source_count_rid[bank] == in.source_count_rid) && in.source_count_rid != 0;
+			for (uint32_t g = 0; g < 4 && cache_hit; ++g) {
+				cache_hit = (slot.fast_refresh_source_gate_rids[bank][g] == in.source_gate_rids[g]) && in.source_gate_rids[g] != 0;
+			}
+			if (cache_hit && !defer_guard_set_validation) {
+				for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
+					const RID set = slot.fast_refresh_guard_sets[bank][check_modes[i]];
+					cache_hit = set.is_valid() && rd->uniform_set_is_valid(set) && rd->_production_resource_permitted(set);
+				}
+			} else if (cache_hit) {
+				for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
+					cache_hit = slot.fast_refresh_guard_sets[bank][check_modes[i]].is_valid();
+				}
+			}
+
+			if (!cache_hit || word_offsets_dirty) {
+				Guard::Bindings bindings;
+				bool binding_ok = true;
+				for (uint32_t binding = 0; binding < Guard::BINDING_COUNT; ++binding) {
+					if (binding == Guard::SOURCE_COUNT) {
+						const RID rid = RID::from_uint64(in.source_count_rid);
+						const RenderingDevice::Buffer *buf = rd->_production_output_storage_buffer(rid);
+						if (!buf || (buf->qualification_return && !rd->_production_resource_permitted(rid))) {
+							binding_ok = false;
+							break;
+						}
+						bindings.buffers[binding] = { rid, buf->size };
+					} else if (binding >= Guard::SOURCE_COUNT_VALIDITY && binding <= Guard::SOURCE_INSTANCE_GATE) {
+						const uint32_t g = binding - Guard::SOURCE_COUNT_VALIDITY;
+						const RID rid = RID::from_uint64(in.source_gate_rids[g]);
+						const RenderingDevice::Buffer *buf = rd->_production_output_storage_buffer(rid);
+						if (!buf || (buf->qualification_return && !rd->_production_resource_permitted(rid))) {
+							binding_ok = false;
+							break;
+						}
+						bindings.buffers[binding] = { rid, buf->size };
+					} else {
+						const uint32_t role = binding == Guard::INSTANCE_AUX_PARAMS
+								? uint32_t(ExternalOutputStorage::INSTANCE_AUX_PARAMS)
+								: (binding <= Guard::OUTPUT_META ? binding : binding - 1);
+						const ExternalOutputStorage::Resource &res = slot.storage->resources[role];
+						bindings.buffers[binding] = { res.rid, res.bytes };
+					}
+				}
+				if (!binding_ok) {
+					rollback_item_scope();
+					set_item_result(idx, ERR_INVALID_PARAMETER, best_slot, slot.lease_serial, slot.request.common.present_seq);
+					continue;
+				}
+				Guard::LayoutPlan plan;
+				const Error planned = Guard::plan_layout(push, bindings, proof, max_groups_x, plan, is_instance64);
+				if (planned != OK) {
+					rollback_item_scope();
+					set_item_result(idx, planned, best_slot, slot.lease_serial, slot.request.common.present_seq);
+					continue;
+				}
+				init_mode = plan.initialize_mode;
+				validate_mode = plan.validate_mode;
+				finalize_mode = plan.finalize_mode;
+				fused_mode = plan.fused_init_finalize_mode;
+				if (!cache_hit) {
+					RID created_sets[ExternalOutputOwner::GUARD_MODE_CAPACITY];
+					Guard::Mode active_modes[4];
+					uint32_t active_mode_count = 0;
+					active_modes[active_mode_count++] = init_mode;
+					if (push.capacity > 0) {
+						active_modes[active_mode_count++] = validate_mode;
+					}
+					active_modes[active_mode_count++] = finalize_mode;
+					if (fused_supported) {
+						active_modes[active_mode_count++] = fused_mode;
+					}
+					Error create_err = OK;
+					for (uint32_t i = 0; i < active_mode_count; ++i) {
+						const Guard::Mode mode = active_modes[i];
+						const RID shader = external_guard->get_shader(mode);
+						if (shader.is_null()) {
+							create_err = ERR_UNAVAILABLE;
+						} else {
+							const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
+							if (created.is_null()) {
+								create_err = rd->get_last_uniform_set_create_error() == ERR_BUSY ? ERR_BUSY : ERR_CANT_CREATE;
+							} else {
+								created_sets[mode] = created;
+							}
+						}
+						if (create_err != OK) {
+							for (uint32_t j = 0; j < i; ++j) {
+								const Guard::Mode prev_mode = active_modes[j];
+								if (created_sets[prev_mode].is_valid()) {
+									rd->free_rid(created_sets[prev_mode]);
+								}
+							}
+							break;
+						}
+					}
+					if (create_err != OK) {
+						rollback_item_scope();
+						set_item_result(idx, create_err, best_slot, slot.lease_serial, slot.request.common.present_seq);
+						continue;
+					}
+					for (uint32_t m = 0; m < ExternalOutputOwner::GUARD_MODE_CAPACITY; ++m) {
+						if (slot.fast_refresh_guard_sets[bank][m].is_valid()) {
+							defer_fast_refresh_guard_set(rd, &owner, best_slot, slot.fast_refresh_guard_sets[bank][m]);
+						}
+						slot.fast_refresh_guard_sets[bank][m] = created_sets[m];
+					}
+					slot.fast_refresh_source_count_rid[bank] = in.source_count_rid;
+					for (uint32_t g = 0; g < 4; ++g) {
+						slot.fast_refresh_source_gate_rids[bank][g] = in.source_gate_rids[g];
+					}
+				}
+			}
+
+			const RID init_pipe = external_guard->get_pipeline(init_mode);
+			const RID finalize_pipe = external_guard->get_pipeline(finalize_mode);
+			const RID validate_pipe = need_validate ? external_guard->get_pipeline(validate_mode) : RID();
+			const RID fused_pipe = (!need_validate && fused_supported) ? external_guard->get_pipeline(fused_mode) : RID();
+			const RID init_set = slot.fast_refresh_guard_sets[bank][init_mode];
+			const RID finalize_set = slot.fast_refresh_guard_sets[bank][finalize_mode];
+			const RID validate_set = need_validate ? slot.fast_refresh_guard_sets[bank][validate_mode] : RID();
+			const RID fused_set = (!need_validate && fused_supported) ? slot.fast_refresh_guard_sets[bank][fused_mode] : RID();
+			if (init_pipe.is_null() || finalize_pipe.is_null() || init_set.is_null() || finalize_set.is_null() ||
+					(need_validate && (validate_pipe.is_null() || validate_set.is_null()))) {
+				rollback_item_scope();
+				set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
+				continue;
+			}
+
+			if (proof_dirty) {
+				const RID proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
+				if (proof_rid.is_null()) {
+					rollback_item_scope();
+					set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
+					continue;
+				}
+				memcpy(slot.guard_proof_payload, &proof, sizeof(proof));
+				pending_internal_uploads.push_back({ proof_rid, uint32_t(sizeof(proof)), slot.guard_proof_payload, UINT32_MAX });
+			}
+			if (has_host_affine) {
+				slot.current_host = fast_refresh_decode_transform(in.current_host_affine);
+				slot.previous_host = fast_refresh_decode_transform(in.previous_host_affine);
+			}
+			if (slot.scene_cull_viewport.is_valid() && slot.scene_cull_viewport != last_presented_viewport) {
+				ensure_fast_refresh_viewport_presentation(slot.scene_cull_viewport);
+				last_presented_viewport = slot.scene_cull_viewport;
+			}
+
+			uint32_t fused_flags = 0u;
+			switch (fused_mode) {
+				case Guard::INIT_FINALIZE_EMPTY:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
+					break;
+				case Guard::INIT_FINALIZE_NO_MOTION:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
+					break;
+				case Guard::INIT_FINALIZE_AUX:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+					break;
+				case Guard::INIT_FINALIZE_NO_MOTION_AUX:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED | RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+					break;
+				case Guard::INIT_FINALIZE_INSTANCE64:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
+					break;
+				case Guard::INIT_FINALIZE_INSTANCE64_AUX:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED | RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+					break;
+				case Guard::INIT_FINALIZE_INSTANCE64_EMPTY:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
+					break;
+				default:
+					break;
+			}
+
+			BatchedGuardItem item;
+			item.input_index = idx;
+			item.owner = &owner;
+			item.slot = &slot;
+			item.slot_index = best_slot;
+			item.view_idx = view_idx;
+			item.capacity = push.capacity;
+			item.surface_count = push.surface_count;
+			item.next_present_seq = in.next_present_seq;
+			item.init_pipe = init_pipe;
+			item.validate_pipe = validate_pipe;
+			item.finalize_pipe = finalize_pipe;
+			item.fused_pipe = fused_pipe;
+			item.init_set = init_set;
+			item.validate_set = validate_set;
+			item.finalize_set = finalize_set;
+			item.fused_set = fused_set;
+			item.source_count_rid = RID::from_uint64(in.source_count_rid);
+			for (uint32_t g = 0; g < 4; ++g) {
+				item.source_gate_rids[g] = RID::from_uint64(in.source_gate_rids[g]);
+			}
+			item.output_meta_rid = slot.storage->resources[ExternalOutputStorage::OUTPUT_META].rid;
+			item.scratch_rid = slot.storage->resources[ExternalOutputStorage::GUARD_SCRATCH].rid;
+			item.status_rid = slot.storage->resources[ExternalOutputStorage::GUARD_STATUS].rid;
+			item.commands_rid = slot.storage->resources[ExternalOutputStorage::PROTECTED_COMMANDS].rid;
+			item.proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
+			item.fused_flags = fused_flags;
+			item.need_validate = need_validate;
+			item.guard_sets_verified = !(cache_hit && defer_guard_set_validation);
+			if (need_validate) {
+				any_need_validate = true;
+			}
+			if (fused_pipe.is_null() || fused_set.is_null()) {
+				all_fused_ready = false;
+			}
+			slot.last_fast_refresh_end_batch_gen = batch_gen;
+			push_gpu_item(item);
+			item_ok[idx] = 1u;
+			++prepared_count;
+			continue;
+		}
+
+		if (is_indexed144) {
+			using Guard = ParticlesExternalGuardIndexed144;
+			if (!external_guard_indexed144 || !external_guard_indexed144->is_prepared() || !slot.guard_resources_ready ||
+					!slot.guard_proof_payload || slot.guard_proof_bytes < sizeof(Guard::GeometryProofHeader)) {
+				rollback_item_scope();
+				set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
+				continue;
+			}
+			Guard::GeometryProofHeader proof;
+			memcpy(&proof, slot.guard_proof_payload, sizeof(proof));
+			if (has_host_affine) {
+				memcpy(proof.current_host_inverse_rows, cur_inv, sizeof(cur_inv));
+				memcpy(proof.previous_host_inverse_rows, prev_inv, sizeof(prev_inv));
+			}
+			if (cull_updated) {
+				const Vector3 end = slot.scene_cull_world.get_end();
+				for (uint32_t axis = 0; axis < 3; ++axis) {
+					proof.cull_min[axis] = float(slot.scene_cull_world.position[axis]);
+					proof.cull_max[axis] = float(end[axis]);
+				}
+				if (proof.source_accessor[3] == 1u && cull_world_changed) {
+					if (proof.options[0] != 0u) {
+						for (uint32_t axis = 0; axis < 3; ++axis) {
+							proof.previous_decl_min[axis] = MIN(proof.previous_decl_min[axis], proof.current_decl_min[axis]);
+							proof.previous_decl_max[axis] = MAX(proof.previous_decl_max[axis], proof.current_decl_max[axis]);
+						}
+					}
+					for (uint32_t axis = 0; axis < 3; ++axis) {
+						proof.current_decl_min[axis] = proof.cull_min[axis];
+						proof.current_decl_max[axis] = proof.cull_max[axis];
+					}
+				}
+			}
+			bool word_offsets_dirty = false;
+			if (in.source_count_word_offset != UINT32_MAX && proof.source_accessor[0] != in.source_count_word_offset) {
+				proof.source_accessor[0] = in.source_count_word_offset;
+				word_offsets_dirty = true;
+			}
+			for (uint32_t g = 0; g < 4; ++g) {
+				if (in.source_gate_word_offsets[g] != UINT32_MAX && proof.source_gate_words[g] != in.source_gate_word_offsets[g]) {
+					proof.source_gate_words[g] = in.source_gate_word_offsets[g];
+					word_offsets_dirty = true;
+				}
+			}
+			const bool proof_dirty = (memcmp(slot.guard_proof_payload, &proof, sizeof(proof)) != 0);
+
+			Guard::PushConstant push;
+			push.capacity = owner.config.capacity;
+			push.sequence_low = uint32_t(in.next_present_seq);
+			push.sequence_high = uint32_t(in.next_present_seq >> 32);
+			push.surface_count = slot.surface_count;
+			push.segment_base = 0;
+			push.segment_count = push.capacity;
+
+			const bool motion_required = (proof.options[0] == 1u);
+			const bool motion_buffers_omitted = !motion_required && push.capacity > 0 &&
+					slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.is_null() &&
+					slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0 &&
+					slot.storage->resources[ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].rid.is_null() &&
+					slot.storage->resources[ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].bytes == 0;
+			Guard::Mode init_mode = Guard::INIT;
+			Guard::Mode validate_mode = Guard::VALIDATE;
+			Guard::Mode finalize_mode = Guard::FINALIZE;
+			Guard::Mode fused_mode = Guard::INIT_FINALIZE;
+			if (push.capacity == 0) {
+				init_mode = Guard::INIT_EMPTY;
+				finalize_mode = Guard::FINALIZE_EMPTY;
+				fused_mode = Guard::INIT_FINALIZE_EMPTY;
+			} else if (motion_buffers_omitted) {
+				init_mode = Guard::INIT_NO_MOTION;
+				validate_mode = Guard::VALIDATE_NO_MOTION;
+				finalize_mode = Guard::FINALIZE_NO_MOTION;
+				fused_mode = Guard::INIT_FINALIZE_NO_MOTION;
+			}
+
+			const bool need_validate = fast_refresh_item_needs_validate(skip_validate, push.capacity, proof.options[2]);
+			const bool fused_supported = external_guard_indexed144->get_pipeline(fused_mode).is_valid();
+			Guard::Mode check_modes[4];
+			uint32_t check_count = 0;
+			check_modes[check_count++] = init_mode;
+			if (need_validate) {
+				check_modes[check_count++] = validate_mode;
+			}
+			check_modes[check_count++] = finalize_mode;
+			if (!need_validate && fused_supported) {
+				check_modes[check_count++] = fused_mode;
+			}
+
+			const bool defer_guard_set_validation = bda_fused_candidate && !need_validate && !any_need_validate;
+			bool cache_hit = (slot.fast_refresh_source_count_rid[bank] == in.source_count_rid) && in.source_count_rid != 0;
+			for (uint32_t g = 0; g < 4 && cache_hit; ++g) {
+				cache_hit = (slot.fast_refresh_source_gate_rids[bank][g] == in.source_gate_rids[g]) && in.source_gate_rids[g] != 0;
+			}
+			if (cache_hit && !defer_guard_set_validation) {
+				for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
+					const RID set = slot.fast_refresh_guard_sets[bank][check_modes[i]];
+					cache_hit = set.is_valid() && rd->uniform_set_is_valid(set) && rd->_production_resource_permitted(set);
+				}
+			} else if (cache_hit) {
+				for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
+					cache_hit = slot.fast_refresh_guard_sets[bank][check_modes[i]].is_valid();
+				}
+			}
+
+			if (!cache_hit || word_offsets_dirty) {
+				auto role_for_binding = [](uint32_t p_binding) -> uint32_t {
+					switch (p_binding) {
+						case Guard::CURRENT_VERTICES:
+							return ExternalOutputStorage::CURRENT_RECORDS;
+						case Guard::ALIGNED_PREVIOUS_VERTICES:
+							return ExternalOutputStorage::PREVIOUS_RECORDS;
+						case Guard::VERTEX_HISTORY_VALIDITY:
+							return ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY;
+						case Guard::INDEX_STAGING:
+							return ExternalOutputStorage::INDEXED_STAGING;
+						case Guard::OUTPUT_META:
+							return ExternalOutputStorage::OUTPUT_META;
+						case Guard::GUARD_SCRATCH:
+							return ExternalOutputStorage::GUARD_SCRATCH;
+						case Guard::GUARD_STATUS:
+							return ExternalOutputStorage::GUARD_STATUS;
+						case Guard::PROTECTED_COMMANDS:
+							return ExternalOutputStorage::PROTECTED_COMMANDS;
+						case Guard::GEOMETRY_PROOF:
+							return ExternalOutputStorage::GEOMETRY_PROOF;
+						default:
+							return UINT32_MAX;
+					}
+				};
+				Guard::Bindings bindings;
+				Error binding_err = OK;
+				for (uint32_t binding = 0; binding < Guard::BINDING_COUNT; ++binding) {
+					if (binding == Guard::SOURCE_COUNT) {
+						const RID rid = RID::from_uint64(in.source_count_rid);
+						const RenderingDevice::Buffer *buf = rd->_production_output_storage_buffer(rid);
+						if (!buf || (buf->qualification_return && !rd->_production_resource_permitted(rid))) {
+							binding_err = ERR_INVALID_PARAMETER;
+							break;
+						}
+						bindings.buffers[binding] = { rid, buf->size };
+					} else if (binding >= Guard::SOURCE_COUNT_VALIDITY && binding <= Guard::SOURCE_INSTANCE_GATE) {
+						const uint32_t g = binding - Guard::SOURCE_COUNT_VALIDITY;
+						const RID rid = RID::from_uint64(in.source_gate_rids[g]);
+						const RenderingDevice::Buffer *buf = rd->_production_output_storage_buffer(rid);
+						if (!buf || (buf->qualification_return && !rd->_production_resource_permitted(rid))) {
+							binding_err = ERR_INVALID_PARAMETER;
+							break;
+						}
+						bindings.buffers[binding] = { rid, buf->size };
+					} else {
+						const uint32_t role = role_for_binding(binding);
+						if (role == UINT32_MAX) {
+							binding_err = ERR_INVALID_DATA;
+							break;
+						}
+						const ExternalOutputStorage::Resource &res = slot.storage->resources[role];
+						bindings.buffers[binding] = { res.rid, res.bytes };
+					}
+				}
+				if (binding_err != OK) {
+					rollback_item_scope();
+					set_item_result(idx, binding_err, best_slot, slot.lease_serial, slot.request.common.present_seq);
+					continue;
+				}
+				Guard::LayoutPlan plan;
+				const Error planned = Guard::plan_layout(push, bindings, proof, max_groups_x, plan);
+				if (planned != OK) {
+					rollback_item_scope();
+					set_item_result(idx, planned, best_slot, slot.lease_serial, slot.request.common.present_seq);
+					continue;
+				}
+				init_mode = plan.initialize_mode;
+				validate_mode = plan.validate_mode;
+				finalize_mode = plan.finalize_mode;
+				fused_mode = plan.fused_init_finalize_mode;
+				if (!cache_hit) {
+					RID created_sets[ExternalOutputOwner::GUARD_MODE_CAPACITY];
+					Guard::Mode active_modes[4];
+					uint32_t active_mode_count = 0;
+					active_modes[active_mode_count++] = init_mode;
+					if (push.capacity > 0) {
+						active_modes[active_mode_count++] = validate_mode;
+					}
+					active_modes[active_mode_count++] = finalize_mode;
+					if (fused_supported) {
+						active_modes[active_mode_count++] = fused_mode;
+					}
+					Error create_err = OK;
+					for (uint32_t i = 0; i < active_mode_count; ++i) {
+						const Guard::Mode mode = active_modes[i];
+						const RID shader = external_guard_indexed144->get_shader(mode);
+						if (shader.is_null()) {
+							create_err = ERR_UNAVAILABLE;
+						} else {
+							const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
+							if (created.is_null()) {
+								create_err = rd->get_last_uniform_set_create_error() == ERR_BUSY ? ERR_BUSY : ERR_CANT_CREATE;
+							} else {
+								created_sets[mode] = created;
+							}
+						}
+						if (create_err != OK) {
+							for (uint32_t j = 0; j < i; ++j) {
+								const Guard::Mode prev_mode = active_modes[j];
+								if (created_sets[prev_mode].is_valid()) {
+									rd->free_rid(created_sets[prev_mode]);
+								}
+							}
+							break;
+						}
+					}
+					if (create_err != OK) {
+						rollback_item_scope();
+						set_item_result(idx, create_err, best_slot, slot.lease_serial, slot.request.common.present_seq);
+						continue;
+					}
+					for (uint32_t m = 0; m < ExternalOutputOwner::GUARD_MODE_CAPACITY; ++m) {
+						if (slot.fast_refresh_guard_sets[bank][m].is_valid()) {
+							defer_fast_refresh_guard_set(rd, &owner, best_slot, slot.fast_refresh_guard_sets[bank][m]);
+						}
+						slot.fast_refresh_guard_sets[bank][m] = created_sets[m];
+					}
+					slot.fast_refresh_source_count_rid[bank] = in.source_count_rid;
+					for (uint32_t g = 0; g < 4; ++g) {
+						slot.fast_refresh_source_gate_rids[bank][g] = in.source_gate_rids[g];
+					}
+				}
+			}
+
+			const RID init_pipe = external_guard_indexed144->get_pipeline(init_mode);
+			const RID finalize_pipe = external_guard_indexed144->get_pipeline(finalize_mode);
+			const RID validate_pipe = need_validate ? external_guard_indexed144->get_pipeline(validate_mode) : RID();
+			const RID fused_pipe = (!need_validate && fused_supported) ? external_guard_indexed144->get_pipeline(fused_mode) : RID();
+			const RID init_set = slot.fast_refresh_guard_sets[bank][init_mode];
+			const RID finalize_set = slot.fast_refresh_guard_sets[bank][finalize_mode];
+			const RID validate_set = need_validate ? slot.fast_refresh_guard_sets[bank][validate_mode] : RID();
+			const RID fused_set = (!need_validate && fused_supported) ? slot.fast_refresh_guard_sets[bank][fused_mode] : RID();
+			if (init_pipe.is_null() || finalize_pipe.is_null() || init_set.is_null() || finalize_set.is_null() ||
+					(need_validate && (validate_pipe.is_null() || validate_set.is_null()))) {
+				rollback_item_scope();
+				set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
+				continue;
+			}
+
+			if (proof_dirty) {
+				const RID proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
+				if (proof_rid.is_null()) {
+					rollback_item_scope();
+					set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
+					continue;
+				}
+				memcpy(slot.guard_proof_payload, &proof, sizeof(proof));
+				pending_internal_uploads.push_back({ proof_rid, uint32_t(sizeof(proof)), slot.guard_proof_payload, UINT32_MAX });
+			}
+			if (has_host_affine) {
+				slot.current_host = fast_refresh_decode_transform(in.current_host_affine);
+				slot.previous_host = fast_refresh_decode_transform(in.previous_host_affine);
+			}
+			if (slot.scene_cull_viewport.is_valid() && slot.scene_cull_viewport != last_presented_viewport) {
+				ensure_fast_refresh_viewport_presentation(slot.scene_cull_viewport);
+				last_presented_viewport = slot.scene_cull_viewport;
+			}
+
+			uint32_t fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144;
+			if (fused_mode == Guard::INIT_FINALIZE_EMPTY) {
+				fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
+			} else if (fused_mode == Guard::INIT_FINALIZE_NO_MOTION) {
+				fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
+			}
+
+			BatchedGuardItem item;
+			item.input_index = idx;
+			item.owner = &owner;
+			item.slot = &slot;
+			item.slot_index = best_slot;
+			item.view_idx = view_idx;
+			item.capacity = push.capacity;
+			item.surface_count = push.surface_count;
+			item.next_present_seq = in.next_present_seq;
+			item.init_pipe = init_pipe;
+			item.validate_pipe = validate_pipe;
+			item.finalize_pipe = finalize_pipe;
+			item.fused_pipe = fused_pipe;
+			item.init_set = init_set;
+			item.validate_set = validate_set;
+			item.finalize_set = finalize_set;
+			item.fused_set = fused_set;
+			item.source_count_rid = RID::from_uint64(in.source_count_rid);
+			for (uint32_t g = 0; g < 4; ++g) {
+				item.source_gate_rids[g] = RID::from_uint64(in.source_gate_rids[g]);
+			}
+			item.output_meta_rid = slot.storage->resources[ExternalOutputStorage::OUTPUT_META].rid;
+			item.scratch_rid = slot.storage->resources[ExternalOutputStorage::GUARD_SCRATCH].rid;
+			item.status_rid = slot.storage->resources[ExternalOutputStorage::GUARD_STATUS].rid;
+			item.commands_rid = slot.storage->resources[ExternalOutputStorage::PROTECTED_COMMANDS].rid;
+			item.proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
+			item.fused_flags = fused_flags;
+			item.need_validate = need_validate;
+			item.guard_sets_verified = !(cache_hit && defer_guard_set_validation);
+			if (need_validate) {
+				any_need_validate = true;
+			}
+			if (fused_pipe.is_null() || fused_set.is_null()) {
+				all_fused_ready = false;
+			}
+			slot.last_fast_refresh_end_batch_gen = batch_gen;
+			push_gpu_item(item);
+			item_ok[idx] = 1u;
+			++prepared_count;
+			continue;
+		}
+	}
+
+	if (prepared_count == 0u) {
+		return int32_t(first_error != OK ? first_error : ERR_UNAVAILABLE);
+	}
+
+	// Verify deferred guard sets if fallback non-BDA guard path will be used.
+	if (gpu_item_count > 0u && (any_need_validate || !bda_fused_candidate || gpu_item_count > 4096u)) {
+		uint32_t valid_gpu_count = 0;
+		for (uint32_t k = 0; k < gpu_item_count; ++k) {
+			BatchedGuardItem &item = get_gpu_item(k);
+			bool sets_ok = true;
+			if (!item.guard_sets_verified) {
+				const bool init_ok = item.init_set.is_valid() && rd->uniform_set_is_valid(item.init_set) && rd->_production_resource_permitted(item.init_set);
+				const bool fin_ok = item.finalize_set.is_valid() && rd->uniform_set_is_valid(item.finalize_set) && rd->_production_resource_permitted(item.finalize_set);
+				const bool val_ok = !item.need_validate || (item.validate_set.is_valid() && rd->uniform_set_is_valid(item.validate_set) && rd->_production_resource_permitted(item.validate_set));
+				const bool fused_ok = item.fused_set.is_null() || (rd->uniform_set_is_valid(item.fused_set) && rd->_production_resource_permitted(item.fused_set));
+				sets_ok = init_ok && fin_ok && val_ok && fused_ok;
+				if (sets_ok) {
+					item.guard_sets_verified = true;
+				}
+			}
+			if (!sets_ok) {
+				item_ok[item.input_index] = 0u;
+				rd->production_output_fast_refresh.remove_owner(item.owner, item.slot_index);
+				item.slot->last_fast_refresh_begin_batch_gen = 0;
+				set_item_result(item.input_index, ERR_UNAVAILABLE, item.slot_index, item.slot->lease_serial, item.slot->request.common.present_seq);
+				--prepared_count;
+				continue;
+			}
+			if (valid_gpu_count != k) {
+				get_gpu_item(valid_gpu_count) = item;
+			}
+			++valid_gpu_count;
+		}
+		gpu_item_count = valid_gpu_count;
+	}
+
+	if (prepared_count == 0u) {
+		return int32_t(first_error != OK ? first_error : ERR_UNAVAILABLE);
+	}
+
+	auto fail_prepared_items = [&](Error p_err) -> int32_t {
+		for (uint32_t k = 0; k < gpu_item_count; ++k) {
+			const BatchedGuardItem &item = get_gpu_item(k);
+			set_item_result(item.input_index, p_err, item.slot_index, item.slot->lease_serial, item.slot->request.common.present_seq);
+		}
+		for (uint32_t k = 0; k < ld_item_count; ++k) {
+			const PendingLightDecalItem &ld = get_ld_item(k);
+			set_item_result(ld.input_index, p_err, ld.slot_index, ld.slot->lease_serial, ld.slot->request.common.present_seq);
+		}
+		return int32_t(p_err);
+	};
+
+	// Phase 2: Coalesce ALL internal (GEOMETRY_PROOF + LIGHT64/DECAL128 GUARD_STATUS) and caller upload slices into 1 RDG node.
+	thread_local LocalVector<RD::FastRefreshUploadCopy> tls_upload_copies;
+	tls_upload_copies.clear();
+	tls_upload_copies.reserve(pending_internal_uploads.size() + p_input->upload_slice_count);
+	for (uint32_t i = 0; i < pending_internal_uploads.size(); ++i) {
+		const PendingInternalUpload &u = pending_internal_uploads[i];
+		RD::FastRefreshUploadCopy c;
+		c.dst_buffer = u.dst_buffer;
+		c.dst_offset = 0;
+		c.byte_size = u.byte_size;
+		c.src_data = u.direct_src ? u.direct_src : reinterpret_cast<const uint8_t *>(&pending_status_words[u.status_word_offset]);
+		tls_upload_copies.push_back(c);
+	}
+	for (uint32_t i = 0; i < p_input->upload_slice_count; ++i) {
+		const AngeFastRefreshUploadSliceV1 &s = p_input->upload_slices[i];
+		if (s.item_index != UINT32_MAX) {
+			if (s.item_index >= item_count) {
+				return fail_prepared_items(ERR_INVALID_PARAMETER);
+			}
+			if (item_ok[s.item_index] == 0u) {
+				continue;
+			}
+		}
+		if (s.byte_size == 0u) {
+			continue;
+		}
+		if (uint64_t(s.src_blob_offset) + uint64_t(s.byte_size) > uint64_t(p_input->upload_blob_bytes) || !p_input->upload_blob) {
+			return fail_prepared_items(ERR_INVALID_PARAMETER);
+		}
+		RD::FastRefreshUploadCopy c;
+		c.dst_buffer = RID::from_uint64(s.dst_buffer_rid);
+		c.dst_offset = s.dst_offset;
+		c.byte_size = s.byte_size;
+		c.src_data = p_input->upload_blob + s.src_blob_offset;
+		tls_upload_copies.push_back(c);
+	}
+	if (!tls_upload_copies.is_empty()) {
+		const Error upd_err = rd->buffer_update_batch_fast_refresh(VectorView<RD::FastRefreshUploadCopy>(tls_upload_copies.ptr(), tls_upload_copies.size()));
+		if (upd_err != OK) {
+			return fail_prepared_items(upd_err);
+		}
+	}
+
+	// Phase 3: Build filtered export dispatches and run Export + Guard in 1 fused compute list (or 2 when !fuse_cl).
+	thread_local LocalVector<RD::FastRefreshDispatchItem> tls_rd_dispatches;
+	tls_rd_dispatches.clear();
+	if (p_input->dispatch_count > 0u) {
+		tls_rd_dispatches.reserve(p_input->dispatch_count);
+		for (uint32_t i = 0; i < p_input->dispatch_count; ++i) {
+			const AngeFastRefreshDispatchItemV1 &d = p_input->dispatches[i];
+			if (d.item_index != UINT32_MAX) {
+				if (d.item_index >= item_count) {
+					return fail_prepared_items(ERR_INVALID_PARAMETER);
+				}
+				if (item_ok[d.item_index] == 0u) {
+					continue;
+				}
+			}
+			RD::FastRefreshDispatchItem rd_d;
+			rd_d.pipeline = RID::from_uint64(d.pipeline_rid);
+			rd_d.uniform_sets[0] = RID::from_uint64(d.uniform_set_rids[0]);
+			rd_d.uniform_sets[1] = RID::from_uint64(d.uniform_set_rids[1]);
+			rd_d.indirect_args = RID::from_uint64(d.indirect_args_rid);
+			rd_d.pass_index = d.pass_index;
+			rd_d.set_mask = d.set_mask_and_flags;
+			rd_d.indirect_byte_offset = d.indirect_byte_offset;
+			rd_d.groups_x = d.groups_x;
+			rd_d.groups_y = d.groups_y;
+			rd_d.groups_z = d.groups_z;
+			rd_d.push_bytes = d.push_bytes;
+			if (d.push_bytes > 0u && d.push_bytes <= 16u) {
+				memcpy(rd_d.push_data, d.push_data, d.push_bytes);
+			}
+			tls_rd_dispatches.push_back(rd_d);
+		}
+	}
+
+	auto emit_guard_passes_in_cl = [&](RD::ComputeListID p_cl) {
+		static_assert(ExternalOutputConfig::MAX_FLATTENED_SURFACES == 2048u, "BDA fused guard shader assumes EXTERNAL_MAX_SURFACES == 2048u");
+		bool dispatched_bda_fused_batch = false;
+		if (!any_need_validate && rd->supports_particles_external_guard_fused_batch()) {
+			RD::ParticlesExternalGuardFusedBatchItem inline_batch_items[INLINE_BATCH_CAPACITY];
+			LocalVector<RD::ParticlesExternalGuardFusedBatchItem> overflow_batch_items;
+			RD::ParticlesExternalGuardFusedBatchItem *batch_items = inline_batch_items;
+			if (gpu_item_count > INLINE_BATCH_CAPACITY) {
+				overflow_batch_items.resize(gpu_item_count);
+				batch_items = overflow_batch_items.ptr();
+			}
+			for (uint32_t k = 0; k < gpu_item_count; ++k) {
+				const BatchedGuardItem &item = get_gpu_item(k);
+				RD::ParticlesExternalGuardFusedBatchItem &dst = batch_items[k];
+				dst.output_meta = item.output_meta_rid;
+				dst.source_count = item.source_count_rid;
+				for (uint32_t g = 0; g < 4; ++g) {
+					dst.source_gates[g] = item.source_gate_rids[g];
+				}
+				dst.proof = item.proof_rid;
+				dst.scratch = item.scratch_rid;
+				dst.status = item.status_rid;
+				dst.commands = item.commands_rid;
+				dst.capacity = item.capacity;
+				dst.sequence_low = uint32_t(item.next_present_seq);
+				dst.sequence_high = uint32_t(item.next_present_seq >> 32);
+				dst.surface_count = item.surface_count;
+				dst.flags = item.fused_flags;
+			}
+			dispatched_bda_fused_batch = rd->compute_list_dispatch_particles_external_guard_fused_batch(p_cl, VectorView<RD::ParticlesExternalGuardFusedBatchItem>(batch_items, gpu_item_count));
+		}
+
+		if (!dispatched_bda_fused_batch) {
+			uint32_t verified_fallback_count = 0;
+			for (uint32_t k = 0; k < gpu_item_count; ++k) {
+				BatchedGuardItem &item = get_gpu_item(k);
+				if (!item.guard_sets_verified) {
+					const bool init_ok = item.init_set.is_valid() && rd->uniform_set_is_valid(item.init_set) && rd->_production_resource_permitted(item.init_set);
+					const bool fin_ok = item.finalize_set.is_valid() && rd->uniform_set_is_valid(item.finalize_set) && rd->_production_resource_permitted(item.finalize_set);
+					const bool val_ok = !item.need_validate || (item.validate_set.is_valid() && rd->uniform_set_is_valid(item.validate_set) && rd->_production_resource_permitted(item.validate_set));
+					const bool fused_ok = item.fused_set.is_null() || (rd->uniform_set_is_valid(item.fused_set) && rd->_production_resource_permitted(item.fused_set));
+					if (!init_ok || !fin_ok || !val_ok || !fused_ok) {
+						set_item_result(item.input_index, ERR_UNAVAILABLE, item.slot_index, item.slot->lease_serial, item.slot->request.common.present_seq);
+						continue;
+					}
+					item.guard_sets_verified = true;
+				}
+				if (verified_fallback_count != k) {
+					get_gpu_item(verified_fallback_count) = item;
+				}
+				++verified_fallback_count;
+			}
+			gpu_item_count = verified_fallback_count;
+			if (gpu_item_count == 0u) {
+				return;
+			}
+
+			uint32_t inline_order[INLINE_BATCH_CAPACITY];
+			LocalVector<uint32_t> overflow_order;
+			uint32_t *order = inline_order;
+			if (gpu_item_count > INLINE_BATCH_CAPACITY) {
+				overflow_order.resize(gpu_item_count);
+				order = overflow_order.ptr();
+			}
+			const bool use_fused = (!any_need_validate && all_fused_ready);
+			for (uint32_t k = 0; k < gpu_item_count; ++k) {
+				order[k] = k;
+			}
+			for (uint32_t k = 1; k < gpu_item_count; ++k) {
+				const uint32_t cur_idx = order[k];
+				const uint64_t cur_pipe = use_fused ? get_gpu_item(cur_idx).fused_pipe.get_id() : get_gpu_item(cur_idx).init_pipe.get_id();
+				uint32_t j = k;
+				while (j > 0) {
+					const uint32_t prev_idx = order[j - 1];
+					const uint64_t prev_pipe = use_fused ? get_gpu_item(prev_idx).fused_pipe.get_id() : get_gpu_item(prev_idx).init_pipe.get_id();
+					if (prev_pipe <= cur_pipe) {
+						break;
+					}
+					order[j] = prev_idx;
+					--j;
+				}
+				order[j] = cur_idx;
+			}
+
+			struct GuardPushConstant32 {
+				uint32_t capacity = 0;
+				uint32_t sequence_low = 0;
+				uint32_t sequence_high = 0;
+				uint32_t surface_count = 0;
+				uint32_t base = 0;
+				uint32_t count = 0;
+				uint32_t reserved0 = 0;
+				uint32_t reserved1 = 0;
+			};
+			static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuard::PushConstant));
+			static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuardIndexed144::PushConstant));
+
+			if (use_fused) {
+				RID bound_pipe;
+				for (uint32_t k = 0; k < gpu_item_count; ++k) {
+					const BatchedGuardItem &item = get_gpu_item(order[k]);
+					GuardPushConstant32 stage_pc;
+					stage_pc.capacity = item.capacity;
+					stage_pc.sequence_low = uint32_t(item.next_present_seq);
+					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+					stage_pc.surface_count = item.surface_count;
+					if (item.fused_pipe != bound_pipe) {
+						rd->compute_list_bind_compute_pipeline(p_cl, item.fused_pipe);
+						bound_pipe = item.fused_pipe;
+					}
+					rd->compute_list_bind_uniform_set(p_cl, item.fused_set, 0);
+					rd->compute_list_set_push_constant(p_cl, &stage_pc, sizeof(stage_pc));
+					rd->compute_list_dispatch(p_cl, 1, 1, 1);
+				}
+			} else {
+				RID bound_pipe;
+				for (uint32_t k = 0; k < gpu_item_count; ++k) {
+					const BatchedGuardItem &item = get_gpu_item(order[k]);
+					GuardPushConstant32 stage_pc;
+					stage_pc.capacity = item.capacity;
+					stage_pc.sequence_low = uint32_t(item.next_present_seq);
+					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+					stage_pc.surface_count = item.surface_count;
+					if (item.init_pipe != bound_pipe) {
+						rd->compute_list_bind_compute_pipeline(p_cl, item.init_pipe);
+						bound_pipe = item.init_pipe;
+					}
+					rd->compute_list_bind_uniform_set(p_cl, item.init_set, 0);
+					rd->compute_list_set_push_constant(p_cl, &stage_pc, sizeof(stage_pc));
+					rd->compute_list_dispatch(p_cl, 1, 1, 1);
+				}
+				rd->compute_list_add_intra_pass_barrier(p_cl, true);
+
+				if (any_need_validate) {
+					bool any_validated = false;
+					bound_pipe = RID();
+					for (uint32_t k = 0; k < gpu_item_count; ++k) {
+						const BatchedGuardItem &item = get_gpu_item(order[k]);
+						if (!item.need_validate || item.capacity == 0) {
+							continue;
+						}
+						any_validated = true;
+						if (item.validate_pipe != bound_pipe) {
+							rd->compute_list_bind_compute_pipeline(p_cl, item.validate_pipe);
+							bound_pipe = item.validate_pipe;
+						}
+						rd->compute_list_bind_uniform_set(p_cl, item.validate_set, 0);
+						const uint64_t chunk_capacity = MIN(uint64_t(max_groups_x) * 64ull, uint64_t(item.capacity));
+						for (uint32_t base = 0; base < item.capacity;) {
+							GuardPushConstant32 chunk;
+							chunk.capacity = item.capacity;
+							chunk.sequence_low = uint32_t(item.next_present_seq);
+							chunk.sequence_high = uint32_t(item.next_present_seq >> 32);
+							chunk.surface_count = item.surface_count;
+							chunk.base = base;
+							chunk.count = uint32_t(MIN(chunk_capacity, uint64_t(item.capacity - base)));
+							const uint32_t groups_x = (chunk.count + 63u) / 64u;
+							rd->compute_list_set_push_constant(p_cl, &chunk, sizeof(chunk));
+							rd->compute_list_dispatch(p_cl, groups_x, 1, 1);
+							base += chunk.count;
+						}
+					}
+					if (any_validated) {
+						rd->compute_list_add_intra_pass_barrier(p_cl, true);
+					}
+				}
+
+				bound_pipe = RID();
+				for (uint32_t k = 0; k < gpu_item_count; ++k) {
+					const BatchedGuardItem &item = get_gpu_item(order[k]);
+					GuardPushConstant32 stage_pc;
+					stage_pc.capacity = item.capacity;
+					stage_pc.sequence_low = uint32_t(item.next_present_seq);
+					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+					stage_pc.surface_count = item.surface_count;
+					if (item.finalize_pipe != bound_pipe) {
+						rd->compute_list_bind_compute_pipeline(p_cl, item.finalize_pipe);
+						bound_pipe = item.finalize_pipe;
+					}
+					rd->compute_list_bind_uniform_set(p_cl, item.finalize_set, 0);
+					rd->compute_list_set_push_constant(p_cl, &stage_pc, sizeof(stage_pc));
+					rd->compute_list_dispatch(p_cl, 1, 1, 1);
+				}
+			}
+		}
+	};
+
+	if (fuse_cl) {
+		if (!tls_rd_dispatches.is_empty() || gpu_item_count > 0u) {
+			const RD::ComputeListID cl = rd->compute_list_begin();
+			if (cl == RD::INVALID_ID) {
+				return fail_prepared_items(ERR_CANT_CREATE);
+			}
+			uint32_t emitted_export_dispatches = 0;
+			if (!tls_rd_dispatches.is_empty()) {
+				const Error disp_err = rd->compute_list_dispatch_fast_refresh_batch(
+						cl,
+						VectorView<RD::FastRefreshDispatchItem>(tls_rd_dispatches.ptr(), tls_rd_dispatches.size()),
+						emitted_export_dispatches);
+				if (disp_err != OK) {
+					rd->compute_list_end();
+					return fail_prepared_items(disp_err);
+				}
+			}
+			if (gpu_item_count > 0u) {
+				if (emitted_export_dispatches > 0u) {
+					rd->compute_list_add_intra_pass_barrier(cl, true);
+				}
+				emit_guard_passes_in_cl(cl);
+			}
+			rd->compute_list_end();
+		}
+	} else {
+		if (!tls_rd_dispatches.is_empty()) {
+			const RD::ComputeListID cl = rd->compute_list_begin();
+			if (cl == RD::INVALID_ID) {
+				return fail_prepared_items(ERR_CANT_CREATE);
+			}
+			uint32_t emitted_export_dispatches = 0;
+			const Error disp_err = rd->compute_list_dispatch_fast_refresh_batch(
+					cl,
+					VectorView<RD::FastRefreshDispatchItem>(tls_rd_dispatches.ptr(), tls_rd_dispatches.size()),
+					emitted_export_dispatches);
+			rd->compute_list_end();
+			if (disp_err != OK) {
+				return fail_prepared_items(disp_err);
+			}
+		}
+		if (gpu_item_count > 0u) {
+			const RD::ComputeListID cl = rd->compute_list_begin();
+			if (cl == RD::INVALID_ID) {
+				for (uint32_t k = 0; k < gpu_item_count; ++k) {
+					const BatchedGuardItem &item = get_gpu_item(k);
+					set_item_result(item.input_index, ERR_CANT_CREATE, item.slot_index, item.slot->lease_serial, item.slot->request.common.present_seq);
+				}
+				gpu_item_count = 0;
+			} else {
+				emit_guard_passes_in_cl(cl);
+				rd->compute_list_end();
+			}
+		}
+	}
+
+	// Phase 4: Commit metadata + batched Light64 / Decal128 upserts.
+	uint32_t succeeded_count = 0;
+	for (uint32_t k = 0; k < gpu_item_count; ++k) {
+		const BatchedGuardItem &item = get_gpu_item(k);
+		item.slot->request.common.present_seq = item.next_present_seq;
+		if (item.view_idx < item.owner->config.max_views && item.owner->views[item.view_idx].occupied) {
+			item.owner->views[item.view_idx].last_present = MAX(item.owner->views[item.view_idx].last_present, item.next_present_seq);
+		}
+		item.slot->fast_refresh_active = true;
+		set_item_result(item.input_index, OK, item.slot_index, item.slot->lease_serial, item.next_present_seq);
+		++succeeded_count;
+	}
+
+	ParticlesMeshLightSortRD::ExternalLightSlotRegistration inline_light_updates[INLINE_BATCH_CAPACITY];
+	LocalVector<ParticlesMeshLightSortRD::ExternalLightSlotRegistration> overflow_light_updates;
+	uint32_t light_update_count = 0;
+	ParticlesDecalBridgeRD::ExternalDecalSlotRegistration inline_decal_updates[INLINE_BATCH_CAPACITY];
+	LocalVector<ParticlesDecalBridgeRD::ExternalDecalSlotRegistration> overflow_decal_updates;
+	uint32_t decal_update_count = 0;
+
+	for (uint32_t k = 0; k < ld_item_count; ++k) {
+		const PendingLightDecalItem &ld = get_ld_item(k);
+		ld.slot->request.common.present_seq = ld.next_present_seq;
+		if (ld.view_idx < ld.owner->config.max_views && ld.owner->views[ld.view_idx].occupied) {
+			ld.owner->views[ld.view_idx].last_present = MAX(ld.owner->views[ld.view_idx].last_present, ld.next_present_seq);
+		}
+		if (ld.is_light) {
+			if (mesh_light_sort_rd) {
+				const auto reg = BUILD_EXTERNAL_LIGHT_SLOT_REGISTRATION(ld.particles_rid, *ld.owner, ld.slot_index);
+				if (light_update_count < INLINE_BATCH_CAPACITY) {
+					inline_light_updates[light_update_count++] = reg;
+				} else {
+					overflow_light_updates.push_back(reg);
+					++light_update_count;
+				}
+			}
+		} else {
+			const auto reg = BUILD_EXTERNAL_DECAL_SLOT_REGISTRATION(ld.particles_rid, *ld.owner, ld.slot_index);
+			if (decal_update_count < INLINE_BATCH_CAPACITY) {
+				inline_decal_updates[decal_update_count++] = reg;
+			} else {
+				overflow_decal_updates.push_back(reg);
+				++decal_update_count;
+			}
+		}
+		ld.slot->fast_refresh_active = true;
+		set_item_result(ld.input_index, OK, ld.slot_index, ld.slot->lease_serial, ld.next_present_seq);
+		++succeeded_count;
+	}
+
+	if (light_update_count > 0u && mesh_light_sort_rd) {
+		if (light_update_count <= INLINE_BATCH_CAPACITY) {
+			mesh_light_sort_rd->upsert_external_light_slots_batch(inline_light_updates, light_update_count);
+		} else {
+			LocalVector<ParticlesMeshLightSortRD::ExternalLightSlotRegistration> combined;
+			combined.reserve(light_update_count);
+			for (uint32_t i = 0; i < INLINE_BATCH_CAPACITY; ++i) {
+				combined.push_back(inline_light_updates[i]);
+			}
+			for (uint32_t i = 0; i < overflow_light_updates.size(); ++i) {
+				combined.push_back(overflow_light_updates[i]);
+			}
+			mesh_light_sort_rd->upsert_external_light_slots_batch(combined.ptr(), combined.size());
+		}
+	}
+	if (decal_update_count > 0u) {
+		if (ParticlesDecalBridgeRD *decal_bridge = get_decal_bridge_rd()) {
+			if (decal_update_count <= INLINE_BATCH_CAPACITY) {
+				decal_bridge->upsert_external_decal_slots_batch(inline_decal_updates, decal_update_count);
+			} else {
+				LocalVector<ParticlesDecalBridgeRD::ExternalDecalSlotRegistration> combined;
+				combined.reserve(decal_update_count);
+				for (uint32_t i = 0; i < INLINE_BATCH_CAPACITY; ++i) {
+					combined.push_back(inline_decal_updates[i]);
+				}
+				for (uint32_t i = 0; i < overflow_decal_updates.size(); ++i) {
+					combined.push_back(overflow_decal_updates[i]);
+				}
+				decal_bridge->upsert_external_decal_slots_batch(combined.ptr(), combined.size());
+			}
+		}
+	}
+
+	if (succeeded_count == item_count) {
+		return int32_t(OK);
+	}
+	if (p_out_results != nullptr && succeeded_count > 0u) {
 		return int32_t(OK);
 	}
 	return int32_t(first_error != OK ? first_error : ERR_UNAVAILABLE);
@@ -4853,6 +6381,21 @@ int32_t ange_external_output_end_fast_refresh_batch_v1(uint32_t p_count, const G
 		return int32_t(ERR_UNAVAILABLE);
 	}
 	return storage->particles_external_end_fast_refresh_batch_v1(p_count, p_inputs, p_flags, p_out_errors);
+}
+
+int32_t ange_external_output_fast_refresh_execute_batch_v1(const AngeFastRefreshExecuteBatchInputV1 *p_input, AngeFastRefreshExecuteItemResultV1 *p_out_results) {
+	RendererRD::ParticlesStorage *storage = RendererRD::ParticlesStorage::get_singleton();
+	if (!storage) {
+		if (p_out_results && p_input && p_input->item_count > 0u) {
+			for (uint32_t i = 0; i < p_input->item_count; ++i) {
+				p_out_results[i] = {};
+				p_out_results[i].native_error = int32_t(ERR_UNAVAILABLE);
+				p_out_results[i].slot_index = UINT32_MAX;
+			}
+		}
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	return storage->particles_external_fast_refresh_execute_batch_v1(p_input, p_out_results);
 }
 
 int32_t ange_external_output_query_viewport_depth_pair_v1(const GDExtensionViewportDepthPairQueryInputV1 *p_input, GDExtensionViewportDepthPairResultV1 *p_out_result) {
