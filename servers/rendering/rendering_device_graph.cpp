@@ -3635,6 +3635,27 @@ void RenderingDeviceGraph::PrecompiledComputeList::add_usage(ResourceTracker *p_
 	usages.push_back(p_usage);
 }
 
+void RenderingDeviceGraph::PrecompiledComputeList::add_usage_indexed(ResourceTracker *p_tracker, ResourceUsage p_usage, HashMap<ResourceTracker *, uint32_t> &r_tracker_index) {
+	if (unlikely(!p_tracker)) {
+		return;
+	}
+	if (uint32_t *existing_idx = r_tracker_index.getptr(p_tracker)) {
+		const uint32_t i = *existing_idx;
+		if (usages[i] == RESOURCE_USAGE_STORAGE_BUFFER_READ && p_usage == RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE) {
+			usages[i] = RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE;
+		} else if (usages[i] == RESOURCE_USAGE_INDIRECT_BUFFER_READ && p_usage == RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE) {
+			usages[i] = RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE;
+		} else if (usages[i] == RESOURCE_USAGE_STORAGE_IMAGE_READ && p_usage == RESOURCE_USAGE_STORAGE_IMAGE_READ_WRITE) {
+			usages[i] = RESOURCE_USAGE_STORAGE_IMAGE_READ_WRITE;
+		}
+		return;
+	}
+	const uint32_t idx = trackers.size();
+	trackers.push_back(p_tracker);
+	usages.push_back(p_usage);
+	r_tracker_index.insert(p_tracker, idx);
+}
+
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_precompiled_compute_list(
 		const PrecompiledComputeList &p_list,
 		VectorView<PrecompiledComputeListPatch> p_patches,

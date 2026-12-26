@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/object/worker_thread_pool.h"
+#include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
 #include "servers/rendering/rendering_device_commons.h"
 #include "servers/rendering/rendering_device_driver.h"
@@ -419,6 +420,7 @@ public:
 		void emit_memory_barrier();
 		void emit_memory_barrier_compute_only();
 		void add_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
+		void add_usage_indexed(ResourceTracker *p_tracker, ResourceUsage p_usage, HashMap<ResourceTracker *, uint32_t> &r_tracker_index);
 	};
 
 	enum AttachmentOperation {

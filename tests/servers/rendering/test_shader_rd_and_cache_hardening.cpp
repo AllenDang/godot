@@ -630,12 +630,12 @@ TEST_CASE("[RenderingDevice] Post-RAM-release pipeline cache overwrite guard") {
 }
 
 #ifdef VULKAN_ENABLED
-TEST_CASE("[Vulkan] Descriptor pool floor uses 64 on mobile and 256 on desktop") {
-	// Mobile (Android / iOS) floor is 64u.
-	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(0u, true), 64u);
-	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(32u, true), 64u);
-	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(64u, true), 64u);
-	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(128u, true), 128u);
+TEST_CASE("[Vulkan] Descriptor pool floor uses 256 on mobile and desktop") {
+	// Mobile (Android / iOS) floor raised to 256u to cut cold vkCreateDescriptorPool churn.
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(0u, true), 256u);
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(32u, true), 256u);
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(64u, true), 256u);
+	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(128u, true), 256u);
 	CHECK_EQ(vulkan_resolve_max_descriptor_sets_per_pool(512u, true), 512u);
 
 	// Desktop floor remains 256u.

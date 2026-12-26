@@ -87,16 +87,15 @@ bool usage_is_write(RDG::ResourceUsage p_usage) {
 	}
 }
 
-void push_unique_tracker(LocalVector<RDG::ResourceTracker *> &r_trackers, RDG::ResourceTracker *p_tracker) {
+void push_unique_tracker(LocalVector<RDG::ResourceTracker *> &r_trackers, HashSet<RDG::ResourceTracker *> &r_seen, RDG::ResourceTracker *p_tracker) {
 	if (unlikely(!p_tracker)) {
 		return;
 	}
-	for (uint32_t i = 0; i < r_trackers.size(); ++i) {
-		if (r_trackers[i] == p_tracker) {
-			return;
-		}
+	const uint32_t prev_size = r_seen.size();
+	r_seen.insert(p_tracker);
+	if (r_seen.size() != prev_size) {
+		r_trackers.push_back(p_tracker);
 	}
-	r_trackers.push_back(p_tracker);
 }
 
 struct WaveCompletionTicket {
@@ -1427,6 +1426,17 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 	const uint32_t bank_count = wave->dual_parity ? 2u : 1u;
 
 	// Stage 4: Pre-build FrameParamRing scatter copies per parity bank.
+	HashSet<RDG::ResourceTracker *> upload_dst_seen[2];
+	if (p_input->scatter_copy_count > 0u) {
+		const uint32_t est_upload_trackers = MIN(p_input->scatter_copy_count, uint32_t(resolved_slots.size()));
+		for (uint32_t b = 0; b < bank_count; ++b) {
+			wave->banks[b].scatter_copies.reserve(p_input->scatter_copy_count);
+			if (est_upload_trackers > 0u) {
+				wave->banks[b].upload_dst_trackers.reserve(est_upload_trackers);
+				upload_dst_seen[b].reserve(est_upload_trackers + (est_upload_trackers >> 1));
+			}
+		}
+	}
 	for (uint32_t i = 0; i < p_input->scatter_copy_count; ++i) {
 		const AngeProductionWaveScatterCopyItemV1 &sc = p_input->scatter_copies[i];
 		if (sc.byte_size == 0u) {
@@ -1451,7 +1461,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			}
 			CompiledProductionWave::BankPlan &bank = wave->banks[b];
 			bank.scatter_copies.push_back({ sc.src_slab_offset, sc.byte_size, sc.dst_byte_offset, dst_rs.buffer->driver_id });
-			push_unique_tracker(bank.upload_dst_trackers, dst_rs.buffer->draw_tracker);
+			push_unique_tracker(bank.upload_dst_trackers, upload_dst_seen[b], dst_rs.buffer->draw_tracker);
 		}
 	}
 	// Sort scatter copies by (dst_driver_id, dst_byte_offset) ascending at compile time so
@@ -1524,6 +1534,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 	RDG::ResourceTracker *const ring_stats_tracker = resolve_storage_tracker(attachment->cached_ring_stats_rid);
 	RDG::ResourceTracker *const ring_payload_tracker = resolve_storage_tracker(attachment->cached_ring_payload_rid);
 
+	const uint32_t est_trackers = MIN(p_input->storage_count, uint32_t(resolved_slots.size()));
+	const uint32_t est_sets = MIN(p_input->set_count, uint32_t(resolved_slots.size()));
 	for (uint32_t b = 0; b < bank_count; ++b) {
 		CompiledProductionWave::BankPlan &bank = wave->banks[b];
 		bank.dispatch_push_locs.resize(p_input->dispatch_count);
@@ -1632,6 +1644,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 
 			HashMap<RDG::ResourceTracker *, uint32_t> last_write_level;
 			HashMap<RDG::ResourceTracker *, uint32_t> last_read_level;
+			if (est_trackers > 0u) {
+				const uint32_t level_map_cap = est_trackers + (est_trackers >> 1) + 4u;
+				last_write_level.reserve(level_map_cap);
+				last_read_level.reserve(level_map_cap);
+			}
 			for (uint32_t k = 0; k < bank_disps.size(); ++k) {
 				const AngeProductionWaveDispatchItemV1 &d = p_input->dispatches[bank_disps[k].orig_index];
 				uint32_t lvl = 0u;
@@ -1702,6 +1719,16 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		});
 
 		bank.compute_list.instructions.reserve(bank_disps.size() * 192u);
+		HashMap<RDG::ResourceTracker *, uint32_t> compute_tracker_indices;
+		if (est_trackers > 0u) {
+			bank.compute_list.trackers.reserve(est_trackers + 4u);
+			bank.compute_list.usages.reserve(est_trackers + 4u);
+			compute_tracker_indices.reserve(est_trackers + (est_trackers >> 1) + 4u);
+		}
+		if (est_sets > 0u) {
+			bank.set_patch_offsets.reserve(est_sets + (est_sets >> 1));
+		}
+		LocalVector<RDD::UniformSetID> run_ids;
 		uint32_t prev_level = UINT32_MAX;
 		RDD::PipelineID last_pipeline;
 		for (uint32_t k = 0; k < bank_disps.size(); ++k) {
@@ -1746,7 +1773,6 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 						resolved_slots[d.first_set_slot + si + run_len].shader_set == run_first_shader_set + run_len) {
 					++run_len;
 				}
-				LocalVector<RDD::UniformSetID> run_ids;
 				run_ids.resize(run_len);
 				for (uint32_t r = 0; r < run_len; ++r) {
 					const ResolvedSlot &set_rs = resolved_slots[run_first_slot + r];
@@ -1757,7 +1783,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					const CompiledProductionWave::DynamicSetTemplate *dyn_tmpl = wave->dynamic_set_templates.getptr(run_first_slot + r);
 					if (!dyn_tmpl || !dyn_tmpl->has_scene_depth) {
 						for (int ti = 0; ti < set_rs.uniform_set->draw_trackers.size(); ++ti) {
-							bank.compute_list.add_usage(set_rs.uniform_set->draw_trackers[ti], set_rs.uniform_set->draw_trackers_usage[ti]);
+							bank.compute_list.add_usage_indexed(set_rs.uniform_set->draw_trackers[ti], set_rs.uniform_set->draw_trackers_usage[ti], compute_tracker_indices);
 						}
 					}
 				}
@@ -1784,7 +1810,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 
 			if ((d.flags & ANGE_WAVE_DISPATCH_INDIRECT_V1) != 0u) {
 				const ResolvedSlot &ind_rs = resolved_slots[d.groups_x];
-				bank.compute_list.add_usage(ind_rs.buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ);
+				bank.compute_list.add_usage_indexed(ind_rs.buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ, compute_tracker_indices);
 				bank.compute_list.emit_dispatch_indirect(ind_rs.buffer->driver_id, d.groups_y);
 			} else {
 				bank.compute_list.emit_dispatch(d.groups_x, d.groups_y, d.groups_z);
@@ -1795,6 +1821,17 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 
 	// Stage 6: Pre-build coalesced StatusRing gathers per parity bank.
 	if (wave->status_ring_enabled) {
+		HashSet<RDG::ResourceTracker *> status_src_seen[2];
+		if (p_input->status_gather_count > 0u) {
+			const uint32_t est_status_trackers = MIN(p_input->status_gather_count, uint32_t(resolved_slots.size()));
+			for (uint32_t b = 0; b < bank_count; ++b) {
+				wave->banks[b].status_gathers.reserve(p_input->status_gather_count);
+				if (est_status_trackers > 0u) {
+					wave->banks[b].status_src_trackers.reserve(est_status_trackers);
+					status_src_seen[b].reserve(est_status_trackers + (est_status_trackers >> 1));
+				}
+			}
+		}
 		for (uint32_t i = 0; i < p_input->status_gather_count; ++i) {
 			const AngeProductionWaveStatusGatherItemV1 &g = p_input->status_gathers[i];
 			if (g.src_resource_slot >= resolved_slots.size() ||
@@ -1828,7 +1865,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				desc.byte_size = g.byte_size;
 				desc.or_fault = or_fault ? 1u : 0u;
 				bank.status_gathers.push_back(desc);
-				push_unique_tracker(bank.status_src_trackers, src_rs.buffer->draw_tracker);
+				push_unique_tracker(bank.status_src_trackers, status_src_seen[b], src_rs.buffer->draw_tracker);
 				if (or_fault) {
 					wave->shared_state->or_fault_ranges[b].push_back({ g.dst_status_offset, g.byte_size });
 					// Note: v1 StatusGatherFlags only defines ANGE_WAVE_STATUS_OR_FAULT_V1 for both

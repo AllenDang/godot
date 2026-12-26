@@ -647,11 +647,29 @@ void Registry::production_persistent_set_unindex_deps_locked(ProductionAttachmen
 }
 
 void Registry::production_persistent_sets_evict_lru_locked(ProductionAttachment &p_attachment) {
+	if (p_attachment.persistent_set_lookup.size() <= ProductionAttachment::PERSISTENT_SET_SOFT_MAX_LIVE) {
+		return;
+	}
+	// Cap per-insert probes so bursts of inserts into a heavily-pinned cache stay
+	// O(1) instead of rescanning the full LRU list (O(N^2)). Rotate skipped
+	// pinned/in-use tail entries to the MRU head via persistent_set_lru_touch so
+	// a cluster of pinned entries at the tail cannot starve eviction of unpinned
+	// entries behind them while keeping last_used_frame monotonic.
+	constexpr uint32_t kMaxProbes = 64u;
+	uint32_t probes = 0u;
+	PersistentSetEntry *const initial_head = p_attachment.persistent_set_lru_head;
 	PersistentSetEntry *cursor = p_attachment.persistent_set_lru_tail;
-	while (p_attachment.persistent_set_lookup.size() > ProductionAttachment::PERSISTENT_SET_SOFT_MAX_LIVE && cursor != nullptr) {
+	while (p_attachment.persistent_set_lookup.size() > ProductionAttachment::PERSISTENT_SET_SOFT_MAX_LIVE && cursor != nullptr && probes < kMaxProbes) {
 		PersistentSetEntry *prev = cursor->lru_prev;
+		const bool reached_initial_head = (cursor == initial_head);
+		++probes;
 		if (!cursor->evicted && cursor->pin_count == 0u && cursor->physical.production_uses == nullptr) {
 			p_attachment.persistent_set_mark_evicted(cursor);
+		} else if (!cursor->evicted) {
+			p_attachment.persistent_set_lru_touch(cursor);
+		}
+		if (reached_initial_head) {
+			break;
 		}
 		cursor = prev;
 	}
