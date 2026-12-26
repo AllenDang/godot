@@ -555,4 +555,35 @@ private:
 		return false;
 	}
 };
+
+// Pure gate for cross-capture slot replay in acquire_camera_view() and
+// particles_external_generated_surfaces_for_view(): exact view_epoch match
+// always passes, and ADOPTED fast-refresh slots also survive monotonic
+// same-viewport view_epoch advances caused by runtime viewport reconfigurations
+// (thermal scaling_3d_scale, window/orientation resize, MSAA, camera switch).
+inline bool external_output_cross_capture_view_epoch_matches(
+		bool p_fast_refresh_active,
+		bool p_slot_adopted,
+		RID p_slot_viewport,
+		RID p_capture_viewport,
+		uint64_t p_view_table_epoch,
+		uint64_t p_slot_request_epoch,
+		uint64_t p_slot_token_view_id,
+		uint64_t p_slot_token_epoch,
+		uint64_t p_camera_view_id,
+		uint64_t p_camera_view_epoch) {
+	if (p_view_table_epoch != p_slot_request_epoch ||
+			p_slot_token_view_id != p_camera_view_id ||
+			p_slot_token_epoch != p_slot_request_epoch) {
+		return false;
+	}
+	if (p_slot_request_epoch == p_camera_view_epoch) {
+		return true;
+	}
+	return p_fast_refresh_active &&
+			p_slot_adopted &&
+			p_slot_viewport.is_valid() &&
+			p_slot_viewport == p_capture_viewport &&
+			p_slot_request_epoch < p_camera_view_epoch;
+}
 } // namespace RendererRD

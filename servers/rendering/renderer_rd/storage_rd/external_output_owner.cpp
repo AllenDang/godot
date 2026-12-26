@@ -1522,10 +1522,14 @@ Error ExternalOutputOwner::acquire_camera_view(const ExternalSurfaceSelection &p
 			if (view_idx >= config.max_views || !views[view_idx].occupied || views[view_idx].closed) {
 				continue;
 			}
-			if (slot.request.common.generation != generation || views[view_idx].epoch != slot.request.view_epoch ||
-					slot.request.view_epoch != camera_token.view_epoch ||
-					slot.request.common.current_camera_token.view_id != camera_token.view_id ||
-					slot.request.common.current_camera_token.view_epoch != camera_token.view_epoch) {
+			if (slot.request.common.generation != generation ||
+					!external_output_cross_capture_view_epoch_matches(
+							slot.fast_refresh_active, slot.state == LeaseState::ADOPTED,
+							slot.scene_cull_viewport, camera_source->get_viewport(),
+							views[view_idx].epoch, slot.request.view_epoch,
+							slot.request.common.current_camera_token.view_id,
+							slot.request.common.current_camera_token.view_epoch,
+							camera_token.view_id, camera_token.view_epoch)) {
 				continue;
 			}
 			if (!slot.original_registry || slot.original_pin.is_empty() ||

@@ -2011,10 +2011,13 @@ Error ParticlesStorage::particles_external_generated_surfaces_for_view(RID p_par
 				continue;
 			}
 			if (cand_slot.request.common.generation != owner.generation ||
-					owner.views[view_idx].epoch != cand_slot.request.view_epoch ||
-					cand_slot.request.view_epoch != camera_token.view_epoch ||
-					cand_slot.request.common.current_camera_token.view_id != camera_token.view_id ||
-					cand_slot.request.common.current_camera_token.view_epoch != camera_token.view_epoch) {
+					!external_output_cross_capture_view_epoch_matches(
+							cand_slot.fast_refresh_active, cand_slot.state == ExternalOutputOwner::LeaseState::ADOPTED,
+							cand_slot.scene_cull_viewport, capture->get_viewport(),
+							owner.views[view_idx].epoch, cand_slot.request.view_epoch,
+							cand_slot.request.common.current_camera_token.view_id,
+							cand_slot.request.common.current_camera_token.view_epoch,
+							camera_token.view_id, camera_token.view_epoch)) {
 				continue;
 			}
 			if (!cand_slot.original_registry || cand_slot.original_pin.is_empty() ||
