@@ -379,13 +379,12 @@ bool compute_area_light(uint index, vec3 pos, vec3 normal, inout vec3 light) {
 		return false;
 	}
 
-	vec3 points[4];
 	vec3 h_area_width = area_width / 2.0;
 	vec3 h_area_height = area_height / 2.0;
-	points[0] = (lights.data[index].position - h_area_width - h_area_height - vertex) * params.cell_size;
-	points[1] = (lights.data[index].position + h_area_width - h_area_height - vertex) * params.cell_size;
-	points[2] = (lights.data[index].position + h_area_width + h_area_height - vertex) * params.cell_size;
-	points[3] = (lights.data[index].position - h_area_width + h_area_height - vertex) * params.cell_size;
+	vec3 p0 = (lights.data[index].position - h_area_width - h_area_height - vertex) * params.cell_size;
+	vec3 p1 = (lights.data[index].position + h_area_width - h_area_height - vertex) * params.cell_size;
+	vec3 p2 = (lights.data[index].position + h_area_width + h_area_height - vertex) * params.cell_size;
+	vec3 p3 = (lights.data[index].position - h_area_width + h_area_height - vertex) * params.cell_size;
 
 	if (dot(normal, normal) < 0.04) { // length(normal) < 0.2
 		// if the normal is invalid, just assume, it faces the light to get full light
@@ -394,7 +393,7 @@ bool compute_area_light(uint index, vec3 pos, vec3 normal, inout vec3 light) {
 	}
 	vec3 light_tex_color = vec3(1.0);
 	float ltc;
-	ltc_evaluate_diff(normal, points, lights.data[index].area_projector_rect, lights.data[index].cos_spot_angle, area_light_atlas, texture_sampler, ltc, light_tex_color);
+	ltc_evaluate_diff(normal, p0, p1, p2, p3, lights.data[index].area_projector_rect, lights.data[index].cos_spot_angle, area_light_atlas, texture_sampler, ltc, light_tex_color);
 	vec3 ltc_diffuse = ltc * light_tex_color;
 
 	light = lights.data[index].color * ltc_diffuse * attenuation * lights.data[index].energy;

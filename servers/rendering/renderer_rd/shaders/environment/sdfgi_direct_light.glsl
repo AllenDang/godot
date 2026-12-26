@@ -163,16 +163,15 @@ void compute_area_light(uint index, vec3 position, out float attenuation, out ve
 
 	vec3 h_area_width = area_width / 2.0;
 	vec3 h_area_height = area_height / 2.0;
-	vec3 light_points[4];
-	light_points[0] = lights.data[index].position - h_area_width - h_area_height - position;
-	light_points[1] = lights.data[index].position + h_area_width - h_area_height - position;
-	light_points[2] = lights.data[index].position + h_area_width + h_area_height - position;
-	light_points[3] = lights.data[index].position - h_area_width + h_area_height - position;
+	vec3 lp0 = lights.data[index].position - h_area_width - h_area_height - position;
+	vec3 lp1 = lights.data[index].position + h_area_width - h_area_height - position;
+	vec3 lp2 = lights.data[index].position + h_area_width + h_area_height - position;
+	vec3 lp3 = lights.data[index].position - h_area_width + h_area_height - position;
 
 	attenuation = get_omni_attenuation(light_distance, 1.0 / lights.data[index].radius, lights.data[index].attenuation - 2.0);
 	float ltc_diffuse = 0.0;
 	vec3 normal = light_vec;
-	ltc_evaluate_diff(normal, light_points, lights.data[index].area_projector_rect, max_mipmap, area_light_atlas, linear_sampler_with_mipmaps, ltc_diffuse, texture_color);
+	ltc_evaluate_diff(normal, lp0, lp1, lp2, lp3, lights.data[index].area_projector_rect, max_mipmap, area_light_atlas, linear_sampler_with_mipmaps, ltc_diffuse, texture_color);
 	attenuation *= ltc_diffuse;
 }
 

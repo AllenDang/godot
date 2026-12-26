@@ -345,7 +345,7 @@ private:
 	/* Scene state */
 
 	struct SceneState {
-		MultiUmaBuffer<1u> uniform_buffers = MultiUmaBuffer<1u>("SceneState::uniform_buffers");
+		MultiUmaBuffer<1u, 64u> uniform_buffers = MultiUmaBuffer<1u, 64u>("SceneState::uniform_buffers");
 
 		struct PushConstantUbershader {
 			SceneShaderForwardMobile::ShaderSpecialization specialization;
@@ -430,7 +430,7 @@ private:
 		static_assert(std::is_trivially_destructible_v<InstanceData>);
 		static_assert(std::is_trivially_constructible_v<InstanceData>);
 
-		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA_AFTER_DOF") };
+		MultiUmaBuffer<1u, 4u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u, 4u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u, 4u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u, 4u>("RENDER_LIST_SECONDARY"), MultiUmaBuffer<1u, 4u>("RENDER_LIST_ALPHA_AFTER_DOF") };
 		InstanceData *curr_gpu_ptr[RENDER_LIST_MAX] = {};
 
 		// !BAS! We need to change lightmaps, we're not going to do this with a buffer but pushing the used lightmap in

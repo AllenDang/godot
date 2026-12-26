@@ -1375,13 +1375,12 @@ void main() {
 									continue;
 								}
 							}
-							vec3 pts[4];
 							vec3 hw = aw * 0.5;
 							vec3 hh = ah * 0.5;
-							pts[0] = area_lights.data[idx].position - hw - hh - vertex;
-							pts[1] = area_lights.data[idx].position + hw - hh - vertex;
-							pts[2] = area_lights.data[idx].position + hw + hh - vertex;
-							pts[3] = area_lights.data[idx].position - hw + hh - vertex;
+							vec3 pt0 = area_lights.data[idx].position - hw - hh - vertex;
+							vec3 pt1 = area_lights.data[idx].position + hw - hh - vertex;
+							vec3 pt2 = area_lights.data[idx].position + hw + hh - vertex;
+							vec3 pt3 = area_lights.data[idx].position - hw + hh - vertex;
 							float ltc_diff = 0.0;
 							vec3 ltc_diff_tex = vec3(1.0);
 							float ltc_spec = 0.0;
@@ -1402,7 +1401,7 @@ void main() {
 							uint lobe_count = has_clearcoat && shading_model == ANGE_SHADING_CLEARCOAT && g1.b > half(0.0) ? 2u : 1u;
 							[[dont_unroll]] for (uint lobe = 0u; lobe < lobe_count; lobe++) {
 								float lobe_roughness = lobe == 0u ? max(float(roughness), 0.045) : sqrt(mix(0.001, 0.1, float(g2.g)));
-								ltc_evaluate_specular(N_f, V_f, lobe_roughness, pts, area_rect, max_mip, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_spec, ltc_fres, ltc_spec_tex);
+								ltc_evaluate_specular(N_f, V_f, lobe_roughness, pt0, pt1, pt2, pt3, area_rect, max_mip, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_spec, ltc_fres, ltc_spec_tex);
 								if (lobe == 0u) {
 									area_specular = ltc_spec * ltc_spec_tex * (f0_f * max(ltc_fres.x, 0.0) + (f90_f - f0_f) * max(ltc_fres.y, 0.0));
 								} else {
@@ -1412,10 +1411,10 @@ void main() {
 								}
 							}
 #else
-							ltc_evaluate_specular(N_f, V_f, max(float(roughness), 0.045), pts, area_rect, max_mip, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_spec, ltc_fres, ltc_spec_tex);
+							ltc_evaluate_specular(N_f, V_f, max(float(roughness), 0.045), pt0, pt1, pt2, pt3, area_rect, max_mip, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_spec, ltc_fres, ltc_spec_tex);
 							area_specular = ltc_spec * ltc_spec_tex * (f0_f * max(ltc_fres.x, 0.0) + (f90_f - f0_f) * max(ltc_fres.y, 0.0));
 #endif
-							ltc_evaluate(N_f, V_f, mat3(1.0), pts, area_rect, max_mip, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, ltc_diff, ltc_diff_tex);
+							ltc_evaluate(N_f, V_f, mat3(1.0), pt0, pt1, pt2, pt3, area_rect, max_mip, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, ltc_diff, ltc_diff_tex);
 							diffuse_light += hvec3(min(ltc_diff * ltc_diff_tex * radiance * base_transmission, vec3(65000.0)));
 							direct_specular_light = min(direct_specular_light + hvec3(min(area_specular * radiance * area_lights.data[idx].specular_amount, vec3(65000.0))), hvec3(65000.0));
 						}

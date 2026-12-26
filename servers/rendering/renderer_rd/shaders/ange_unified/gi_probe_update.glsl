@@ -88,6 +88,17 @@ vec3 sample_prev_world_gi(vec3 world_p, int cascade) {
 	return textureLod(prev_irradiance_l0, uvw, 0.0).rgb;
 }
 
+float rsm_enclosure_tap(vec2 ouv, float cd, vec4 rsm_y_row, float probe_y, float height_thresh) {
+	if (cd > 1e-5) {
+		vec4 clip_c = vec4(ouv * 2.0 - 1.0, cd, 1.0);
+		float height_above = dot(rsm_y_row, clip_c) - probe_y;
+		if (height_above > height_thresh) {
+			return clamp(1.0 - exp2(height_above * (-0.18 * 1.44269504089)), 0.0, 1.0);
+		}
+	}
+	return 0.0;
+}
+
 void main() {
 	ivec3 gid = ivec3(gl_GlobalInvocationID.xyz);
 	gid.z += params.slice_update_range.x;
@@ -125,19 +136,12 @@ void main() {
 			float cd3 = textureLod(rsm_depth_tex, ouv3, 0.0).r;
 			float cd4 = textureLod(rsm_depth_tex, ouv4, 0.0).r;
 			vec4 rsm_y_row = vec4(params.rsm_uv_to_world[0][1], params.rsm_uv_to_world[1][1], params.rsm_uv_to_world[2][1], params.rsm_uv_to_world[3][1]);
-			float occ_acc = 0.0;
 			float height_thresh = spacing * 0.45;
-			const vec2 ouvs[5] = vec2[5](ouv0, ouv1, ouv2, ouv3, ouv4);
-			const float cds[5] = float[5](cd0, cd1, cd2, cd3, cd4);
-			for (int k = 0; k < 5; k++) {
-				if (cds[k] > 1e-5) {
-					vec4 clip_c = vec4(ouvs[k] * 2.0 - 1.0, cds[k], 1.0);
-					float height_above = dot(rsm_y_row, clip_c) - probe_pos.y;
-					if (height_above > height_thresh) {
-						occ_acc += clamp(1.0 - exp2(height_above * (-0.18 * 1.44269504089)), 0.0, 1.0);
-					}
-				}
-			}
+			float occ_acc = rsm_enclosure_tap(ouv0, cd0, rsm_y_row, probe_pos.y, height_thresh);
+			occ_acc += rsm_enclosure_tap(ouv1, cd1, rsm_y_row, probe_pos.y, height_thresh);
+			occ_acc += rsm_enclosure_tap(ouv2, cd2, rsm_y_row, probe_pos.y, height_thresh);
+			occ_acc += rsm_enclosure_tap(ouv3, cd3, rsm_y_row, probe_pos.y, height_thresh);
+			occ_acc += rsm_enclosure_tap(ouv4, cd4, rsm_y_row, probe_pos.y, height_thresh);
 			sky_visibility = clamp(1.0 - occ_acc * 0.22, 0.04, 1.0);
 		}
 

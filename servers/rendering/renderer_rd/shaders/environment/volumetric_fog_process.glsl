@@ -653,18 +653,17 @@ void main() {
 							float attenuation = get_omni_attenuation(d, area_lights.data[light_index].inv_radius, area_lights.data[light_index].attenuation - 1.0);
 							vec3 h_area_width = area_width / 2.0;
 							vec3 h_area_height = area_height / 2.0;
-							vec3 light_points[4];
-							light_points[0] = area_lights.data[light_index].position - h_area_width - h_area_height - view_pos;
-							light_points[1] = area_lights.data[light_index].position + h_area_width - h_area_height - view_pos;
-							light_points[2] = area_lights.data[light_index].position + h_area_width + h_area_height - view_pos;
-							light_points[3] = area_lights.data[light_index].position - h_area_width + h_area_height - view_pos;
+							vec3 lp0 = area_lights.data[light_index].position - h_area_width - h_area_height - view_pos;
+							vec3 lp1 = area_lights.data[light_index].position + h_area_width - h_area_height - view_pos;
+							vec3 lp2 = area_lights.data[light_index].position + h_area_width + h_area_height - view_pos;
+							vec3 lp3 = area_lights.data[light_index].position - h_area_width + h_area_height - view_pos;
 
 							float cutoff = smoothstep(0.0, 0.1, dot(area_direction, view_pos - area_lights.data[light_index].position)); // makes light only effective in front
 							float ltc_diffuse = 0.0;
 							vec3 normal = light_vec;
 							float max_mipmap = area_lights.data[light_index].cone_angle;
 							vec3 texture_color = vec3(1.0);
-							ltc_evaluate_diff(normal, light_points, area_lights.data[light_index].projector_rect, max_mipmap, area_light_atlas, linear_sampler_with_mipmaps, ltc_diffuse, texture_color);
+							ltc_evaluate_diff(normal, lp0, lp1, lp2, lp3, area_lights.data[light_index].projector_rect, max_mipmap, area_light_atlas, linear_sampler_with_mipmaps, ltc_diffuse, texture_color);
 							attenuation *= ltc_diffuse * cutoff;
 							vec3 light_color = area_lights.data[light_index].color * texture_color;
 

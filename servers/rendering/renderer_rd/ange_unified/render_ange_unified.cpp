@@ -1500,9 +1500,6 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	_update_dirty_geometry_pipelines();
 
-	RENDER_TIMESTAMP("Pre-Opaque Compositor");
-	_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE, p_render_data);
-
 	// Execute PVSC Virtual Shadows + Local Light Shadows + Z-Bin Light Grid + Hybrid GI Compute!
 	if (p_render_data->render_sdfgi_region_count > 0 && !is_reflection_probe) {
 		RENDER_TIMESTAMP("World Voxel Boundary");

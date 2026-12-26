@@ -396,6 +396,19 @@ public:
 		prepare_for_map(false);
 	}
 
+	bool shrink_if_idle() {
+		if (max_extra_buffers == UINT32_MAX || max_extra_buffers < NUM_BUFFERS || buffers.size() <= max_extra_buffers) {
+			return false;
+		}
+		RenderingDevice *rd = RD::RenderingDevice::get_singleton();
+		if (last_frame_mapped != rd->get_frames_drawn()) {
+			curr_idx = 0u;
+			shrink_to_max_extra_buffers();
+			return true;
+		}
+		return false;
+	}
+
 	void *map_raw_for_upload(uint32_t p_idx) {
 #ifdef DEV_ENABLED
 		DEV_ASSERT(can_upload[p_idx] && "Forgot to prepare_for_upload first! Or called get_for_upload/upload() twice.");

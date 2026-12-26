@@ -62,21 +62,19 @@ void main() {
 		float u1 = (float(sample_id.x) * 2.0f + 1.0f + 0.75f) * inv_size - 1.0f;
 		float v0 = (float(sample_id.y) * 2.0f + 1.0f - 0.75f) * inv_size - 1.0f;
 		float v1 = (float(sample_id.y) * 2.0f + 1.0f + 0.75f) * inv_size - 1.0f;
-		float weights[4];
-		weights[0] = calcWeight(u0, v0);
-		weights[1] = calcWeight(u1, v0);
-		weights[2] = calcWeight(u0, v1);
-		weights[3] = calcWeight(u1, v1);
+		vec4 weights = vec4(
+				calcWeight(u0, v0),
+				calcWeight(u1, v0),
+				calcWeight(u0, v1),
+				calcWeight(u1, v1));
 
-		const float wsum = 0.5 / (weights[0] + weights[1] + weights[2] + weights[3]);
-		for (int i = 0; i < 4; i++) {
-			weights[i] = weights[i] * wsum + 0.125;
-		}
+		const float wsum = 0.5 / (weights.x + weights.y + weights.z + weights.w);
+		weights = weights * wsum + 0.125;
 
-		vec4 color = textureLod(source_octmap, vec2(u0, v0) * 0.5f + 0.5f, 0.0) * weights[0];
-		color += textureLod(source_octmap, vec2(u1, v0) * 0.5f + 0.5f, 0.0) * weights[1];
-		color += textureLod(source_octmap, vec2(u0, v1) * 0.5f + 0.5f, 0.0) * weights[2];
-		color += textureLod(source_octmap, vec2(u1, v1) * 0.5f + 0.5f, 0.0) * weights[3];
+		vec4 color = textureLod(source_octmap, vec2(u0, v0) * 0.5f + 0.5f, 0.0) * weights.x;
+		color += textureLod(source_octmap, vec2(u1, v0) * 0.5f + 0.5f, 0.0) * weights.y;
+		color += textureLod(source_octmap, vec2(u0, v1) * 0.5f + 0.5f, 0.0) * weights.z;
+		color += textureLod(source_octmap, vec2(u1, v1) * 0.5f + 0.5f, 0.0) * weights.w;
 		imageStore(dest_octmap, ivec2(id), color);
 	}
 }

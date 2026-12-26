@@ -8,6 +8,7 @@ void main() {
 
 #[fragment]
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #VERSION_DEFINES
 layout(push_constant, std430) uniform Params {
 	float near_z, far_z, near_focus, far_focus;
@@ -36,6 +37,14 @@ float coc(ivec2 p) {
 	float fraction = t < 0.0 ? delta / d : smoothstep(0.0, max(t, 0.00001), delta);
 	return (near_layer ? -1.0 : 1.0) * min(params.radius * fraction, 32.0);
 }
+void bokeh_prefilter_accum(float c, vec3 col, float layer, float abs_layer, float sign_layer, inout vec3 sum, inout float weights) {
+	if (abs_layer >= 0.5 && c * sign_layer < 0.5) {
+		return;
+	}
+	float w = 1.0 / (1.0 + max(0.0, dot(col, vec3(0.2126, 0.7152, 0.0722))));
+	sum += w * col;
+	weights += w;
+}
 #endif
 #if defined(GATHER) || defined(COMPOSITE)
 layout(set = 0, binding = 2) uniform sampler2D tile_bounds;
@@ -56,27 +65,29 @@ void main() {
 	ivec2 last = unpack_size(params.eff_half_packed) - 1;
 #endif
 #ifdef PREFILTER
-	float circles[4];
-	vec3 colors[4];
-	float closest = 0.0, farthest = 0.0;
-	for (int i = 0; i < 4; ++i) {
-		ivec2 q = min(2 * p + ivec2(i & 1, i >> 1), last);
-		circles[i] = coc(q);
-		colors[i] = texelFetch(source, q, 0).rgb;
-		closest = min(closest, circles[i]);
-		farthest = max(farthest, circles[i]);
-	}
+	ivec2 q0 = min(2 * p + ivec2(0, 0), last);
+	ivec2 q1 = min(2 * p + ivec2(1, 0), last);
+	ivec2 q2 = min(2 * p + ivec2(0, 1), last);
+	ivec2 q3 = min(2 * p + ivec2(1, 1), last);
+	float c0 = coc(q0);
+	float c1 = coc(q1);
+	float c2 = coc(q2);
+	float c3 = coc(q3);
+	vec3 col0 = texelFetch(source, q0, 0).rgb;
+	vec3 col1 = texelFetch(source, q1, 0).rgb;
+	vec3 col2 = texelFetch(source, q2, 0).rgb;
+	vec3 col3 = texelFetch(source, q3, 0).rgb;
+	float closest = min(0.0, min(min(c0, c1), min(c2, c3)));
+	float farthest = max(0.0, max(max(c0, c1), max(c2, c3)));
 	float layer = closest <= -0.5 ? closest : farthest;
+	float abs_layer = abs(layer);
+	float sign_layer = sign(layer);
 	vec3 sum = vec3(0.0);
 	float weights = 0.0;
-	for (int i = 0; i < 4; ++i) {
-		if (abs(layer) >= 0.5 && circles[i] * sign(layer) < 0.5) {
-			continue;
-		}
-		float w = 1.0 / (1.0 + max(0.0, dot(colors[i], vec3(0.2126, 0.7152, 0.0722))));
-		sum += w * colors[i];
-		weights += w;
-	}
+	bokeh_prefilter_accum(c0, col0, layer, abs_layer, sign_layer, sum, weights);
+	bokeh_prefilter_accum(c1, col1, layer, abs_layer, sign_layer, sum, weights);
+	bokeh_prefilter_accum(c2, col2, layer, abs_layer, sign_layer, sum, weights);
+	bokeh_prefilter_accum(c3, col3, layer, abs_layer, sign_layer, sum, weights);
 	result = vec4(sum / weights, layer);
 #elif defined(CLASSIFY)
 	vec2 bounds = vec2(0.0);

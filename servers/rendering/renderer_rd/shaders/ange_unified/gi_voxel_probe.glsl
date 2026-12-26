@@ -2,6 +2,8 @@
 
 #version 450
 
+#extension GL_EXT_control_flow_attributes : require
+
 #VERSION_DEFINES
 
 // Pure gather pass over cached hit texels written by gi_voxel_trace.glsl.
@@ -36,6 +38,27 @@ pc;
 const uint ESCAPE = 0xffffffffu;
 const uint BACKFACE = 0xfffffffeu;
 
+void write_probe_face(ivec3 probe, int f, float s_inv, vec4 sum_f, vec4 env_f, bool is_first, float confidence) {
+	ivec3 q = probe + ivec3(0, 0, f * 32);
+	vec4 delta = sum_f * s_inv;
+	vec4 aperture = is_first ? (env_f * s_inv) : vec4(0.0);
+	if (is_first) {
+		imageStore(probe_lobes, q + ivec3(32, 0, 0), aperture * confidence);
+	}
+	if (pc.last == 0u) {
+		// Boundary radiance first has to reflect from a captured material.
+		imageStore(next_incident, q, vec4((delta.rgb + aperture.rgb) * confidence, confidence));
+	}
+	vec4 accumulated = is_first ? vec4(0.0) : imageLoad(probe_lobes, q);
+	vec4 result = accumulated + delta * confidence;
+	// The +Y lobe's sky escape equals aperture.a, and the -Y lobe's
+	// upper-hemisphere escape is zero. Reuse that redundant component.
+	if ((f >> 1) == 1) {
+		result.a = confidence;
+	}
+	imageStore(probe_lobes, q, result);
+}
+
 void main() {
 	ivec3 probe = ivec3(gl_GlobalInvocationID) + ivec3(0, 0, pc.z_offset);
 	ivec3 world_probe = probe + ivec3(voxel_params.origin_scale.xyz);
@@ -49,17 +72,12 @@ void main() {
 	const uint ray_stride = 8u * group_size;
 	uint base = group_index * group_size + gl_LocalInvocationIndex;
 	// The weighted sums and SSBO sky radiance can exceed FP16 range.
-	vec4 sum[6];
-	vec4 environment[6];
+	// Use explicit scalar vec4 accumulators instead of vec4[6] arrays to avoid 192B thread-stack spills on Metal.
+	vec4 sum0 = vec4(0.0), sum1 = vec4(0.0), sum2 = vec4(0.0), sum3 = vec4(0.0), sum4 = vec4(0.0), sum5 = vec4(0.0);
+	vec4 env0 = vec4(0.0), env1 = vec4(0.0), env2 = vec4(0.0), env3 = vec4(0.0), env4 = vec4(0.0), env5 = vec4(0.0);
 	vec3 normalization = vec3(0.0);
 	uint backfaces = 0u;
 	bool is_first = trace_primary && pc.first != 0u;
-	for (int f = 0; f < 6; f++) {
-		sum[f] = vec4(0.0);
-		if (is_first) {
-			environment[f] = vec4(0.0);
-		}
-	}
 	int pat_base = pattern * ANGE_WORLD_PROBE_RAYS;
 	if (is_first) {
 		for (int i = 0; i < ANGE_WORLD_PROBE_RAYS / 2; i++) {
@@ -90,13 +108,28 @@ void main() {
 				inc1.a = (-axis.y) > 0.0 ? half(1.0) : half(0.0);
 				sky1 = vec4(boundary.rays[pat_base + i * 2 + 1].radiance.rgb, 1.0);
 			}
-			for (int k = 0; k < 3; k++) {
-				bool positive = axis[k] >= 0.0;
-				float wk = a_abs[k];
-				sum[2 * k] += vec4(positive ? inc0 : inc1) * wk;
-				sum[2 * k + 1] += vec4(positive ? inc1 : inc0) * wk;
-				environment[2 * k] += (positive ? sky0 : sky1) * wk;
-				environment[2 * k + 1] += (positive ? sky1 : sky0) * wk;
+			vec4 inc0_f = vec4(inc0);
+			vec4 inc1_f = vec4(inc1);
+			{
+				bool pos = axis.x >= 0.0;
+				sum0 += (pos ? inc0_f : inc1_f) * a_abs.x;
+				sum1 += (pos ? inc1_f : inc0_f) * a_abs.x;
+				env0 += (pos ? sky0 : sky1) * a_abs.x;
+				env1 += (pos ? sky1 : sky0) * a_abs.x;
+			}
+			{
+				bool pos = axis.y >= 0.0;
+				sum2 += (pos ? inc0_f : inc1_f) * a_abs.y;
+				sum3 += (pos ? inc1_f : inc0_f) * a_abs.y;
+				env2 += (pos ? sky0 : sky1) * a_abs.y;
+				env3 += (pos ? sky1 : sky0) * a_abs.y;
+			}
+			{
+				bool pos = axis.z >= 0.0;
+				sum4 += (pos ? inc0_f : inc1_f) * a_abs.z;
+				sum5 += (pos ? inc1_f : inc0_f) * a_abs.z;
+				env4 += (pos ? sky0 : sky1) * a_abs.z;
+				env5 += (pos ? sky1 : sky0) * a_abs.z;
 			}
 		}
 	} else {
@@ -110,13 +143,22 @@ void main() {
 			backfaces += uint(h0 == BACKFACE) + uint(h1 == BACKFACE);
 
 			if (h0 < BACKFACE || h1 < BACKFACE) {
-				hvec3 inc0 = h0 < BACKFACE ? hvec3(texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb) : hvec3(0.0);
-				hvec3 inc1 = h1 < BACKFACE ? hvec3(texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb) : hvec3(0.0);
-				for (int k = 0; k < 3; k++) {
-					bool positive = axis[k] >= 0.0;
-					float wk = a_abs[k];
-					sum[2 * k].rgb += vec3(positive ? inc0 : inc1) * wk;
-					sum[2 * k + 1].rgb += vec3(positive ? inc1 : inc0) * wk;
+				vec3 inc0 = h0 < BACKFACE ? vec3(hvec3(texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb)) : vec3(0.0);
+				vec3 inc1 = h1 < BACKFACE ? vec3(hvec3(texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb)) : vec3(0.0);
+				{
+					bool pos = axis.x >= 0.0;
+					sum0.rgb += (pos ? inc0 : inc1) * a_abs.x;
+					sum1.rgb += (pos ? inc1 : inc0) * a_abs.x;
+				}
+				{
+					bool pos = axis.y >= 0.0;
+					sum2.rgb += (pos ? inc0 : inc1) * a_abs.y;
+					sum3.rgb += (pos ? inc1 : inc0) * a_abs.y;
+				}
+				{
+					bool pos = axis.z >= 0.0;
+					sum4.rgb += (pos ? inc0 : inc1) * a_abs.z;
+					sum5.rgb += (pos ? inc1 : inc0) * a_abs.z;
 				}
 			}
 		}
@@ -126,25 +168,10 @@ void main() {
 	// keeps a fully enclosed interpolation footprint finite and normalized.
 	float confidence = max(1.0 / float(ANGE_WORLD_PROBE_RAYS), 1.0 - 2.0 * float(backfaces) / float(ANGE_WORLD_PROBE_RAYS));
 	vec3 inv_norm = 1.0 / normalization;
-	for (int f = 0; f < 6; f++) {
-		ivec3 q = probe + ivec3(0, 0, f * 32);
-		float s_inv = inv_norm[f >> 1];
-		vec4 delta = sum[f] * s_inv;
-		vec4 aperture = is_first ? (environment[f] * s_inv) : vec4(0.0);
-		if (is_first) {
-			imageStore(probe_lobes, q + ivec3(32, 0, 0), aperture * confidence);
-		}
-		if (pc.last == 0u) {
-			// Boundary radiance first has to reflect from a captured material.
-			imageStore(next_incident, q, vec4((delta.rgb + aperture.rgb) * confidence, confidence));
-		}
-		vec4 accumulated = is_first ? vec4(0.0) : imageLoad(probe_lobes, q);
-		vec4 result = accumulated + delta * confidence;
-		// The +Y lobe's sky escape equals aperture.a, and the -Y lobe's
-		// upper-hemisphere escape is zero. Reuse that redundant component.
-		if ((f >> 1) == 1) {
-			result.a = confidence;
-		}
-		imageStore(probe_lobes, q, result);
-	}
+	write_probe_face(probe, 0, inv_norm.x, sum0, env0, is_first, confidence);
+	write_probe_face(probe, 1, inv_norm.x, sum1, env1, is_first, confidence);
+	write_probe_face(probe, 2, inv_norm.y, sum2, env2, is_first, confidence);
+	write_probe_face(probe, 3, inv_norm.y, sum3, env3, is_first, confidence);
+	write_probe_face(probe, 4, inv_norm.z, sum4, env4, is_first, confidence);
+	write_probe_face(probe, 5, inv_norm.z, sum5, env5, is_first, confidence);
 }
