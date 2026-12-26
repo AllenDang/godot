@@ -10167,7 +10167,7 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 		memcpy(decoded_spirv.ptrw(), smolv_input, decoded_spirv.size());
 	}
 
-	const bool use_respv = (RESPV_ENABLED == 1) && !shader_container_format.get_debug_info_enabled();
+	const bool use_respv = (RESPV_ENABLED == 1) && !adreno_8xx_disable_respv_workaround && !shader_container_format.get_debug_info_enabled();
 	if (use_respv) {
 		const bool inline_data = (RESPV_ONLY_INLINE_SHADERS_WITH_SPEC_CONSTANTS == 0);
 		respv::Shader respv_shader(decoded_spirv.ptr(), decoded_spirv.size(), inline_data);
