@@ -129,6 +129,7 @@ class WorldVoxelGI {
 	bool valid = false;
 	bool array_sky = false;
 	bool gpu_allocated = false;
+	bool shaders_initialized = false;
 	uint32_t idle_frames = 0;
 	static constexpr uint32_t IDLE_RELEASE_FRAMES = 120;
 	RID dummy_geometry;

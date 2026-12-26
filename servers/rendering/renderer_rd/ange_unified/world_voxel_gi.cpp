@@ -114,29 +114,35 @@ void WorldVoxelGI::ensure_allocated() {
 	linear.min_filter = RD::SAMPLER_FILTER_LINEAR;
 	linear.mag_filter = RD::SAMPLER_FILTER_LINEAR;
 	sampler = rd->sampler_create(linear);
-	Vector<String> variants = { "" };
-	const Vector<String> ray_variants = { "#define ANGE_WORLD_PROBE_RAYS 32\n", "#define ANGE_WORLD_PROBE_RAYS 64\n" };
-	String boundary_defines;
-	if (array_sky) {
-		boundary_defines += "#define USE_RADIANCE_OCTMAP_ARRAY\n";
-	}
+	// ShaderRD::initialize() must only run once per ShaderRD instance: release_gpu_resources()
+	// frees GPU versions/pipelines on idle eviction while variant_defines persist on the
+	// ShaderRD members, so re-initializing on re-allocation triggers shader_rd.cpp:1688.
+	if (!shaders_initialized) {
+		Vector<String> variants = { "" };
+		const Vector<String> ray_variants = { "#define ANGE_WORLD_PROBE_RAYS 32\n", "#define ANGE_WORLD_PROBE_RAYS 64\n" };
+		String boundary_defines;
+		if (array_sky) {
+			boundary_defines += "#define USE_RADIANCE_OCTMAP_ARRAY\n";
+		}
 #ifdef REAL_T_IS_DOUBLE
-	boundary_defines += "#define USE_DOUBLE_PRECISION\n";
+		boundary_defines += "#define USE_DOUBLE_PRECISION\n";
 #endif
-	boundary_shader.initialize(ray_variants, boundary_defines, {}, { ShaderRD::DynamicBuffer::encode(0, 0) });
+		boundary_shader.initialize(ray_variants, boundary_defines, {}, { ShaderRD::DynamicBuffer::encode(0, 0) });
+		clear_shader.initialize(variants);
+		light_shader.initialize(variants);
+		bounce_shader.initialize(variants);
+		trace_shader.initialize(ray_variants);
+		probe_shader.initialize(ray_variants, rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "");
+		shaders_initialized = true;
+	}
 	boundary_version = boundary_shader.version_create();
-	clear_shader.initialize(variants);
 	clear_version = clear_shader.version_create();
 	clear_pipeline = rd->compute_pipeline_create(clear_shader.version_get_shader(clear_version, 0));
-	light_shader.initialize(variants);
 	light_version = light_shader.version_create();
 	light_pipeline = rd->compute_pipeline_create(light_shader.version_get_shader(light_version, 0));
-	bounce_shader.initialize(variants);
 	bounce_version = bounce_shader.version_create();
 	bounce_pipeline = rd->compute_pipeline_create(bounce_shader.version_get_shader(bounce_version, 0));
-	trace_shader.initialize(ray_variants);
 	trace_version = trace_shader.version_create();
-	probe_shader.initialize(ray_variants, rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "");
 	probe_version = probe_shader.version_create();
 	set_probe_rays(default_rays);
 	gpu_allocated = true;
