@@ -34,6 +34,8 @@ void main() {
 
 #version 450
 
+#extension GL_EXT_control_flow_attributes : require
+
 #VERSION_DEFINES
 
 #include "blur_raster_inc.glsl"
@@ -115,7 +117,7 @@ hvec3 BloomDownKernel5(sampler2D tex, vec2 uv) {
 		vec2 p0 = floor(lo - 1.0);
 		vec3 ux, wx_arr;
 		vec3 vy, wy_arr;
-		for (int k = 0; k < 3; ++k) {
+		[[unroll]] for (int k = 0; k < 3; ++k) {
 			vec2 p = p0 + float(k * 2);
 			vec2 a = max(vec2(0.0), min(hi - 1.0, p + 1.0) - max(lo - 1.0, p)) +
 					max(vec2(0.0), min(hi + 1.0, p + 1.0) - max(lo + 1.0, p));
@@ -129,12 +131,12 @@ hvec3 BloomDownKernel5(sampler2D tex, vec2 uv) {
 			wy_arr[k] = w.y;
 		}
 		hvec3 corner_sum = hvec3(0.0);
-		for (int j = 0; j < 3; ++j) {
+		[[unroll]] for (int j = 0; j < 3; ++j) {
 			if (wy_arr[j] <= 0.0) {
 				continue;
 			}
 			hvec3 row_sum = hvec3(0.0);
-			for (int i = 0; i < 3; ++i) {
+			[[unroll]] for (int i = 0; i < 3; ++i) {
 				if (wx_arr[i] > 0.0) {
 					row_sum += hvec3(textureLod(tex, vec2(ux[i], vy[j]), 0.0).rgb) * half(wx_arr[i]);
 				}
@@ -191,6 +193,23 @@ hvec3 scatter_source_fast_h(hvec3 c, half t, half t_minus_k, half two_k, half in
 		return min(c * ratio, cap);
 	}
 	return min(c, cap);
+}
+
+void compute_gather_x_weights(int x, float lo_x, float hi_x, float mid_x, float cen_lo_x, float cen_hi_x, out float sx, out float lx, out float hx, out float cx) {
+	float xf = float(x);
+	float ax = max(lo_x, xf);
+	float bx = min(hi_x, xf + 1.0);
+	sx = bx - ax;
+	lx = clamp(mid_x - ax, 0.0, sx);
+	hx = sx - lx;
+	cx = max(min(bx, cen_hi_x) - max(ax, cen_lo_x), 0.0);
+}
+
+void gather_karis_accum(vec3 grp, float base_w, float scale_inv, vec3 luma_weights, inout vec3 karis, inout float weights) {
+	vec3 group = grp * scale_inv;
+	float w = base_w / (1.0 + max(dot(group, luma_weights), 0.0));
+	karis += group * w;
+	weights += w;
 }
 #endif
 
@@ -256,7 +275,7 @@ void main() {
 	vec3 footprint = vec3(0), selected = vec3(0);
 	float log_sum = 0.0;
 	ivec2 cell = ivec2(gl_FragCoord.xy);
-	vec3 groups[5] = vec3[](vec3(0), vec3(0), vec3(0), vec3(0), vec3(0));
+	vec3 group0 = vec3(0), group1 = vec3(0), group2 = vec3(0), group3 = vec3(0), group4 = vec3(0);
 	vec2 extent;
 	if (aligned_4x4) {
 		// Both source axes are exact multiples of 4, so count == size / 4 and
@@ -265,8 +284,8 @@ void main() {
 		ivec2 base = cell * 4;
 		hvec3 g4 = hvec3(0.0);
 		hvec3 sel_h = hvec3(0.0);
-		for (int qy = 0; qy < 2; ++qy) {
-			for (int qx = 0; qx < 2; ++qx) {
+		[[unroll]] for (int qy = 0; qy < 2; ++qy) {
+			[[unroll]] for (int qx = 0; qx < 2; ++qx) {
 				ivec2 qb = base + ivec2(qx * 2, qy * 2);
 				vec3 f00 = texelFetch(source_color, qb, 0).rgb * scale;
 				vec3 f10 = texelFetch(source_color, qb + ivec2(1, 0), 0).rgb * scale;
@@ -297,15 +316,15 @@ void main() {
 #ifndef METER_ONLY
 				if (qy == 0) {
 					if (qx == 0) {
-						groups[0] = q_sum_f;
+						group0 = q_sum_f;
 					} else {
-						groups[1] = q_sum_f;
+						group1 = q_sum_f;
 					}
 				} else {
 					if (qx == 0) {
-						groups[2] = q_sum_f;
+						group2 = q_sum_f;
 					} else {
-						groups[3] = q_sum_f;
+						group3 = q_sum_f;
 					}
 				}
 #endif
@@ -315,7 +334,7 @@ void main() {
 		selected = vec3(sel_h);
 #endif
 #ifndef METER_ONLY
-		groups[4] = vec3(g4);
+		group4 = vec3(g4);
 #endif
 	} else if (aligned_y_4) {
 		// Exact Y-4-aligned fast path (e.g. 3111x1944, 2400x1080): 4 integer rows (sy == 1, constant quadrant weights),
@@ -333,25 +352,23 @@ void main() {
 		int x1 = int(ceil(hi_x));
 		int nx = min(x1 - x0, 5);
 		int y0 = cell.y * 4;
-		float sx_arr[5];
-		half sx_h[5];
-#ifndef METER_ONLY
-		half lx_h[5], hx_h[5], cx_h[5];
-#endif
-		for (int ix = 0; ix < nx; ++ix) {
-			float xf = float(x0 + ix);
-			float ax = max(lo_x, xf);
-			float bx = min(hi_x, xf + 1.0);
-			float sx = bx - ax;
-			sx_arr[ix] = sx;
-			sx_h[ix] = half(sx);
-#ifndef METER_ONLY
-			float lx = clamp(mid_x - ax, 0.0, sx);
-			lx_h[ix] = half(lx);
-			hx_h[ix] = half(sx - lx);
-			cx_h[ix] = half(max(min(bx, cen_hi_x) - max(ax, cen_lo_x), 0.0));
-#endif
+		float sx0, lx0, hx0, cx0, sx1, lx1, hx1, cx1, sx2, lx2, hx2, cx2, sx3, lx3, hx3, cx3;
+		float sx4 = 0.0, lx4 = 0.0, hx4 = 0.0, cx4 = 0.0;
+		compute_gather_x_weights(x0 + 0, lo_x, hi_x, mid_x, cen_lo_x, cen_hi_x, sx0, lx0, hx0, cx0);
+		compute_gather_x_weights(x0 + 1, lo_x, hi_x, mid_x, cen_lo_x, cen_hi_x, sx1, lx1, hx1, cx1);
+		compute_gather_x_weights(x0 + 2, lo_x, hi_x, mid_x, cen_lo_x, cen_hi_x, sx2, lx2, hx2, cx2);
+		compute_gather_x_weights(x0 + 3, lo_x, hi_x, mid_x, cen_lo_x, cen_hi_x, sx3, lx3, hx3, cx3);
+		if (nx == 5) {
+			compute_gather_x_weights(x0 + 4, lo_x, hi_x, mid_x, cen_lo_x, cen_hi_x, sx4, lx4, hx4, cx4);
 		}
+		hvec4 sx_h03 = hvec4(half(sx0), half(sx1), half(sx2), half(sx3));
+		half sx_h4 = half(sx4);
+#ifndef METER_ONLY
+		hvec4 lx_h03 = hvec4(half(lx0), half(lx1), half(lx2), half(lx3));
+		hvec4 hx_h03 = hvec4(half(hx0), half(hx1), half(hx2), half(hx3));
+		hvec4 cx_h03 = hvec4(half(cx0), half(cx1), half(cx2), half(cx3));
+		half lx_h4 = half(lx4), hx_h4 = half(hx4), cx_h4 = half(cx4);
+#endif
 		float prod0 = 1.0, prod1 = 1.0, prod2 = 1.0, prod3 = 1.0, prod4 = 1.0;
 		hvec3 foot_h = hvec3(0.0);
 #ifdef PHYSICAL
@@ -374,30 +391,30 @@ void main() {
 			hvec3 c1 = hvec3(clamp(f1, vec3(0.0), vec3(65024.0)));
 			hvec3 c2 = hvec3(clamp(f2, vec3(0.0), vec3(65024.0)));
 			hvec3 c3 = hvec3(clamp(f3, vec3(0.0), vec3(65024.0)));
-			hvec3 row_foot = c0 * sx_h[0] + c1 * sx_h[1] + c2 * sx_h[2] + c3 * sx_h[3];
+			hvec3 row_foot = c0 * sx_h03.x + c1 * sx_h03.y + c2 * sx_h03.z + c3 * sx_h03.w;
 #ifdef PHYSICAL
-			hvec3 row_sel = scatter_source_fast_h(c0, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h[0] +
-					scatter_source_fast_h(c1, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h[1] +
-					scatter_source_fast_h(c2, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h[2] +
-					scatter_source_fast_h(c3, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h[3];
+			hvec3 row_sel = scatter_source_fast_h(c0, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h03.x +
+					scatter_source_fast_h(c1, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h03.y +
+					scatter_source_fast_h(c2, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h03.z +
+					scatter_source_fast_h(c3, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h03.w;
 #endif
 #ifndef METER_ONLY
-			hvec3 row_lo = c0 * lx_h[0] + c1 * lx_h[1] + c2 * lx_h[2] + c3 * lx_h[3];
-			hvec3 row_hi = c0 * hx_h[0] + c1 * hx_h[1] + c2 * hx_h[2] + c3 * hx_h[3];
-			hvec3 row_cen = c0 * cx_h[0] + c1 * cx_h[1] + c2 * cx_h[2] + c3 * cx_h[3];
+			hvec3 row_lo = c0 * lx_h03.x + c1 * lx_h03.y + c2 * lx_h03.z + c3 * lx_h03.w;
+			hvec3 row_hi = c0 * hx_h03.x + c1 * hx_h03.y + c2 * hx_h03.z + c3 * hx_h03.w;
+			hvec3 row_cen = c0 * cx_h03.x + c1 * cx_h03.y + c2 * cx_h03.z + c3 * cx_h03.w;
 #endif
 			if (nx == 5) {
 				vec3 f4 = texelFetch(source_color, ivec2(x0 + 4, y), 0).rgb * scale;
 				prod4 *= clamp(dot(f4, luma_weights), exp2(-24.0), 1e9);
 				hvec3 c4 = hvec3(clamp(f4, vec3(0.0), vec3(65024.0)));
-				row_foot += c4 * sx_h[4];
+				row_foot += c4 * sx_h4;
 #ifdef PHYSICAL
-				row_sel += scatter_source_fast_h(c4, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h[4];
+				row_sel += scatter_source_fast_h(c4, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h4;
 #endif
 #ifndef METER_ONLY
-				row_lo += c4 * lx_h[4];
-				row_hi += c4 * hx_h[4];
-				row_cen += c4 * cx_h[4];
+				row_lo += c4 * lx_h4;
+				row_hi += c4 * hx_h4;
+				row_cen += c4 * cx_h4;
 #endif
 			}
 			foot_h += row_foot;
@@ -417,18 +434,18 @@ void main() {
 			}
 #endif
 		}
-		log_sum = sx_arr[0] * log2(prod0) + sx_arr[1] * log2(prod1) + sx_arr[2] * log2(prod2) + sx_arr[3] * log2(prod3) +
-				(nx == 5 ? sx_arr[4] * log2(prod4) : 0.0);
+		log_sum = sx0 * log2(prod0) + sx1 * log2(prod1) + sx2 * log2(prod2) + sx3 * log2(prod3) +
+				(nx == 5 ? sx4 * log2(prod4) : 0.0);
 		footprint = vec3(foot_h);
 #ifdef PHYSICAL
 		selected = vec3(sel_h);
 #endif
 #ifndef METER_ONLY
-		groups[0] = vec3(g0);
-		groups[1] = vec3(g1);
-		groups[2] = vec3(g2);
-		groups[3] = vec3(g3);
-		groups[4] = vec3(g4);
+		group0 = vec3(g0);
+		group1 = vec3(g1);
+		group2 = vec3(g2);
+		group3 = vec3(g3);
+		group4 = vec3(g4);
 #endif
 	} else {
 		// Exact separable box-integral factorization: precompute x-weights once (<=5), hoist y-weights per row,
@@ -443,20 +460,13 @@ void main() {
 		int x0 = int(lo.x), x1 = int(ceil(hi.x));
 		int y0 = int(lo.y), y1 = int(ceil(hi.y));
 		int nx = min(x1 - x0, 5);
-		float wx_span[5], wx_lo[5], wx_hi[5], wx_cen[5];
-		for (int ix = 0; ix < nx; ++ix) {
-			float xf = float(x0 + ix);
-			float ax = max(lo.x, xf);
-			float bx = min(hi.x, xf + 1.0);
-			float sx = bx - ax;
-			wx_span[ix] = sx;
-#ifndef METER_ONLY
-			float lx = clamp(mid.x - ax, 0.0, sx);
-			wx_lo[ix] = lx;
-			wx_hi[ix] = sx - lx;
-			wx_cen[ix] = max(min(bx, cen_hi.x) - max(ax, cen_lo.x), 0.0);
-#endif
-		}
+		vec4 wx_span03 = vec4(0.0), wx_lo03 = vec4(0.0), wx_hi03 = vec4(0.0), wx_cen03 = vec4(0.0);
+		float wx_span4 = 0.0, wx_lo4 = 0.0, wx_hi4 = 0.0, wx_cen4 = 0.0;
+		if (nx > 0) { compute_gather_x_weights(x0 + 0, lo.x, hi.x, mid.x, cen_lo.x, cen_hi.x, wx_span03.x, wx_lo03.x, wx_hi03.x, wx_cen03.x); }
+		if (nx > 1) { compute_gather_x_weights(x0 + 1, lo.x, hi.x, mid.x, cen_lo.x, cen_hi.x, wx_span03.y, wx_lo03.y, wx_hi03.y, wx_cen03.y); }
+		if (nx > 2) { compute_gather_x_weights(x0 + 2, lo.x, hi.x, mid.x, cen_lo.x, cen_hi.x, wx_span03.z, wx_lo03.z, wx_hi03.z, wx_cen03.z); }
+		if (nx > 3) { compute_gather_x_weights(x0 + 3, lo.x, hi.x, mid.x, cen_lo.x, cen_hi.x, wx_span03.w, wx_lo03.w, wx_hi03.w, wx_cen03.w); }
+		if (nx > 4) { compute_gather_x_weights(x0 + 4, lo.x, hi.x, mid.x, cen_lo.x, cen_hi.x, wx_span4, wx_lo4, wx_hi4, wx_cen4); }
 		for (int y = y0; y < y1; ++y) {
 			float yf = float(y);
 			float ay = max(lo.y, yf);
@@ -478,7 +488,7 @@ void main() {
 			bool has_full_x = false;
 			float row_log_frac = 0.0;
 			for (int ix = 0; ix < nx; ++ix) {
-				float sx = wx_span[ix];
+				float sx = (ix == 0) ? wx_span03.x : ((ix == 1) ? wx_span03.y : ((ix == 2) ? wx_span03.z : ((ix == 3) ? wx_span03.w : wx_span4)));
 				vec3 c_f = texelFetch(source_color, ivec2(x0 + ix, y), 0).rgb * scale;
 				float lum = clamp(dot(c_f, luma_weights), exp2(-24.0), 1e7);
 				if (isnan(lum)) {
@@ -497,9 +507,12 @@ void main() {
 				row_sel += scatter_source_fast_h(c, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sxh;
 #endif
 #ifndef METER_ONLY
-				row_lo += c * half(wx_lo[ix]);
-				row_hi += c * half(wx_hi[ix]);
-				row_cen += c * half(wx_cen[ix]);
+				float wlo = (ix == 0) ? wx_lo03.x : ((ix == 1) ? wx_lo03.y : ((ix == 2) ? wx_lo03.z : ((ix == 3) ? wx_lo03.w : wx_lo4)));
+				float whi = (ix == 0) ? wx_hi03.x : ((ix == 1) ? wx_hi03.y : ((ix == 2) ? wx_hi03.z : ((ix == 3) ? wx_hi03.w : wx_hi4)));
+				float wcen = (ix == 0) ? wx_cen03.x : ((ix == 1) ? wx_cen03.y : ((ix == 2) ? wx_cen03.z : ((ix == 3) ? wx_cen03.w : wx_cen4)));
+				row_lo += c * half(wlo);
+				row_hi += c * half(whi);
+				row_cen += c * half(wcen);
 #endif
 			}
 			float row_log = row_log_frac + (has_full_x ? log2(row_luma_prod) : 0.0);
@@ -510,11 +523,11 @@ void main() {
 #endif
 #ifndef METER_ONLY
 			vec3 rl = vec3(row_lo), rh = vec3(row_hi), rc = vec3(row_cen);
-			groups[0] += rl * ly;
-			groups[1] += rh * ly;
-			groups[2] += rl * uy;
-			groups[3] += rh * uy;
-			groups[4] += rc * cy;
+			group0 += rl * ly;
+			group1 += rh * ly;
+			group2 += rl * uy;
+			group3 += rh * uy;
+			group4 += rc * cy;
 #endif
 		}
 	}
@@ -532,12 +545,12 @@ void main() {
 #endif
 	vec3 karis = vec3(0);
 	float weights = 0.0;
-	for (int i = 0; i < 5; ++i) {
-		vec3 group = groups[i] * (4.0 * inv_cell);
-		float w = (i == 4 ? .5 : .125) / (1.0 + max(dot(group, luma_weights), 0.0));
-		karis += group * w;
-		weights += w;
-	}
+	float group_scale = 4.0 * inv_cell;
+	gather_karis_accum(group0, 0.125, group_scale, luma_weights, karis, weights);
+	gather_karis_accum(group1, 0.125, group_scale, luma_weights, karis, weights);
+	gather_karis_accum(group2, 0.125, group_scale, luma_weights, karis, weights);
+	gather_karis_accum(group3, 0.125, group_scale, luma_weights, karis, weights);
+	gather_karis_accum(group4, 0.5, group_scale, luma_weights, karis, weights);
 	frag_color = vec4(karis / (weights * scale), 1.0);
 #ifdef PHYSICAL
 	vec3 M = selected * inv_cell;

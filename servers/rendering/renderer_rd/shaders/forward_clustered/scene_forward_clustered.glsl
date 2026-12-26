@@ -1349,7 +1349,9 @@ vec3 encode24(vec3 v) {
 }
 #endif // MODE_RENDER_NORMAL_ROUGHNESS
 
-void fragment_shader(in SceneData scene_data) {
+#define scene_data scene_data_block.data
+
+void fragment_shader() {
 	uint instance_index = instance_index_interp;
 
 #ifdef PREMUL_ALPHA_USED
@@ -3309,5 +3311,5 @@ void main() {
 	}
 #endif
 
-	fragment_shader(scene_data_block.data);
+	fragment_shader();
 }

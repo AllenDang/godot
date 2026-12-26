@@ -2,6 +2,22 @@
 float camera_water_distance(vec4 corners, vec2 uv) {
 	return mix(mix(corners.x, corners.y, uv.x), mix(corners.z, corners.w, uv.x), uv.y);
 }
+float wave_water_distance_eval(vec4 corners, vec2 uv, float time, float profile_delta, float valid) {
+	float d = camera_water_distance(corners, uv);
+	if (valid < 0.5) {
+		return d;
+	}
+	d += profile_delta;
+	return d + .002 * sin(uv.x * 37.0 + time * 3.2) * (1.0 - smoothstep(.0, .016, abs(d)));
+}
+// Read the 2 adjacent samples directly from the UBO profile array without copying vec4[8] (128B) to thread stack.
+#define WAVE_WATER_PROFILE_DELTA(profile_arr, uv_x) \
+	mix( \
+			(profile_arr)[min(int(clamp((uv_x), 0.0, 1.0) * 31.0), 30) >> 2][min(int(clamp((uv_x), 0.0, 1.0) * 31.0), 30) & 3], \
+			(profile_arr)[(min(int(clamp((uv_x), 0.0, 1.0) * 31.0), 30) + 1) >> 2][(min(int(clamp((uv_x), 0.0, 1.0) * 31.0), 30) + 1) & 3], \
+			clamp((uv_x), 0.0, 1.0) * 31.0 - float(min(int(clamp((uv_x), 0.0, 1.0) * 31.0), 30)))
+#define WAVE_WATER_DISTANCE(corners, uv, time, profile_arr, valid) \
+	wave_water_distance_eval((corners), (uv), (time), ((valid) < 0.5 ? 0.0 : WAVE_WATER_PROFILE_DELTA((profile_arr), (uv).x)), (valid))
 float wave_water_distance(vec4 corners, vec2 uv, float time, vec4 profile[8], float valid) {
 	float d = camera_water_distance(corners, uv);
 	if (valid < 0.5) {

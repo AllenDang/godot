@@ -611,7 +611,7 @@ private:
 		static_assert(std::is_trivially_destructible_v<InstanceData>);
 		static_assert(std::is_trivially_constructible_v<InstanceData>);
 
-		MultiUmaBuffer<1u> instance_buffers = MultiUmaBuffer<1u>("CANVAS_INSTANCE_DATA");
+		MultiUmaBuffer<1u, 8u> instance_buffers = MultiUmaBuffer<1u, 8u>("CANVAS_INSTANCE_DATA");
 		/// A pointer to the current instance buffer retrieved from <c>instance_buffers</c>.
 		InstanceData *instance_data = nullptr;
 		/// The index of the next instance to be added to <c>instance_data</c>.

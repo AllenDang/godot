@@ -3601,6 +3601,8 @@ void RenderForwardMobile::SceneState::grow_instance_buffer(RenderListType p_rend
 		if (must_remap) {
 			curr_gpu_ptr[p_render_list] = nullptr;
 		}
+	} else if (instance_buffer[p_render_list].shrink_if_idle()) {
+		curr_gpu_ptr[p_render_list] = nullptr;
 	}
 }
 

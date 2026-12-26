@@ -69,7 +69,7 @@ void main() {
 		return;
 	}
 	vec2 uv = (vec2(p) + 0.5) / vec2(size);
-	float d = wave_water_distance(water.waterline, uv, pc.time, water.water_near_profile, water.water_profile_control.x);
+	float d = WAVE_WATER_DISTANCE(water.waterline, uv, pc.time, water.water_near_profile, water.water_profile_control.x);
 	if (d >= 0.0) {
 		for (int i = 0; i < 4; ++i) {
 			imageStore(shafts, ivec3(p, i), vec4(0));
