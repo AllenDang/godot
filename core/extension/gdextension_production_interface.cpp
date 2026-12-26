@@ -691,7 +691,7 @@ GDExtensionDeviceSessionResultV1 ange_production_copy_readbacks_batch_v1(
 static_assert(std::is_same_v<decltype(&ange_production_copy_readbacks_batch_v1), AngeProductionCopyReadbacksBatchFnV1>);
 
 int32_t ange_rendering_device_release_transition_memory_v1(uint32_t p_flags) {
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	if (rd == nullptr) {
 		return int32_t(ERR_UNAVAILABLE);

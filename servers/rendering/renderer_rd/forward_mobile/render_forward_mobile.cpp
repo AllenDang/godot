@@ -1821,7 +1821,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		// external volumetric VFX runs to half-res with bilateral upsample/fusion, brackets
 		// ANGE VFX fragment timestamps, and fuses Flora's translucent callback into the final
 		// full-res draw list whenever possible.
-		auto render_unmerged_transparent_pass = [&](RID p_target_fb, RD::FramebufferFormatID p_target_fb_format, bool p_prepare_external_color, bool p_has_post_alpha_split, uint32_t p_post_alpha_split_idx, bool p_depth_copied_this_frame, bool p_invoke_flora_translucent, bool p_flora_defer_fog, bool p_flora_has_velocity) {
+		auto render_unmerged_transparent_pass = [&](RID p_target_fb, RD::FramebufferFormatID p_target_fb_format, bool p_prepare_external_color, bool p_has_post_alpha_split, uint32_t p_post_alpha_split_idx, bool p_depth_copied_this_frame, bool p_invoke_flora_translucent, bool p_flora_defer_fog, bool p_flora_has_velocity, bool p_write_reactive = false) {
 			if (render_list[RENDER_LIST_ALPHA].element_info.size() == 0) {
 				if (p_invoke_flora_translucent) {
 					rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(p_target_fb_format), int64_t(-2), p_render_data, p_flora_defer_fog, p_flora_has_velocity);
@@ -1838,7 +1838,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			// kMaxHalfResPasses; smallest excess runs demote cleanly back to full-res).
 			const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
 			const bool opaque_render_buffers = p_render_data->render_buffers.is_valid();
-			const bool can_use_half_res = !temporal_coverage && p_prepare_external_color &&
+			const bool can_use_half_res = !temporal_coverage && !p_write_reactive && p_prepare_external_color &&
 					render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
 					!is_reflection_probe && !is_multiview && !use_msaa &&
 					rb_data.is_valid() && p_render_data->scene_data->view_count == 1 &&
@@ -1908,13 +1908,14 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				flora_translucent_invoked = true;
 			};
 
-			auto draw_full_res_alpha_slice = [&](uint32_t p_start, uint32_t p_count, bool p_invoke_flora_cb) {
+			auto draw_full_res_alpha_slice = [&](uint32_t p_start, uint32_t p_count, bool p_invoke_flora_cb, bool p_slice_write_reactive) {
 				if (p_count == 0u) {
 					return;
 				}
 				RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + p_start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + p_start, p_count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, p_start, !is_reflection_probe);
+				render_list_params.write_reactive = p_slice_write_reactive;
 				// Every non-merged transparent slice opens a fresh single-pass draw list at subpass 0.
-				ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, p_target_fb_format, 0u, render_list_params.native_pass), "Invalid native pass selection");
+				ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, p_target_fb_format, 0u, render_list_params.native_pass, p_slice_write_reactive, false), "Invalid native pass selection");
 				if (p_prepare_external_color) {
 					render_list_params.external_prepared_render_data = p_render_data;
 					_prepare_external_color(render_list_params);
@@ -2116,7 +2117,8 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 								RD::get_singleton()->draw_command_end_label();
 							} else {
 								RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, run.start, !is_reflection_probe);
-								if (!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, p_target_fb_format, 0u, render_list_params.native_pass)) {
+								render_list_params.write_reactive = p_write_reactive;
+								if (!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, p_target_fb_format, 0u, render_list_params.native_pass, p_write_reactive, false)) {
 									flush_standalone_half_res_composite(pending_fused_half_res_composite);
 									ERR_FAIL_MSG("Invalid native pass selection");
 								}
@@ -2166,12 +2168,12 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 			if (!executed_order_preserving_runs) {
 				if (p_has_post_alpha_split) {
-					draw_full_res_alpha_slice(0u, p_post_alpha_split_idx, false);
+					draw_full_res_alpha_slice(0u, p_post_alpha_split_idx, false, p_write_reactive);
 					external_screen_texture_warmed = true;
 					copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
-					draw_full_res_alpha_slice(p_post_alpha_split_idx, alpha_total - p_post_alpha_split_idx, p_invoke_flora_translucent);
+					draw_full_res_alpha_slice(p_post_alpha_split_idx, alpha_total - p_post_alpha_split_idx, p_invoke_flora_translucent, p_write_reactive);
 				} else {
-					draw_full_res_alpha_slice(0u, alpha_total, p_invoke_flora_translucent);
+					draw_full_res_alpha_slice(0u, alpha_total, p_invoke_flora_translucent, p_write_reactive);
 				}
 			}
 
@@ -3929,7 +3931,7 @@ void RenderForwardMobile::_fill_render_list(RenderListType p_render_list, const 
 				bool force_alpha = false;
 #endif
 				const bool after_dof = !force_alpha && p_render_data->reflection_probe.is_null() &&
-						surf->material && surf->material->postfx_translucency_stage == 2 &&
+						surf->material && surf->shader && surf->material->postfx_translucency_stage == 2 &&
 						!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) &&
 						surf->shader->blend_mode != SceneShaderForwardMobile::ShaderData::BLEND_MODE_MUL &&
 						surf->shader->blend_mode != SceneShaderForwardMobile::ShaderData::BLEND_MODE_SUB;

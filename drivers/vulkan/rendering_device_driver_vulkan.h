@@ -52,6 +52,9 @@
 #include <drivers/vulkan/godot_vulkan.h>
 
 #include <atomic>
+#ifdef ANDROID_ENABLED
+#include <shared_mutex>
+#endif
 
 class FileAccess;
 
@@ -196,6 +199,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	VkPipelineLayout bda_transfer_pipeline_layout = VK_NULL_HANDLE;
 	VkPipeline bda_scatter_copy_pipeline = VK_NULL_HANDLE;
 	VkPipeline bda_bulk_clear_pipeline = VK_NULL_HANDLE;
+	VkPipeline bda_particles_external_guard_fused_pipeline = VK_NULL_HANDLE;
 	bool vulkan_memory_model_support = false;
 	bool vulkan_memory_model_device_scope_support = false;
 	AccelerationStructureCapabilities acceleration_structure_capabilities;
@@ -690,7 +694,7 @@ private:
 		VkPipelineLayout vk_pipeline_layout = VK_NULL_HANDLE;
 	};
 #ifdef ANDROID_ENABLED
-	Mutex respv_shaders_mutex;
+	std::shared_mutex respv_shaders_mutex;
 	HashSet<ShaderInfo *> respv_tracked_shaders;
 #endif
 
@@ -906,6 +910,8 @@ public:
 			void *p_completion_userdata) override final;
 	virtual void poll_wave_completions() override final;
 	virtual bool supports_compute_batch_transfers() const override final { return bda_transfer_capable; }
+	virtual bool supports_particles_external_guard_fused_batch() const override final;
+	virtual void command_particles_external_guard_fused_batch(CommandBufferID p_cmd_buffer, VectorView<ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst) override final;
 
 private:
 	bool _bda_scratch_upload(CommandBufferInfo *p_cmd_buffer, const void *p_data, uint32_t p_bytes, uint64_t *r_address);

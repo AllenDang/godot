@@ -428,7 +428,7 @@ Error RenderingDevice::_native_immutable_resource_eligibility_locked(RID rid, ui
 	if (auto *buffer = const_cast<Buffer *>(_native_immutable_buffer(rid))) {
 		if (p_settle_completed_transfers && buffer->transfer_worker_index >= 0 &&
 				_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
-			buffer->transfer_worker_index = -1;
+			_set_buffer_transfer_worker_index(buffer, -1);
 		}
 		const bool readonly_mesh_as_input =
 				buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) &&
@@ -442,7 +442,7 @@ Error RenderingDevice::_native_immutable_resource_eligibility_locked(RID rid, ui
 	if (auto *texture = texture_owner.owns(rid) ? texture_owner.get_or_null(rid) : nullptr) {
 		if (p_settle_completed_transfers && texture->transfer_worker_index >= 0 &&
 				_transfer_worker_operation_completed_locked(uint32_t(texture->transfer_worker_index), texture->transfer_worker_operation)) {
-			texture->transfer_worker_index = -1;
+			_set_texture_transfer_worker_index(texture, -1);
 		}
 		auto *ts = RendererRD::TextureStorage::get_singleton();
 		const bool immutable_default_depth = ts && this == RenderingDevice::get_singleton() &&

@@ -178,7 +178,8 @@ bool RenderingDeviceGraph::contains_record(const RecordHandle &p_handle) const {
 			return false;
 		}
 		const auto *instruction = reinterpret_cast<const ComputeListInstruction *>(data + p_handle.offset);
-		return instruction->type == ComputeListInstruction::TYPE_DISPATCH || instruction->type == ComputeListInstruction::TYPE_DISPATCH_INDIRECT;
+		return instruction->type == ComputeListInstruction::TYPE_DISPATCH || instruction->type == ComputeListInstruction::TYPE_DISPATCH_INDIRECT ||
+				instruction->type == ComputeListInstruction::TYPE_PARTICLES_EXTERNAL_GUARD_FUSED_BATCH;
 	}
 	if (sizeof(DrawListInstruction) > size - p_handle.offset) {
 		return false;
@@ -1625,6 +1626,7 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 		uint32_t mask = 0;
 	};
 	constexpr uint32_t MAX_TRACKED_SET_BINDS = 32u;
+	const bool may_split = (driver_workarounds.max_barriers_per_command_buffer > 0 || driver_workarounds.max_dispatches_per_command_buffer > 0);
 	RDD::PipelineID bound_pipeline;
 	TrackedUniformSetBind tracked_set_binds[MAX_TRACKED_SET_BINDS];
 	uint32_t tracked_set_bind_count = 0u;
@@ -1639,7 +1641,7 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 			case ComputeListInstruction::TYPE_BIND_PIPELINE: {
 				const ComputeListBindPipelineInstruction *bind_pipeline_instruction = reinterpret_cast<const ComputeListBindPipelineInstruction *>(instruction);
 				driver->command_bind_compute_pipeline(r_command_buffer, bind_pipeline_instruction->pipeline);
-				if (bind_pipeline_instruction->pipeline != bound_pipeline) {
+				if (may_split && bind_pipeline_instruction->pipeline != bound_pipeline) {
 					bound_pipeline = bind_pipeline_instruction->pipeline;
 					bound_push_constant = nullptr;
 				}
@@ -1648,23 +1650,25 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 			case ComputeListInstruction::TYPE_BIND_UNIFORM_SETS: {
 				const ComputeListBindUniformSetsInstruction *bind_uniform_sets_instruction = reinterpret_cast<const ComputeListBindUniformSetsInstruction *>(instruction);
 				driver->command_bind_compute_uniform_sets(r_command_buffer, VectorView<RDD::UniformSetID>(bind_uniform_sets_instruction->uniform_set_ids(), bind_uniform_sets_instruction->set_count), bind_uniform_sets_instruction->shader, bind_uniform_sets_instruction->first_set_index, bind_uniform_sets_instruction->set_count, bind_uniform_sets_instruction->dynamic_offsets_mask);
-				const uint32_t first_set = bind_uniform_sets_instruction->first_set_index;
-				const uint32_t set_count = bind_uniform_sets_instruction->set_count;
-				if (set_count > 0u && first_set < 32u && set_count <= 32u - first_set) {
-					const uint32_t bind_mask = (set_count == 32u) ? UINT32_MAX : (((1u << set_count) - 1u) << first_set);
-					uint32_t write_idx = 0u;
-					for (uint32_t s = 0u; s < tracked_set_bind_count; ++s) {
-						tracked_set_binds[s].mask &= ~bind_mask;
-						if (tracked_set_binds[s].mask != 0u) {
-							tracked_set_binds[write_idx++] = tracked_set_binds[s];
+				if (may_split) {
+					const uint32_t first_set = bind_uniform_sets_instruction->first_set_index;
+					const uint32_t set_count = bind_uniform_sets_instruction->set_count;
+					if (set_count > 0u && first_set < 32u && set_count <= 32u - first_set) {
+						const uint32_t bind_mask = (set_count == 32u) ? UINT32_MAX : (((1u << set_count) - 1u) << first_set);
+						uint32_t write_idx = 0u;
+						for (uint32_t s = 0u; s < tracked_set_bind_count; ++s) {
+							tracked_set_binds[s].mask &= ~bind_mask;
+							if (tracked_set_binds[s].mask != 0u) {
+								tracked_set_binds[write_idx++] = tracked_set_binds[s];
+							}
 						}
-					}
-					if (write_idx < MAX_TRACKED_SET_BINDS) {
-						tracked_set_binds[write_idx].inst = bind_uniform_sets_instruction;
-						tracked_set_binds[write_idx].mask = bind_mask;
-						tracked_set_bind_count = write_idx + 1u;
-					} else {
-						tracked_set_bind_count = write_idx;
+						if (write_idx < MAX_TRACKED_SET_BINDS) {
+							tracked_set_binds[write_idx].inst = bind_uniform_sets_instruction;
+							tracked_set_binds[write_idx].mask = bind_mask;
+							tracked_set_bind_count = write_idx + 1u;
+						} else {
+							tracked_set_bind_count = write_idx;
+						}
 					}
 				}
 				instruction_data_cursor += sizeof(ComputeListBindUniformSetsInstruction) + sizeof(RDD::UniformSetID) * bind_uniform_sets_instruction->set_count;
@@ -1681,11 +1685,23 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 				++workarounds_state.cb_compute_dispatch_count;
 				instruction_data_cursor += sizeof(ComputeListDispatchIndirectInstruction);
 			} break;
+			case ComputeListInstruction::TYPE_PARTICLES_EXTERNAL_GUARD_FUSED_BATCH: {
+				const ComputeListParticlesExternalGuardFusedBatchInstruction *batch_instruction = reinterpret_cast<const ComputeListParticlesExternalGuardFusedBatchInstruction *>(instruction);
+				driver->command_particles_external_guard_fused_batch(r_command_buffer, VectorView<RDD::ParticlesExternalGuardFusedDesc>(batch_instruction->descs(), batch_instruction->desc_count), batch_instruction->any_host_visible_dst != 0u);
+				++workarounds_state.cb_compute_dispatch_count;
+				if (may_split) {
+					bound_pipeline = RDD::PipelineID();
+					bound_push_constant = nullptr;
+				}
+				instruction_data_cursor += sizeof(ComputeListParticlesExternalGuardFusedBatchInstruction) + sizeof(RDD::ParticlesExternalGuardFusedDesc) * batch_instruction->desc_count;
+			} break;
 			case ComputeListInstruction::TYPE_SET_PUSH_CONSTANT: {
 				const ComputeListSetPushConstantInstruction *set_push_constant_instruction = reinterpret_cast<const ComputeListSetPushConstantInstruction *>(instruction);
 				const VectorView push_constant_data_view(reinterpret_cast<const uint32_t *>(set_push_constant_instruction->data()), set_push_constant_instruction->size / sizeof(uint32_t));
 				driver->command_bind_push_constants(r_command_buffer, set_push_constant_instruction->shader, 0, push_constant_data_view);
-				bound_push_constant = set_push_constant_instruction;
+				if (may_split) {
+					bound_push_constant = set_push_constant_instruction;
+				}
 				instruction_data_cursor += sizeof(ComputeListSetPushConstantInstruction);
 				instruction_data_cursor += set_push_constant_instruction->size;
 			} break;
@@ -1697,7 +1713,7 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 			case ComputeListInstruction::TYPE_MEMORY_BARRIER:
 			case ComputeListInstruction::TYPE_MEMORY_BARRIER_COMPUTE_ONLY: {
 				const uint32_t next_cursor = GRAPH_ALIGN(instruction_data_cursor + sizeof(ComputeListInstruction));
-				if (_cb_exceeds_compute_budget() && next_cursor < p_instruction_data_size) {
+				if (may_split && _cb_exceeds_compute_budget() && next_cursor < p_instruction_data_size) {
 					// Intra-list wave-level command buffer split: keeps precompiled super-wave
 					// compute lists within the Adreno barrier/dispatch budget. Semaphore chaining
 					// across vkQueueSubmit provides a full execution + memory dependency, so the
@@ -2859,6 +2875,11 @@ void RenderingDeviceGraph::_print_compute_list(const uint8_t *p_instruction_data
 				print_line("\tMEMORY BARRIER (COMPUTE ONLY)");
 				instruction_data_cursor += sizeof(ComputeListInstruction);
 			} break;
+			case ComputeListInstruction::TYPE_PARTICLES_EXTERNAL_GUARD_FUSED_BATCH: {
+				const ComputeListParticlesExternalGuardFusedBatchInstruction *batch_instruction = reinterpret_cast<const ComputeListParticlesExternalGuardFusedBatchInstruction *>(instruction);
+				print_line("\tPARTICLES EXTERNAL GUARD FUSED BATCH COUNT", batch_instruction->desc_count);
+				instruction_data_cursor += sizeof(ComputeListParticlesExternalGuardFusedBatchInstruction) + sizeof(RDD::ParticlesExternalGuardFusedDesc) * batch_instruction->desc_count;
+			} break;
 			default:
 				DEV_ASSERT(false && "Unknown compute list instruction type.");
 				return;
@@ -3417,6 +3438,22 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_compute_list_dispat
 	return { graph_instance, uint64_t(tracking_frame), 2, uint32_t(compute_instruction_list.index), instruction_offset };
 }
 
+RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_compute_list_particles_external_guard_fused_batch(VectorView<RDD::ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst) {
+	DEV_ASSERT(p_descs.size() > 0u);
+	const uint32_t instruction_offset = GRAPH_ALIGN(compute_instruction_list.data.size());
+	_insert_compute_record_offset((uint64_t(compute_instruction_list.index) << 32) | instruction_offset);
+	const uint32_t descs_bytes = uint32_t(sizeof(RDD::ParticlesExternalGuardFusedDesc)) * p_descs.size();
+	const uint32_t instruction_size = uint32_t(sizeof(ComputeListParticlesExternalGuardFusedBatchInstruction)) + descs_bytes;
+	ComputeListParticlesExternalGuardFusedBatchInstruction *instruction = reinterpret_cast<ComputeListParticlesExternalGuardFusedBatchInstruction *>(_allocate_compute_list_instruction(instruction_size));
+	instruction->type = ComputeListInstruction::TYPE_PARTICLES_EXTERNAL_GUARD_FUSED_BATCH;
+	instruction->desc_count = p_descs.size();
+	instruction->any_host_visible_dst = p_any_host_visible_dst ? 1u : 0u;
+	instruction->reserved = 0u;
+	memcpy(instruction->descs(), p_descs.ptr(), descs_bytes);
+	compute_instruction_list.stages.set_flag(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	return { graph_instance, uint64_t(tracking_frame), 2, uint32_t(compute_instruction_list.index), instruction_offset };
+}
+
 void RenderingDeviceGraph::add_compute_list_set_push_constant(RDD::ShaderID p_shader, const void *p_data, uint32_t p_data_size) {
 	uint32_t instruction_size = sizeof(ComputeListSetPushConstantInstruction) + p_data_size;
 	ComputeListSetPushConstantInstruction *instruction = reinterpret_cast<ComputeListSetPushConstantInstruction *>(_allocate_compute_list_instruction(instruction_size));
@@ -3437,6 +3474,11 @@ void RenderingDeviceGraph::add_compute_list_uniform_set_prepare_for_use(RDD::Sha
 void RenderingDeviceGraph::add_compute_list_memory_barrier() {
 	ComputeListInstruction *instruction = _allocate_compute_list_instruction(sizeof(ComputeListInstruction));
 	instruction->type = ComputeListInstruction::TYPE_MEMORY_BARRIER;
+}
+
+void RenderingDeviceGraph::add_compute_list_memory_barrier_compute_only() {
+	ComputeListInstruction *instruction = _allocate_compute_list_instruction(sizeof(ComputeListInstruction));
+	instruction->type = ComputeListInstruction::TYPE_MEMORY_BARRIER_COMPUTE_ONLY;
 }
 
 void RenderingDeviceGraph::add_compute_list_usage(ResourceTracker *p_tracker, ResourceUsage p_usage) {
@@ -3591,6 +3633,27 @@ void RenderingDeviceGraph::PrecompiledComputeList::add_usage(ResourceTracker *p_
 	}
 	trackers.push_back(p_tracker);
 	usages.push_back(p_usage);
+}
+
+void RenderingDeviceGraph::PrecompiledComputeList::add_usage_indexed(ResourceTracker *p_tracker, ResourceUsage p_usage, HashMap<ResourceTracker *, uint32_t> &r_tracker_index) {
+	if (unlikely(!p_tracker)) {
+		return;
+	}
+	if (uint32_t *existing_idx = r_tracker_index.getptr(p_tracker)) {
+		const uint32_t i = *existing_idx;
+		if (usages[i] == RESOURCE_USAGE_STORAGE_BUFFER_READ && p_usage == RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE) {
+			usages[i] = RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE;
+		} else if (usages[i] == RESOURCE_USAGE_INDIRECT_BUFFER_READ && p_usage == RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE) {
+			usages[i] = RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE;
+		} else if (usages[i] == RESOURCE_USAGE_STORAGE_IMAGE_READ && p_usage == RESOURCE_USAGE_STORAGE_IMAGE_READ_WRITE) {
+			usages[i] = RESOURCE_USAGE_STORAGE_IMAGE_READ_WRITE;
+		}
+		return;
+	}
+	const uint32_t idx = trackers.size();
+	trackers.push_back(p_tracker);
+	usages.push_back(p_usage);
+	r_tracker_index.insert(p_tracker, idx);
 }
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_precompiled_compute_list(

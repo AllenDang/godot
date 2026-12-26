@@ -192,6 +192,19 @@ constexpr uint32_t mq_allowed_rejections_for_recipe(uint32_t p_recipe) {
 			: 0u;
 }
 
+constexpr uint32_t mq_allowed_rejections_for_selection(uint32_t p_recipe, uint32_t p_source_gate_rejections) {
+	uint32_t mask = mq_allowed_rejections_for_recipe(p_recipe);
+	if (p_recipe == GDEXTENSION_MATERIAL_QUALIFICATION_RECIPE_CURRENT_RESET_F32_WORLD_PARTICLE_SURFACE_V1) {
+		constexpr uint32_t kProjectionGates =
+				uint32_t(GDEXTENSION_MATERIAL_QUALIFICATION_SOURCE_GATE_DEPTH_MODE_V1) |
+				uint32_t(GDEXTENSION_MATERIAL_QUALIFICATION_SOURCE_GATE_FRAMEBUFFER_READ_V1);
+		if ((p_source_gate_rejections & kProjectionGates) == kProjectionGates) {
+			mask |= uint32_t(GDEXTENSION_MATERIAL_QUALIFICATION_SOURCE_GATE_CULL_SCOPE_V1);
+		}
+	}
+	return mask;
+}
+
 void fill_particle_surface_oracle_descriptor(GDExtensionMaterialQualificationFixedOracleV1 &r_oracle) {
 	r_oracle = {};
 	r_oracle.abi = { 1, sizeof(r_oracle), 0 };
@@ -707,7 +720,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_material_recipe(GD
 		const Error sel_err = mq.selection.native_error != 0 ? Error(mq.selection.native_error) : ERR_UNAVAILABLE;
 		return mq_result(sel_err, mq.selection.reason ? mq.selection.reason : 8);
 	}
-	const uint32_t allowed_gate_mask = mq_allowed_rejections_for_recipe(mq.prepare.recipe);
+	const uint32_t allowed_gate_mask = mq_allowed_rejections_for_selection(mq.prepare.recipe, mq.selection.source_gate_rejections);
 	if (mq.selection.source_gate_known != GDEXTENSION_MATERIAL_QUALIFICATION_SOURCE_GATE_KNOWN_MASK_V1 ||
 			(mq.selection.source_gate_rejections & ~allowed_gate_mask) != 0 ||
 			(mq.selection.compiler_known & GDEXTENSION_MATERIAL_QUALIFICATION_ZERO_DISPLACEMENT_V1) == 0 ||
@@ -827,8 +840,11 @@ Error Registry::production_material_qualification_observe_locked(ProductionReque
 							? GDEXTENSION_MATERIAL_QUALIFICATION_GEOMETRY_STATIC_FINITE_SURFACE_V1
 							: GDEXTENSION_MATERIAL_QUALIFICATION_GEOMETRY_UNKNOWN_V1;
 
-					const uint32_t allowed_gate_mask = mq_allowed_rejections_for_recipe(prep.recipe);
-					const Error warm_err = scene_render->warm_native_material_instance192_shader(mat_rid, mesh_obs.primitive, allowed_gate_mask);
+					const uint32_t warm_allowed_mask = mq_allowed_rejections_for_recipe(prep.recipe) |
+							(prep.recipe == GDEXTENSION_MATERIAL_QUALIFICATION_RECIPE_CURRENT_RESET_F32_WORLD_PARTICLE_SURFACE_V1
+											? uint32_t(GDEXTENSION_MATERIAL_QUALIFICATION_SOURCE_GATE_CULL_SCOPE_V1)
+											: 0u);
+					const Error warm_err = scene_render->warm_native_material_instance192_shader(mat_rid, mesh_obs.primitive, warm_allowed_mask);
 					if (warm_err == ERR_BUSY) {
 						step_err = ERR_BUSY;
 					} else {
@@ -844,6 +860,7 @@ Error Registry::production_material_qualification_observe_locked(ProductionReque
 								observed.source_gate_known = GDEXTENSION_MATERIAL_QUALIFICATION_SOURCE_GATE_KNOWN_MASK_V1;
 								observed.source_gate_rejections = shader_obs.material_recipe_rejections & GDEXTENSION_MATERIAL_QUALIFICATION_SOURCE_GATE_KNOWN_MASK_V1;
 							}
+							const uint32_t allowed_gate_mask = mq_allowed_rejections_for_selection(prep.recipe, observed.source_gate_rejections);
 							RendererRD::MaterialStorage::MaterialData *mat_data = nullptr;
 							if (materials->material_get_native_preparation_data(mat_rid, shader_obs.material_generation, mat_data) == OK && mat_data) {
 								RID ready_shader, ready_set;
@@ -913,7 +930,7 @@ Error Registry::production_material_qualification_observe_locked(ProductionReque
 			const RID selected_mat_rid = RID::from_uint64(mq->selection.material_rid);
 			const uint32_t prep_recipe = mq->prepare.recipe;
 			const bool is_particle_surface = prep_recipe == GDEXTENSION_MATERIAL_QUALIFICATION_RECIPE_CURRENT_RESET_F32_WORLD_PARTICLE_SURFACE_V1;
-			const uint32_t allowed_gate_mask = mq_allowed_rejections_for_recipe(prep_recipe);
+			const uint32_t allowed_gate_mask = mq_allowed_rejections_for_selection(prep_recipe, mq->selection.source_gate_rejections);
 
 			++request.capture_inflight;
 			rd._thread_safe_.unlock();

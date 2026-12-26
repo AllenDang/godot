@@ -804,7 +804,11 @@ void DisplayServerAndroid::reset_window() {
 #endif
 
 		if (rendering_device) {
-			rendering_device->screen_free(DisplayServerEnums::MAIN_WINDOW_ID);
+			const Error free_err = rendering_device->screen_free(DisplayServerEnums::MAIN_WINDOW_ID);
+			if (free_err != OK && free_err != ERR_DOES_NOT_EXIST) {
+				ERR_PRINT(vformat("Failed to free %s screen before window reset (error=%d).", rendering_driver, int(free_err)));
+				return;
+			}
 		}
 
 		DisplayServerEnums::VSyncMode last_vsync_mode = rendering_context_global->window_get_vsync_mode(DisplayServerEnums::MAIN_WINDOW_ID);

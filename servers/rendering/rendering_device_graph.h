@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/object/worker_thread_pool.h"
+#include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
 #include "servers/rendering/rendering_device_commons.h"
 #include "servers/rendering/rendering_device_driver.h"
@@ -147,7 +148,8 @@ public:
 			TYPE_SET_PUSH_CONSTANT,
 			TYPE_UNIFORM_SET_PREPARE_FOR_USE,
 			TYPE_MEMORY_BARRIER,
-			TYPE_MEMORY_BARRIER_COMPUTE_ONLY
+			TYPE_MEMORY_BARRIER_COMPUTE_ONLY,
+			TYPE_PARTICLES_EXTERNAL_GUARD_FUSED_BATCH
 		};
 
 		Type type = TYPE_NONE;
@@ -418,6 +420,7 @@ public:
 		void emit_memory_barrier();
 		void emit_memory_barrier_compute_only();
 		void add_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
+		void add_usage_indexed(ResourceTracker *p_tracker, ResourceUsage p_usage, HashMap<ResourceTracker *, uint32_t> &r_tracker_index);
 	};
 
 	enum AttachmentOperation {
@@ -1002,6 +1005,21 @@ private:
 		uint32_t set_index = 0;
 	};
 
+	struct ComputeListParticlesExternalGuardFusedBatchInstruction : ComputeListInstruction {
+		uint32_t desc_count = 0;
+		uint32_t any_host_visible_dst = 0;
+		uint32_t reserved = 0;
+
+		_FORCE_INLINE_ RDD::ParticlesExternalGuardFusedDesc *descs() {
+			return reinterpret_cast<RDD::ParticlesExternalGuardFusedDesc *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ const RDD::ParticlesExternalGuardFusedDesc *descs() const {
+			return reinterpret_cast<const RDD::ParticlesExternalGuardFusedDesc *>(&this[1]);
+		}
+	};
+	static_assert(sizeof(ComputeListParticlesExternalGuardFusedBatchInstruction) % alignof(RDD::ParticlesExternalGuardFusedDesc) == 0, "ComputeListParticlesExternalGuardFusedBatchInstruction must preserve descriptor alignment");
+
 	struct BarrierGroup {
 		BitField<RDD::PipelineStageBits> src_stages = {};
 		BitField<RDD::PipelineStageBits> dst_stages = {};
@@ -1198,9 +1216,11 @@ public:
 	void add_compute_list_bind_uniform_sets_static(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_set, uint32_t p_first_set_index, uint32_t p_set_count);
 	RecordHandle add_compute_list_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
 	RecordHandle add_compute_list_dispatch_indirect(RDD::BufferID p_buffer, uint32_t p_offset);
+	RecordHandle add_compute_list_particles_external_guard_fused_batch(VectorView<RDD::ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst);
 	void add_compute_list_set_push_constant(RDD::ShaderID p_shader, const void *p_data, uint32_t p_data_size);
 	void add_compute_list_uniform_set_prepare_for_use(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index);
 	void add_compute_list_memory_barrier();
+	void add_compute_list_memory_barrier_compute_only();
 	void add_compute_list_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
 	void add_compute_list_usages(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages);
 	RecordHandle add_compute_list_end();
