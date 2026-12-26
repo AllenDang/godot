@@ -734,7 +734,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 	RID prev_material_uniform_set;
 	RID prev_vertex_array_rd;
 	RID prev_index_array_rd;
-	RID prev_xforms_uniform_set;
+	RID prev_xforms_uniform_set = scene_shader.default_vec4_xform_uniform_set;
 	bool should_request_redraw = false;
 
 	SceneShaderAngeUnified::ShaderData *prev_shader = nullptr;
@@ -1035,7 +1035,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		if (p_params->water_underside || (draw_forward_features & SceneShaderAngeUnified::FWD_CAMERA_WATER)) {
 			draw_forward_features |= p_params->forward_features & SceneShaderAngeUnified::FWD_WATER_SHAFTS_PRECOMPUTED;
 		}
-		RID xforms_uniform_set = surf->owner->transforms_uniform_set;
+		RID xforms_uniform_set = surf->owner->transforms_uniform_set.is_valid() ? surf->owner->transforms_uniform_set : scene_shader.default_vec4_xform_uniform_set;
 
 		switch (p_pass_mode) {
 			case PASS_MODE_GBUFFER: {
