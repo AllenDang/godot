@@ -96,6 +96,24 @@ void main() {
 
 #VERSION_DEFINES
 
+#ifdef MODE_BILATERAL_UPSAMPLE
+void bilateral_accum_tap(vec4 c_k, float raw_h, float bil_w_k, bool is_ortho, float z_near, float z_far, float z_mul, float z_diff, float lin_full, float inv_sigma_sq16, inout vec4 accum, inout float w_sum, inout vec4 best_col, inout float best_diff) {
+	float lin_h = is_ortho
+			? mix(z_far, z_near, raw_h)
+			: z_mul / max(z_near + raw_h * z_diff, 1e-6);
+	float abs_diff = abs(lin_full - lin_h);
+	if (abs_diff < best_diff) {
+		best_diff = abs_diff;
+		best_col = c_k;
+	}
+	float rel_diff = abs_diff / max(min(lin_full, lin_h), 0.1);
+	float w_depth = 1.0 / (1.0 + rel_diff * rel_diff * inv_sigma_sq16);
+	float w = bil_w_k * w_depth;
+	accum += c_k * w;
+	w_sum += w;
+}
+#endif
+
 #define FLAG_FLIP_Y (1 << 0)
 #define FLAG_USE_SECTION (1 << 1)
 #define FLAG_FORCE_LUMINANCE (1 << 2)
@@ -230,20 +248,18 @@ void main() {
 	vec2 uv_min = half_inv * 0.5;
 	vec2 uv_max = vec2(1.0) - uv_min;
 
-	vec2 tap_uv[4];
-	tap_uv[0] = clamp((base_cell + vec2(0.5, 0.5)) * half_inv, uv_min, uv_max);
-	tap_uv[1] = clamp((base_cell + vec2(1.5, 0.5)) * half_inv, uv_min, uv_max);
-	tap_uv[2] = clamp((base_cell + vec2(0.5, 1.5)) * half_inv, uv_min, uv_max);
-	tap_uv[3] = clamp((base_cell + vec2(1.5, 1.5)) * half_inv, uv_min, uv_max);
+	vec2 tap_uv0 = clamp((base_cell + vec2(0.5, 0.5)) * half_inv, uv_min, uv_max);
+	vec2 tap_uv1 = clamp((base_cell + vec2(1.5, 0.5)) * half_inv, uv_min, uv_max);
+	vec2 tap_uv2 = clamp((base_cell + vec2(0.5, 1.5)) * half_inv, uv_min, uv_max);
+	vec2 tap_uv3 = clamp((base_cell + vec2(1.5, 1.5)) * half_inv, uv_min, uv_max);
 
 	// Fetch the 4 half-res color taps first and discard empty sky/arena pixels before touching
 	// full-res 2K depth, half-res depth, or ROP premul blend (skips 50-75% of 2K pixels on mobile).
-	vec4 c_taps[4];
-	c_taps[0] = clamp(textureLod(source_color, tap_uv[0], 0.0), vec4(0.0), vec4(65504.0));
-	c_taps[1] = clamp(textureLod(source_color, tap_uv[1], 0.0), vec4(0.0), vec4(65504.0));
-	c_taps[2] = clamp(textureLod(source_color, tap_uv[2], 0.0), vec4(0.0), vec4(65504.0));
-	c_taps[3] = clamp(textureLod(source_color, tap_uv[3], 0.0), vec4(0.0), vec4(65504.0));
-	vec4 c_sum = c_taps[0] + c_taps[1] + c_taps[2] + c_taps[3];
+	vec4 c_tap0 = clamp(textureLod(source_color, tap_uv0, 0.0), vec4(0.0), vec4(65504.0));
+	vec4 c_tap1 = clamp(textureLod(source_color, tap_uv1, 0.0), vec4(0.0), vec4(65504.0));
+	vec4 c_tap2 = clamp(textureLod(source_color, tap_uv2, 0.0), vec4(0.0), vec4(65504.0));
+	vec4 c_tap3 = clamp(textureLod(source_color, tap_uv3, 0.0), vec4(0.0), vec4(65504.0));
+	vec4 c_sum = c_tap0 + c_tap1 + c_tap2 + c_tap3;
 	if (dot(c_sum, vec4(1.0)) <= 1.0e-5) {
 		discard;
 	}
@@ -264,39 +280,20 @@ void main() {
 	// Gather component order: .w=(i0,j0), .z=(i1,j0), .x=(i0,j1), .y=(i1,j1).
 	vec2 gather_uv = clamp((base_cell + vec2(1.0, 1.0)) * half_inv, uv_min, uv_max);
 	vec4 raw_h_gather = clamp(textureGather(source_half_depth, gather_uv, 0), vec4(0.0), vec4(1.0));
-	float raw_h_taps[4];
-	raw_h_taps[0] = raw_h_gather.w;
-	raw_h_taps[1] = raw_h_gather.z;
-	raw_h_taps[2] = raw_h_gather.x;
-	raw_h_taps[3] = raw_h_gather.y;
 
-	float bil_w[4];
-	bil_w[0] = (1.0 - frac.x) * (1.0 - frac.y);
-	bil_w[1] = frac.x * (1.0 - frac.y);
-	bil_w[2] = (1.0 - frac.x) * frac.y;
-	bil_w[3] = frac.x * frac.y;
+	float bil_w0 = (1.0 - frac.x) * (1.0 - frac.y);
+	float bil_w1 = frac.x * (1.0 - frac.y);
+	float bil_w2 = (1.0 - frac.x) * frac.y;
+	float bil_w3 = frac.x * frac.y;
 
 	vec4 accum = vec4(0.0);
 	float w_sum = 0.0;
 	vec4 best_col = vec4(0.0);
 	float best_diff = 1e30;
-	for (int k = 0; k < 4; ++k) {
-		vec4 c_k = c_taps[k];
-		float raw_h = raw_h_taps[k];
-		float lin_h = is_ortho
-				? mix(z_far, z_near, raw_h)
-				: z_mul / max(z_near + raw_h * z_diff, 1e-6);
-		float abs_diff = abs(lin_full - lin_h);
-		if (abs_diff < best_diff) {
-			best_diff = abs_diff;
-			best_col = c_k;
-		}
-		float rel_diff = abs_diff / max(min(lin_full, lin_h), 0.1);
-		float w_depth = 1.0 / (1.0 + rel_diff * rel_diff * inv_sigma_sq16);
-		float w = bil_w[k] * w_depth;
-		accum += c_k * w;
-		w_sum += w;
-	}
+	bilateral_accum_tap(c_tap0, raw_h_gather.w, bil_w0, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff);
+	bilateral_accum_tap(c_tap1, raw_h_gather.z, bil_w1, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff);
+	bilateral_accum_tap(c_tap2, raw_h_gather.x, bil_w2, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff);
+	bilateral_accum_tap(c_tap3, raw_h_gather.y, bil_w3, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff);
 	vec4 color = (w_sum > 1e-4) ? (accum / w_sum) : best_col;
 	if (any(isnan(color)) || any(isinf(color))) {
 		color = vec4(0.0);

@@ -380,7 +380,7 @@ void main() {
 	cube_normal = mat3(params.orientation) * cube_normal;
 	cube_normal = normalize(cube_normal);
 	if (SKY_CAMERA_WATER) {
-		water_d = wave_water_distance(sky_scene_data.waterline, uv, wave_time, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x);
+		water_d = WAVE_WATER_DISTANCE(sky_scene_data.waterline, uv, wave_time, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x);
 		water_coverage = water_view_fully_submerged_bounds(sky_scene_data.water_profile_control.yz)
 				? 1.0
 				: camera_water_coverage(water_d);
@@ -651,7 +651,7 @@ void main() {
 	if (SKY_WATER_LENS_FADE || SKY_CAMERA_WATER) {
 		if (water_lens_needed_bounds(sky_scene_data.water_profile_control.yz, lens_fade)) {
 			float ld = SKY_CAMERA_WATER ? water_d
-										: wave_water_distance(sky_scene_data.waterline, uv, wave_time, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x);
+										: WAVE_WATER_DISTANCE(sky_scene_data.waterline, uv, wave_time, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x);
 			frag_color.rgb = water_lens(frag_color.rgb, uv, ld, lens_fade);
 		} else {
 			frag_color.rgb = max(vec3(0.0), frag_color.rgb);

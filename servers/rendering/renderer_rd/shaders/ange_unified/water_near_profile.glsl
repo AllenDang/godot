@@ -117,12 +117,16 @@ void main() {
 	// After projection, amplitude and wavelength are dead. Publish the exact
 	// displaced bounds once for the tile and forward passes, without readback.
 	if (lane == 0) {
-		vec4 profile[8];
-		for (int i = 0; i < 8; ++i) {
-			int j = i * 4;
-			profile[i] = vec4(residuals[j], residuals[j + 1], residuals[j + 2], residuals[j + 3]);
+		float c_min = min(min(water.waterline.x, water.waterline.y), min(water.waterline.z, water.waterline.w));
+		float c_max = max(max(water.waterline.x, water.waterline.y), max(water.waterline.z, water.waterline.w));
+		float p_min = residuals[0];
+		float p_max = residuals[0];
+		for (int i = 1; i < 32; ++i) {
+			float r = residuals[i];
+			p_min = min(p_min, r);
+			p_max = max(p_max, r);
 		}
-		vec2 bounds = water_view_distance_bounds(water.waterline, profile, 1.0);
+		vec2 bounds = vec2(c_min + p_min - 0.005, c_max + p_max + 0.005);
 		control = vec4(water.water_profile_control.x, bounds, water.water_profile_control.w);
 	}
 }

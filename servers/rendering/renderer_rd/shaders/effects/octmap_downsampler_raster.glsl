@@ -92,21 +92,19 @@ void main() {
 	float u1 = (uv_interp.x * 2.0f) + (1.0f + 0.75f) * inv_size - 1.0f;
 	float v0 = (uv_interp.y * 2.0f) + (1.0f - 0.75f) * inv_size - 1.0f;
 	float v1 = (uv_interp.y * 2.0f) + (1.0f + 0.75f) * inv_size - 1.0f;
-	float weights[4];
-	weights[0] = calcWeight(u0, v0);
-	weights[1] = calcWeight(u1, v0);
-	weights[2] = calcWeight(u0, v1);
-	weights[3] = calcWeight(u1, v1);
+	vec4 weights = vec4(
+			calcWeight(u0, v0),
+			calcWeight(u1, v0),
+			calcWeight(u0, v1),
+			calcWeight(u1, v1));
 
-	const float wsum = 0.5 / (weights[0] + weights[1] + weights[2] + weights[3]);
-	for (int i = 0; i < 4; i++) {
-		weights[i] = weights[i] * wsum + 0.125;
-	}
+	const float wsum = 0.5 / (weights.x + weights.y + weights.z + weights.w);
+	weights = weights * wsum + 0.125;
 
-	frag_color = textureLod(source_octmap, vec2(u0, v0) * 0.5f + 0.5f, 0.0) * weights[0];
-	frag_color += textureLod(source_octmap, vec2(u1, v0) * 0.5f + 0.5f, 0.0) * weights[1];
-	frag_color += textureLod(source_octmap, vec2(u0, v1) * 0.5f + 0.5f, 0.0) * weights[2];
-	frag_color += textureLod(source_octmap, vec2(u1, v1) * 0.5f + 0.5f, 0.0) * weights[3];
+	frag_color = textureLod(source_octmap, vec2(u0, v0) * 0.5f + 0.5f, 0.0) * weights.x;
+	frag_color += textureLod(source_octmap, vec2(u1, v0) * 0.5f + 0.5f, 0.0) * weights.y;
+	frag_color += textureLod(source_octmap, vec2(u0, v1) * 0.5f + 0.5f, 0.0) * weights.z;
+	frag_color += textureLod(source_octmap, vec2(u1, v1) * 0.5f + 0.5f, 0.0) * weights.w;
 #else
 	frag_color = textureLod(source_octmap, uv_interp, 0.0);
 #endif

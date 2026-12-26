@@ -57,17 +57,17 @@ void main() {
 	barrier();
 
 	if (tid == 0u) {
-		float vals[25];
+		// Sort valid depths in-place within shared memory to avoid a 100-byte per-thread stack array.
 		int count = 0;
 		for (int i = 0; i < 25; ++i) {
 			float d = s_depths[i];
 			if (d < 1e19) {
 				int j = count;
-				while (j > 0 && vals[j - 1] > d) {
-					vals[j] = vals[j - 1];
+				while (j > 0 && s_depths[j - 1] > d) {
+					s_depths[j] = s_depths[j - 1];
 					--j;
 				}
-				vals[j] = d;
+				s_depths[j] = d;
 				++count;
 			}
 		}
@@ -79,7 +79,7 @@ void main() {
 		if (count > 0) {
 			// 30th-percentile near-median rejects isolated 1px occluders while locking onto foreground subjects.
 			int idx = clamp(int(floor(0.30 * float(count))), 0, count - 1);
-			target = vals[idx];
+			target = s_depths[idx];
 			if (!reset && abs(target - prev_focus) < params.hysteresis_m) {
 				target = prev_focus;
 			}
