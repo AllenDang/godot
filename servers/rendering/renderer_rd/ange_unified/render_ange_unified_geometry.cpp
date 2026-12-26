@@ -285,7 +285,8 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		}
 	}
 
-	const bool defer_late_transparent_replay = p_generated_surfaces && p_render_data->reflection_probe.is_null() &&
+	const bool allow_adopted_replay = p_render_data->reflection_probe.is_null();
+	const bool defer_late_transparent_replay = p_generated_surfaces && allow_adopted_replay &&
 			(p_pass_mode == PASS_MODE_GBUFFER || p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT) &&
 			GDExtensionDeviceExit::has_active_late_transparent_depth_phase(RD::get_singleton(), _resolve_scene_viewport(p_render_data));
 
@@ -366,7 +367,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		bool receiver_slot_assigned = false;
 		GeometryInstanceSurfaceDataCache *surf = inst->surface_caches;
 		if (p_generated_surfaces && !surf && inst->data->base_type == RSE::INSTANCE_PARTICLES) {
-			surf = _collect_generated_slot_surfaces(inst, *p_render_data, *p_generated_surfaces, false, defer_late_transparent_replay);
+			surf = _collect_generated_slot_surfaces(inst, *p_render_data, *p_generated_surfaces, allow_adopted_replay, defer_late_transparent_replay);
 		}
 		while (surf) {
 			if (!RenderDataRD::admission_succeeded(p_render_data->admit_surface_status(surf->material_generation))) {
@@ -882,7 +883,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				const bool prepared_only = p_params->external_prepared_render_data != nullptr;
 				const RenderDataRD *external_render_data = prepared_only ? p_params->external_prepared_render_data : active_render_data;
 				if (!external_render_data || surf->external_surface.is_empty() ||
-						(p_pass_mode == PASS_MODE_MOTION_VECTORS && surf->external_surface.get_motion() != RendererRD::ExternalOutputConfig::REQUIRED)) {
+						(p_pass_mode == PASS_MODE_MOTION_VECTORS && (p_params->alpha_motion_only || surf->external_surface.get_motion() != RendererRD::ExternalOutputConfig::REQUIRED))) {
 					prev_ext_owner = nullptr;
 					continue;
 				}

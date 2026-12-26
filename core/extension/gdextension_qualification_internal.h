@@ -548,6 +548,7 @@ struct Registry::QualificationBridge {
 	static constexpr uint32_t SCENE_DEPTH_LIVE_RETIRED_CAP = 1024;
 	static constexpr uint32_t RESOURCE_LIVE_RETIRED_CAP = 4096;
 	static constexpr uint32_t TICKET_LIVE_RETIRED_CAP = 8192;
+	static constexpr uint32_t MAX_ACKNOWLEDGED_TICKET_ORIGINS = TICKET_CAPACITY;
 	bool has_live_swapchain(const RenderingDevice *p_rd) const {
 		return p_rd && !p_rd->screen_swap_chains.is_empty();
 	}
@@ -1060,10 +1061,8 @@ struct Registry::QualificationBridge {
 		p_ticket->ticket_slot = UINT32_MAX;
 	}
 	void trim_acknowledged_ticket_origins_locked(uint32_t p_cap) {
-		if (p_cap == UINT32_MAX) {
-			return;
-		}
-		while (acknowledged_ticket_origins.size() > p_cap && acknowledged_ticket_origin_fifo_head < acknowledged_ticket_origin_fifo.size()) {
+		const uint32_t effective_cap = MIN(p_cap, MAX_ACKNOWLEDGED_TICKET_ORIGINS);
+		while (acknowledged_ticket_origins.size() > effective_cap && acknowledged_ticket_origin_fifo_head < acknowledged_ticket_origin_fifo.size()) {
 			acknowledged_ticket_origins.erase(acknowledged_ticket_origin_fifo[acknowledged_ticket_origin_fifo_head++]);
 		}
 		if (acknowledged_ticket_origin_fifo_head > 0 &&
@@ -1077,7 +1076,7 @@ struct Registry::QualificationBridge {
 			acknowledged_ticket_origin_fifo_head = 0;
 		}
 	}
-	void record_acknowledged_ticket_origin_locked(const QualificationTicket *p_ticket, uint32_t p_cap = UINT32_MAX) {
+	void record_acknowledged_ticket_origin_locked(const QualificationTicket *p_ticket, uint32_t p_cap = MAX_ACKNOWLEDGED_TICKET_ORIGINS) {
 		if (!p_ticket) {
 			return;
 		}

@@ -619,7 +619,10 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 					if (a.contributes != b.contributes) {
 						return a.contributes;
 					}
-					return a.min_view_z < b.min_view_z;
+					if (a.min_view_z != b.min_view_z) {
+						return a.min_view_z < b.min_view_z;
+					}
+					return a.packed_type_and_index < b.packed_type_and_index;
 				});
 	}
 
@@ -1339,6 +1342,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool using_debug_mvs = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS;
 	const RSE::ViewportScaling3DMode scaling_mode = rb->get_scaling_3d_mode();
 	const bool using_engine_taau = !is_reflection_probe && (rb->uses_mobile_temporal_upscaler() || rb->get_use_taa());
+	if (!using_engine_taau && !is_reflection_probe && p_render_data->scene_data->view_count == 1 && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
+		last_external_reactive_fb_format = RD::INVALID_FORMAT_ID;
+	}
 	const bool ce_needs_mvs = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_MOTION_VECTORS);
 	const bool motion_blur_active = !is_reflection_probe && rb->get_postfx().motion_blur && _debug_draw_can_use_effects(get_debug_draw_mode());
 	const bool motion_vectors_required = !is_reflection_probe && (motion_blur_active || has_override_velocity || using_debug_mvs || using_engine_taau || ce_needs_mvs);
@@ -1923,7 +1929,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			rb->set_meta(SNAME("_ange_gbuffer_usage"), usage);
 		}
 	}
-	const bool has_after_dof_alpha = !is_reflection_probe && !render_list[RENDER_LIST_ALPHA_AFTER_DOF].elements.is_empty();
+	bool has_after_dof_alpha = !is_reflection_probe && !render_list[RENDER_LIST_ALPHA_AFTER_DOF].elements.is_empty();
 	const bool other_split = screen_air || scene_state.used_lake || scene_state.used_linear_hiz || compact_export || using_engine_taau || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha);
 
 	const bool override_depth = use_msaa && render_target.is_valid() && texture_storage->render_target_get_override_depth(render_target).is_valid();
@@ -3186,6 +3192,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
 		_append_late_generated_alpha_surfaces(p_render_data, generated_surfaces);
 		has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
+		has_after_dof_alpha = !is_reflection_probe && !render_list[RENDER_LIST_ALPHA_AFTER_DOF].elements.is_empty();
 	}
 	if (water_pyramid) {
 		auto *rd = RD::get_singleton();
@@ -3328,6 +3335,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				if (using_engine_taau) {
 					last_external_reactive_fb_format = fb_fmt;
 				} else {
+					last_external_reactive_fb_format = RD::INVALID_FORMAT_ID;
 					last_external_transparent_fb_format = fb_fmt;
 					last_external_transparent_subpass = 0u;
 				}
@@ -3471,13 +3479,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 							if (prepare_external_color) {
 								if (scene_state.has_dynamic_opaque_motion) {
 									prepare_external_list(RENDER_LIST_OPAQUE, PASS_MODE_MOTION_VECTORS, fmt, 0u, false, false);
-									if ((motion_blur_active || defer_fog || using_engine_taau) && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
+									if ((motion_blur_active || defer_fog || using_engine_taau || ce_needs_mvs || using_debug_mvs) && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
 										prepare_external_list(RENDER_LIST_CUSTOM_FORWARD, PASS_MODE_MOTION_VECTORS, fmt, 0u, false, false);
 									}
-								}
-								if (scene_state.has_moving_alpha_motion || scene_state.has_static_alpha_motion) {
-									prepare_external_list(RENDER_LIST_ALPHA, PASS_MODE_MOTION_VECTORS, fmt, 0u, false, false);
-									prepare_external_list(RENDER_LIST_ALPHA_AFTER_DOF, PASS_MODE_MOTION_VECTORS, fmt, 0u, false, false);
 								}
 							}
 							auto list = RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
@@ -3491,14 +3495,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 								params.dynamic_motion_only = !p_alpha_only;
 								params.alpha_motion_only = p_alpha_only;
 								params.framebuffer_format = fmt;
-								if (prepare_external_color && _select_native_pass(PASS_MODE_MOTION_VECTORS, params.view_count, false, fmt, 0u, params.native_pass)) {
+								if (!p_alpha_only && prepare_external_color && _select_native_pass(PASS_MODE_MOTION_VECTORS, params.view_count, false, fmt, 0u, params.native_pass)) {
 									params.external_prepared_render_data = p_render_data;
 								}
 								_render_list(list, fmt, &params, 0, params.element_count);
 							};
 							if (scene_state.has_dynamic_opaque_motion) {
 								draw_motion(RENDER_LIST_OPAQUE);
-								if ((motion_blur_active || defer_fog || using_engine_taau) && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
+								if ((motion_blur_active || defer_fog || using_engine_taau || ce_needs_mvs || using_debug_mvs) && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
 									draw_motion(RENDER_LIST_CUSTOM_FORWARD);
 								}
 							}

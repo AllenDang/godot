@@ -266,11 +266,19 @@ void _unpack_vertex_attributes(vec4 p_vertex_in, vec3 p_compressed_aabb_position
 #ifdef USE_INDEXED144_VERTEX_INPUT
 	r_vertex = p_vertex_in.xyz;
 #ifdef NORMAL_USED
-	r_normal = p_normal_in.xyz;
+	float n_len2 = dot(p_normal_in.xyz, p_normal_in.xyz);
+	r_normal = n_len2 > 1e-12 ? p_normal_in.xyz * inversesqrt(n_len2) : vec3(0.0, 1.0, 0.0);
 #endif
 #if defined(NORMAL_USED) || defined(TANGENT_USED)
-	r_tangent = p_tangent_in.xyz;
-	r_binormal = normalize(cross(p_normal_in.xyz, p_tangent_in.xyz)) * p_tangent_in.w;
+	float t_len2 = dot(p_tangent_in.xyz, p_tangent_in.xyz);
+	r_tangent = t_len2 > 1e-12 ? p_tangent_in.xyz * inversesqrt(t_len2) : vec3(1.0, 0.0, 0.0);
+#ifdef NORMAL_USED
+	vec3 b_raw = cross(r_normal, r_tangent);
+#else
+	vec3 b_raw = cross(p_normal_in.xyz, r_tangent);
+#endif
+	float b_len2 = dot(b_raw, b_raw);
+	r_binormal = (b_len2 > 1e-12 ? b_raw * inversesqrt(b_len2) : vec3(0.0, 0.0, 1.0)) * p_tangent_in.w;
 #endif
 #else
 
@@ -1885,11 +1893,50 @@ void main() {
 
 #ifndef MODE_UNSHADED
 	// Used in regular draw pass and when drawing SDFs for SDFGI and materials for VoxelGI.
-	emission *= half(scene_data.emissive_exposure_normalization);
+	vec3 exposed_emission = vec3(emission) * scene_data.emissive_exposure_normalization;
 #endif
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 #if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+#if !defined(AMBIENT_LIGHT_DISABLED) && defined(USE_RADIANCE_OCTMAP_ARRAY)
+#ifdef BENT_NORMAL_MAP_USED
+	hvec3 premul_indirect_normal = bent_normal_vector;
+#else
+	hvec3 premul_indirect_normal = normal;
+#endif
+	float premul_ref_lod = 0.0;
+	if (sc_scene_use_reflection_cubemap()) {
+#ifdef LIGHT_ANISOTROPY_USED
+		hvec3 premul_aniso_dir = anisotropy >= 0.0 ? binormal : tangent;
+		hvec3 premul_aniso_tan = cross(premul_aniso_dir, view);
+		hvec3 premul_aniso_n = cross(premul_aniso_tan, premul_aniso_dir);
+		hvec3 premul_bent_n = normalize(mix(premul_indirect_normal, premul_aniso_n, abs(anisotropy) * clamp(half(5.0) * roughness, half(0.0), half(1.0))));
+		hvec3 premul_ref_vec = reflect(-view, premul_bent_n);
+		premul_ref_vec = mix(premul_ref_vec, premul_bent_n, roughness * roughness);
+#else
+		hvec3 premul_ref_vec = reflect(-view, premul_indirect_normal);
+		premul_ref_vec = mix(premul_ref_vec, premul_indirect_normal, roughness * roughness);
+#endif
+		vec3 premul_rad_ref = scene_data.radiance_inverse_xform * vec3(premul_ref_vec);
+		premul_ref_lod = vec3_to_oct_lod(dFdx(premul_rad_ref), dFdy(premul_rad_ref), scene_data_block.data.radiance_pixel_size);
+	}
+#ifndef USE_LIGHTMAP
+	float premul_ambient_lod = 0.0;
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
+		vec3 premul_ambient_dir = scene_data.radiance_inverse_xform * vec3(premul_indirect_normal);
+		premul_ambient_lod = vec3_to_oct_lod(dFdx(premul_ambient_dir), dFdy(premul_ambient_dir), scene_data_block.data.radiance_pixel_size);
+	}
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+	float premul_cc_ref_lod = 0.0;
+	if (sc_scene_use_reflection_cubemap()) {
+		hvec3 premul_cc_ref_vec = reflect(-view, geo_normal);
+		premul_cc_ref_vec = mix(premul_cc_ref_vec, geo_normal, mix(half(0.001), half(0.1), clearcoat_roughness));
+		vec3 premul_cc_rad_ref = scene_data.radiance_inverse_xform * vec3(premul_cc_ref_vec);
+		premul_cc_ref_lod = vec3_to_oct_lod(dFdx(premul_cc_rad_ref), dFdy(premul_cc_rad_ref), scene_data_block.data.radiance_pixel_size);
+	}
+#endif
+#endif // !AMBIENT_LIGHT_DISABLED && USE_RADIANCE_OCTMAP_ARRAY
 	if (premul_alpha > half(0.001)) {
 #endif
 #endif
@@ -1922,7 +1969,11 @@ void main() {
 			float lod;
 			half blend = half(modf(float(sqrt(roughness) * MAX_ROUGHNESS_LOD), lod));
 
+#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+			float ref_lod = premul_ref_lod;
+#else
 			float ref_lod = vec3_to_oct_lod(dFdx(vec3(ref_vec)), dFdy(vec3(ref_vec)), scene_data_block.data.radiance_pixel_size);
+#endif
 			hvec3 indirect_sample_a = hvec3(sample_sky_radiance(vec3(ref_vec), float(lod), ref_lod).rgb);
 			hvec3 indirect_sample_b = hvec3(sample_sky_radiance(vec3(ref_vec), float(lod) + 1.0, ref_lod).rgb);
 			indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
@@ -1959,7 +2010,11 @@ void main() {
 			if (sc_scene_use_ambient_cubemap()) {
 				vec3 ambient_dir = scene_data.radiance_inverse_xform * indirect_normal;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
+#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+				float ambient_lod = premul_ambient_lod;
+#else
 				float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
+#endif
 				hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, MAX_ROUGHNESS_LOD, ambient_lod).rgb);
 #else
 				float roughness_lod = MAX_ROUGHNESS_LOD;
@@ -1992,7 +2047,11 @@ void main() {
 			float lod;
 			half blend = half(modf(roughness_lod, lod));
 
+#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+			float ref_lod = premul_cc_ref_lod;
+#else
 			float ref_lod = vec3_to_oct_lod(dFdx(vec3(cc_radiance_ref_vec)), dFdy(vec3(cc_radiance_ref_vec)), scene_data_block.data.radiance_pixel_size);
+#endif
 			hvec3 clearcoat_sample_a = hvec3(sample_sky_radiance(vec3(cc_radiance_ref_vec), lod, ref_lod).rgb);
 			hvec3 clearcoat_sample_b = hvec3(sample_sky_radiance(vec3(cc_radiance_ref_vec), lod + 1, ref_lod).rgb);
 			hvec3 clearcoat_light = mix(clearcoat_sample_a, clearcoat_sample_b, blend);
@@ -2673,7 +2732,11 @@ void main() {
 	orm_output_buffer.b = metallic;
 	orm_output_buffer.a = sss_strength;
 
-	emission_output_buffer.rgb = emission;
+#ifdef MODE_UNSHADED
+	emission_output_buffer.rgb = vec3(emission);
+#else
+	emission_output_buffer.rgb = exposed_emission;
+#endif
 	emission_output_buffer.a = 0.0;
 #endif // MODE_RENDER_MATERIAL
 
@@ -2701,7 +2764,7 @@ void main() {
 #ifdef SSS_MODE_SKIN
 	sss_strength = -sss_strength;
 #endif // SSS_MODE_SKIN
-	diffuse_buffer = vec4(emission + diffuse_light + ambient_light, sss_strength);
+	diffuse_buffer = vec4(exposed_emission + vec3(diffuse_light + ambient_light), float(sss_strength));
 	specular_buffer = vec4(direct_specular_light + indirect_specular_light, metallic);
 #endif // MODE_UNSHADED
 
@@ -2718,45 +2781,49 @@ void main() {
 #else //MODE_MULTIPLE_RENDER_TARGETS
 
 #ifdef MODE_UNSHADED
-	hvec4 out_color = hvec4(albedo, alpha);
+	vec3 out_rgb = vec3(albedo);
 #else // MODE_UNSHADED
-	hvec4 out_color = hvec4(emission + ambient_light + diffuse_light + direct_specular_light + indirect_specular_light, alpha);
+	vec3 out_rgb = exposed_emission + vec3(ambient_light + diffuse_light + direct_specular_light + indirect_specular_light);
 #endif // MODE_UNSHADED
 
 #ifndef FOG_DISABLED
 	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
 	if (!use_native_height_fog) {
-		out_color.rgb = mix(out_color.rgb, hvec3(scene_rec709_to_working(vec3(fog.rgb), scene_data.flags)), fog.a);
+#ifdef HEIGHT_FOG_BLEND_ADD_SUB
+		out_rgb *= (1.0 - float(fog.a));
+#else
+		out_rgb = mix(out_rgb, scene_rec709_to_working(vec3(fog.rgb), scene_data.flags), float(fog.a));
+#endif
 	}
 #endif // !FOG_DISABLED
 
 	// On mobile we use a UNORM buffer with 10bpp which results in a range from 0.0 - 1.0 resulting in HDR breaking
 	// We divide by sc_luminance_multiplier to support a range from 0.0 - 2.0 both increasing precision on bright and darker images
-	out_color.rgb = out_color.rgb / sc_luminance_multiplier();
+	out_rgb = out_rgb / float(sc_luminance_multiplier());
 #ifdef PREMUL_ALPHA_USED
-	out_color.rgb *= premul_alpha;
+	out_rgb *= float(premul_alpha);
 #endif
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
-		vec3 fog_L = scene_rec709_to_working(native_height_fog.inscatter, scene_data.flags) * scene_data.emissive_exposure_normalization / sc_luminance_multiplier();
+		vec3 fog_L = scene_rec709_to_working(native_height_fog.inscatter, scene_data.flags) * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
 #ifdef HEIGHT_FOG_BLEND_MUL
-		out_color.rgb = hvec3(mix(vec3(1.0), vec3(out_color.rgb), native_height_fog.transmittance));
+		out_rgb = mix(vec3(1.0), out_rgb, native_height_fog.transmittance);
 #else
-		out_color.rgb *= hvec3(native_height_fog.transmittance);
+		out_rgb *= native_height_fog.transmittance;
 #if !defined(HEIGHT_FOG_BLEND_ADD_SUB)
 #ifdef HEIGHT_FOG_BLEND_PREMULTIPLIED
-		out_color.rgb += hvec3(fog_L * float(alpha));
+		out_rgb += fog_L * float(alpha);
 #else
-		out_color.rgb += hvec3(fog_L);
+		out_rgb += fog_L;
 #endif
 #endif
 #endif
 		float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
 		if (air_debug == 1.0) {
-			out_color.rgb = hvec3(vec3(native_height_fog.transmittance) / sc_luminance_multiplier());
+			out_rgb = vec3(native_height_fog.transmittance) / float(sc_luminance_multiplier());
 		} else if (air_debug == 2.0) {
-			out_color.rgb = hvec3(native_height_fog.inscatter / sc_luminance_multiplier());
+			out_rgb = native_height_fog.inscatter / float(sc_luminance_multiplier());
 		}
 	}
 #endif
@@ -2767,11 +2834,11 @@ void main() {
 	fog_eligibility = 1.0;
 #endif
 #endif
-	if (any(isnan(out_color.rgb)) || any(isinf(out_color.rgb))) {
-		out_color.rgb = hvec3(0.0);
+	out_rgb *= view_pre_exposure(int(ViewIndex));
+	if (any(isnan(out_rgb)) || any(isinf(out_rgb))) {
+		out_rgb = vec3(0.0);
 	}
-	out_color.rgb = clamp(out_color.rgb, hvec3(0.0), hvec3(65504.0));
-	frag_color = out_color;
+	frag_color = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), float(alpha));
 #ifdef SEPARATE_TRANSLUCENCY
 	transmittance = 1.0 - clamp(float(alpha), 0.0, 1.0);
 #endif
@@ -2790,7 +2857,6 @@ void main() {
 #endif
 	reactive_coverage = vec2(reactive_r, shading_change);
 #endif
-	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
 
 	if (sc_use_material_debanding()) {
 		// From https://alex.vlachos.com/graphics/Alex_Vlachos_Advanced_VR_Rendering_GDC2015.pdf

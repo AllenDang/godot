@@ -333,6 +333,7 @@ void RenderAngeUnified::_append_late_generated_alpha_surfaces(const RenderDataRD
 	const bool force_alpha = false;
 #endif
 	bool appended = false;
+	bool appended_after_dof = false;
 	const uint32_t existing_generated = r_generated_surfaces.size();
 	for (uint32_t i = 0; i < p_render_data->instances->size(); ++i) {
 		GeometryInstanceAngeUnified *inst = static_cast<GeometryInstanceAngeUnified *>((*p_render_data->instances)[i]);
@@ -363,8 +364,21 @@ void RenderAngeUnified::_append_late_generated_alpha_surfaces(const RenderDataRD
 			surf->sort.uses_lightmap = uses_lightmap ? 1 : 0;
 			surf->sort.lod_index = 0;
 			surf->sort.depth_layer = depth_layer;
-			if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
+			const bool uses_stencil = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_STENCIL) != 0;
+			const uint8_t postfx_stage = surf->material ? surf->material->postfx_translucency_stage : 0;
+			const bool explicit_after_dof = !force_alpha && p_render_data->reflection_probe.is_null() &&
+					postfx_stage == 2 &&
+					!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) &&
+					surf->shader->blend_mode != SceneShaderAngeUnified::ShaderData::BLEND_MODE_MUL &&
+					surf->shader->blend_mode != SceneShaderAngeUnified::ShaderData::BLEND_MODE_SUB;
+			if (explicit_after_dof) {
+				scene_state.has_sep_trans_stencil |= uses_stencil;
+				render_list[RENDER_LIST_ALPHA_AFTER_DOF].add_element(surf);
+				appended_after_dof = true;
+			} else if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
+				scene_state.has_alpha_stencil |= uses_stencil;
 				render_list[RENDER_LIST_ALPHA].add_element(surf);
+				scene_state.has_depth_writing_alpha |= surf->shader->writes_color_depth();
 				appended = true;
 			}
 			surf = surf->next;
@@ -421,6 +435,10 @@ void RenderAngeUnified::_append_late_generated_alpha_surfaces(const RenderDataRD
 			run_start = run_end;
 		}
 		_fill_instance_data(RENDER_LIST_ALPHA);
+	}
+	if (appended_after_dof) {
+		render_list[RENDER_LIST_ALPHA_AFTER_DOF].sort_by_reverse_depth_and_priority();
+		_fill_instance_data(RENDER_LIST_ALPHA_AFTER_DOF);
 	}
 }
 

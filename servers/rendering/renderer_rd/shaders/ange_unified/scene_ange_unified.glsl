@@ -235,11 +235,19 @@ void _unpack_vertex_attributes(vec4 p_vertex_in, vec3 p_compressed_aabb_position
 #ifdef USE_INDEXED144_VERTEX_INPUT
 	r_vertex = p_vertex_in.xyz;
 #ifdef NORMAL_USED
-	r_normal = p_normal_in.xyz;
+	float n_len2 = dot(p_normal_in.xyz, p_normal_in.xyz);
+	r_normal = n_len2 > 1e-12 ? p_normal_in.xyz * inversesqrt(n_len2) : vec3(0.0, 1.0, 0.0);
 #endif
 #if defined(NORMAL_USED) || defined(TANGENT_USED)
-	r_tangent = p_tangent_in.xyz;
-	r_binormal = normalize(cross(p_normal_in.xyz, p_tangent_in.xyz)) * p_tangent_in.w;
+	float t_len2 = dot(p_tangent_in.xyz, p_tangent_in.xyz);
+	r_tangent = t_len2 > 1e-12 ? p_tangent_in.xyz * inversesqrt(t_len2) : vec3(1.0, 0.0, 0.0);
+#ifdef NORMAL_USED
+	vec3 b_raw = cross(r_normal, r_tangent);
+#else
+	vec3 b_raw = cross(p_normal_in.xyz, r_tangent);
+#endif
+	float b_len2 = dot(b_raw, b_raw);
+	r_binormal = (b_len2 > 1e-12 ? b_raw * inversesqrt(b_len2) : vec3(0.0, 0.0, 1.0)) * p_tangent_in.w;
 #endif
 #else
 	r_vertex = p_vertex_in.xyz * p_compressed_aabb_size + p_compressed_aabb_position;
@@ -2170,6 +2178,29 @@ void main() {
 #endif // MODE_GBUFFER
 
 #if !defined(MODE_GBUFFER) && !defined(MODE_RSM)
+#ifdef MODE_RENDER_MOTION_VECTORS
+#ifdef USE_MULTIVIEW
+	vec3 ndc = screen_position.xyz / screen_position.w;
+	ndc.y = -ndc.y;
+	vec3 prev_ndc = prev_screen_position.xyz / prev_screen_position.w;
+	prev_ndc.y = -prev_ndc.y;
+	frag_color = vec4(ndc - prev_ndc, 0.0);
+#else
+	vec2 position_clip = (screen_position.xy / screen_position.w) - scene_data_block.data.taa_jitter;
+	vec2 prev_position_clip = (prev_screen_position.xy / prev_screen_position.w) - scene_data_block.prev_data.taa_jitter;
+	frag_color = vec4((prev_position_clip - position_clip) * vec2(0.5, 0.5), 0.0, 0.0);
+#endif
+#if defined(USE_INDEXED144_VERTEX_INPUT)
+	if (indexed144_history_interp == 0u) {
+		frag_color = vec4(0.0);
+	}
+#endif
+#ifdef USE_INSTANCE192_OUTPUT
+	if (!instance192_has_history(instance192_interp.y)) {
+		frag_color = vec4(0.0);
+	}
+#endif
+#else // !MODE_RENDER_MOTION_VECTORS
 	/////////////////////// FORWARD / DEPTH / ESCAPE-HATCH PATH /////////////////////
 
 #ifndef MODE_RENDER_DEPTH
@@ -2280,11 +2311,38 @@ void main() {
 	hvec3 ambient_light = hvec3(0.0);
 
 #ifndef MODE_UNSHADED
-	emission *= half(scene_data.emissive_exposure_normalization);
+	vec3 exposed_emission = vec3(emission) * scene_data.emissive_exposure_normalization;
 #endif
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 #if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+#if !defined(AMBIENT_LIGHT_DISABLED) && defined(USE_RADIANCE_OCTMAP_ARRAY)
+#ifdef BENT_NORMAL_MAP_USED
+	hvec3 premul_indirect_normal = bent_normal_vector;
+#else
+	hvec3 premul_indirect_normal = normal;
+#endif
+	float premul_ref_lod = 0.0;
+#ifndef SINGLE_LAYER_WATER
+	if (sc_scene_use_reflection_cubemap()) {
+		hvec3 premul_ref_vec = reflect(-view, premul_indirect_normal);
+		premul_ref_vec = mix(premul_ref_vec, premul_indirect_normal, roughness * roughness);
+		vec3 premul_rad_ref = scene_data.radiance_inverse_xform * vec3(premul_ref_vec);
+		premul_ref_lod = vec3_to_oct_lod(dFdx(premul_rad_ref), dFdy(premul_rad_ref), scene_data_block.data.radiance_pixel_size);
+	}
+#endif
+#ifndef USE_LIGHTMAP
+	float premul_ambient_lod = 0.0;
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
+#ifdef SINGLE_LAYER_WATER
+		vec3 premul_ambient_dir = scene_data.radiance_inverse_xform * normalize(normal_interp);
+#else
+		vec3 premul_ambient_dir = scene_data.radiance_inverse_xform * vec3(premul_indirect_normal);
+#endif
+		premul_ambient_lod = vec3_to_oct_lod(dFdx(premul_ambient_dir), dFdy(premul_ambient_dir), scene_data_block.data.radiance_pixel_size);
+	}
+#endif
+#endif // !AMBIENT_LIGHT_DISABLED && USE_RADIANCE_OCTMAP_ARRAY
 	if (premul_alpha > half(0.001)) {
 #endif
 	vec3 world_pos_fwd = vec3(0.0);
@@ -2320,7 +2378,11 @@ void main() {
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 		float lod;
 		half blend = half(modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod));
+#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+		float ref_lod = premul_ref_lod;
+#else
 		float ref_lod = vec3_to_oct_lod(dFdx(vec3(ref_vec)), dFdy(vec3(ref_vec)), scene_data_block.data.radiance_pixel_size);
+#endif
 		hvec3 indirect_sample_a = hvec3(sample_sky_radiance(vec3(ref_vec), float(lod), ref_lod).rgb);
 		hvec3 indirect_sample_b = hvec3(sample_sky_radiance(vec3(ref_vec), min(float(lod) + 1.0, MAX_ROUGHNESS_LOD), ref_lod).rgb);
 		indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
@@ -2426,7 +2488,11 @@ void main() {
 			vec3 bent_v_fwd = normalize(ange_view_dir(gi_bn_fwd));
 			vec3 ambient_dir_fwd = scene_data.radiance_inverse_xform * bent_v_fwd;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
+#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+			float ambient_lod_fwd = 0.0;
+#else
 			float ambient_lod_fwd = vec3_to_oct_lod(dFdx(ambient_dir_fwd), dFdy(ambient_dir_fwd), scene_data_block.data.radiance_pixel_size);
+#endif
 			vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, MAX_ROUGHNESS_LOD, ambient_lod_fwd).rgb;
 #else
 			vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, 0.0, MAX_ROUGHNESS_LOD).rgb;
@@ -2462,7 +2528,11 @@ void main() {
 			vec3 ambient_dir = scene_data.radiance_inverse_xform * vec3(indirect_normal);
 #endif
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
+#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+			float ambient_lod = premul_ambient_lod;
+#else
 			float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
+#endif
 			hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, MAX_ROUGHNESS_LOD, ambient_lod).rgb);
 #else
 			hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, 0.0, MAX_ROUGHNESS_LOD).rgb);
@@ -2588,7 +2658,11 @@ void main() {
 		if (sc_scene_use_reflection_cubemap()) {
 			vec3 sky_ref_vec = scene_data.radiance_inverse_xform * reflected;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
+#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+			float ref_lod = 0.0;
+#else
 			float ref_lod = vec3_to_oct_lod(dFdx(sky_ref_vec), dFdy(sky_ref_vec), scene_data_block.data.radiance_pixel_size);
+#endif
 #endif
 			if (local.a < 0.999) {
 				half horizon = min(half(1.0) + dot(hvec3(reflected), indirect_normal), half(1.0));
@@ -2991,7 +3065,11 @@ void main() {
 	normal_output_buffer = vec4(vec3(normal) * 0.5 + 0.5, 0.0);
 	depth_output_buffer = -vertex.z;
 	orm_output_buffer = vec4(float(ao), float(roughness), float(metallic), float(sss_strength));
+#ifdef MODE_UNSHADED
 	emission_output_buffer = vec4(vec3(emission), 0.0);
+#else
+	emission_output_buffer = vec4(exposed_emission, 0.0);
+#endif
 #endif
 #elif !defined(MODE_GBUFFER) && !defined(MODE_RSM)
 	diffuse_light *= albedo;
@@ -3001,44 +3079,48 @@ void main() {
 	ambient_light *= half(1.0) - metallic;
 
 #ifdef MODE_UNSHADED
-	hvec4 out_color = hvec4(albedo, alpha);
+	vec3 out_rgb = vec3(albedo);
 #else
-	hvec4 out_color = hvec4(emission + ambient_light + diffuse_light + direct_specular_light + indirect_specular_light, alpha);
+	vec3 out_rgb = exposed_emission + vec3(ambient_light + diffuse_light + direct_specular_light + indirect_specular_light);
 #endif
 
-	vec3 unfogged = vec3(out_color.rgb);
+	vec3 unfogged = out_rgb;
 
 #ifndef FOG_DISABLED
 	if (!use_native_height_fog) {
-		out_color.rgb = mix(out_color.rgb, hvec3(scene_rec709_to_working(vec3(fog.rgb), scene_data.flags)), fog.a);
+#ifdef HEIGHT_FOG_BLEND_ADD_SUB
+		out_rgb *= (1.0 - float(fog.a));
+#else
+		out_rgb = mix(out_rgb, scene_rec709_to_working(vec3(fog.rgb), scene_data.flags), float(fog.a));
+#endif
 	}
 #endif
 
-	out_color.rgb = out_color.rgb / sc_luminance_multiplier();
+	out_rgb = out_rgb / float(sc_luminance_multiplier());
 #ifdef PREMUL_ALPHA_USED
-	out_color.rgb *= premul_alpha;
+	out_rgb *= float(premul_alpha);
 #endif
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
 		vec3 fog_L = scene_rec709_to_working(native_height_fog.inscatter, scene_data.flags) * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
 #ifdef HEIGHT_FOG_BLEND_MUL
-		out_color.rgb = hvec3(mix(vec3(1.0), vec3(out_color.rgb), native_height_fog.transmittance));
+		out_rgb = mix(vec3(1.0), out_rgb, native_height_fog.transmittance);
 #else
-		out_color.rgb *= hvec3(native_height_fog.transmittance);
+		out_rgb *= native_height_fog.transmittance;
 #if !defined(HEIGHT_FOG_BLEND_ADD_SUB)
 #ifdef HEIGHT_FOG_BLEND_PREMULTIPLIED
-		out_color.rgb += hvec3(fog_L * float(alpha));
+		out_rgb += fog_L * float(alpha);
 #else
-		out_color.rgb += hvec3(fog_L);
+		out_rgb += fog_L;
 #endif
 #endif
 #endif
 		float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
 		if (air_debug == 1.0) {
-			out_color.rgb = hvec3(vec3(native_height_fog.transmittance) / float(sc_luminance_multiplier()));
+			out_rgb = vec3(native_height_fog.transmittance) / float(sc_luminance_multiplier());
 		} else if (air_debug == 2.0) {
-			out_color.rgb = hvec3(native_height_fog.inscatter / float(sc_luminance_multiplier()));
+			out_rgb = native_height_fog.inscatter / float(sc_luminance_multiplier());
 		}
 	}
 #endif
@@ -3050,7 +3132,7 @@ void main() {
 	fog_eligibility = 1.0;
 #endif
 #endif
-	vec3 final_rgb = vec3(out_color.rgb);
+	vec3 final_rgb = out_rgb;
 	if (ange_fwd_feature(FWD_CAMERA_WATER)) {
 		if (ange_unified.water_extinction.w != 0.) {
 			CameraWaterTransport w = camera_water_transport_for(vertex, true);
@@ -3064,7 +3146,7 @@ void main() {
 			final_rgb = camera_water_lens(final_rgb);
 		}
 	}
-	frag_color = vec4(final_rgb, float(out_color.a));
+	frag_color = vec4(final_rgb, float(alpha));
 #ifdef WRITE_REACTIVE
 	float mat_reactive = instances.data[draw_call.instance_index].material_reactive;
 	float reactive_r = mat_reactive >= 0.0 ? clamp(mat_reactive, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0);
@@ -3120,29 +3202,7 @@ void main() {
 	}
 #endif
 
-#ifdef MODE_RENDER_MOTION_VECTORS
-#ifdef USE_MULTIVIEW
-	vec3 ndc = screen_position.xyz / screen_position.w;
-	ndc.y = -ndc.y;
-	vec3 prev_ndc = prev_screen_position.xyz / prev_screen_position.w;
-	prev_ndc.y = -prev_ndc.y;
-	frag_color = vec4(ndc - prev_ndc, 0.0);
-#else
-	vec2 position_clip = (screen_position.xy / screen_position.w) - scene_data_block.data.taa_jitter;
-	vec2 prev_position_clip = (prev_screen_position.xy / prev_screen_position.w) - scene_data_block.prev_data.taa_jitter;
-	frag_color = vec4((prev_position_clip - position_clip) * vec2(0.5, 0.5), 0.0, 0.0);
-#endif
-#if defined(USE_INDEXED144_VERTEX_INPUT) && defined(MODE_RENDER_MOTION_VECTORS)
-	if (indexed144_history_interp == 0u) {
-		frag_color = vec4(0.0);
-	}
-#endif
-#ifdef USE_INSTANCE192_OUTPUT
-	if (!instance192_has_history(instance192_interp.y)) {
-		frag_color = vec4(0.0);
-	}
-#endif
-#endif
+#endif // !MODE_RENDER_MOTION_VECTORS
 #endif // !MODE_GBUFFER && !MODE_RSM
 #endif // !MODE_WATER_PREPASS
 #endif // !ANGE_SHADOW_DEPTH_ONLY

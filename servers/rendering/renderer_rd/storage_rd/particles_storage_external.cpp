@@ -61,6 +61,11 @@ const ParticlesDecalBridgeRD *ParticlesStorage::get_decal_bridge_rd() const {
 	return ts ? ts->get_decal_bridge_rd() : nullptr;
 }
 
+ParticlesDecalBridgeRD *ParticlesStorage::peek_decal_bridge_rd() {
+	TextureStorage *ts = TextureStorage::get_singleton();
+	return ts ? ts->peek_decal_bridge_rd() : nullptr;
+}
+
 // Built inline inside ParticlesStorage member functions so the lambdas retain
 // ParticlesStorage's friend access to ExternalOutputOwner and ExternalOutputStorage.
 #define BUILD_EXTERNAL_DECAL_SLOT_REGISTRATION(p_owner_key, p_owner, p_slot_index) \
@@ -1280,7 +1285,7 @@ Error ParticlesStorage::_external_cancel_body(RID p_particles, const uint8_t *p_
 				if (mesh_light_sort_rd) {
 					mesh_light_sort_rd->unregister_external_light_slot(p_particles.get_id(), owner.generation, i);
 				}
-				if (ParticlesDecalBridgeRD *decal_bridge = get_decal_bridge_rd()) {
+				if (ParticlesDecalBridgeRD *decal_bridge = peek_decal_bridge_rd()) {
 					decal_bridge->unregister_external_decal_slot(p_particles.get_id(), owner.generation, i);
 				}
 				reregister_fallback_external_slot_if_live(p_particles, owner);
@@ -1309,7 +1314,7 @@ Error ParticlesStorage::_external_withdraw_body(RID p_particles, uint64_t p_gene
 	if (mesh_light_sort_rd) {
 		mesh_light_sort_rd->unregister_external_light_owner(p_particles.get_id());
 	}
-	if (ParticlesDecalBridgeRD *decal_bridge = get_decal_bridge_rd()) {
+	if (ParticlesDecalBridgeRD *decal_bridge = peek_decal_bridge_rd()) {
 		decal_bridge->unregister_external_decal_owner(p_particles.get_id());
 	}
 	// Explicit withdrawal runs outside Registry service locks. Return renderer

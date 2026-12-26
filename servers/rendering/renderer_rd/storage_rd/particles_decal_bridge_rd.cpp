@@ -334,6 +334,19 @@ vec4 compose_atlas_rect(vec4 base_rect, vec4 subrect, bool has_subuv) {
 	return vec4(base_rect.xy + subrect.xy * base_rect.zw, base_rect.zw * subrect.zw);
 }
 
+float compute_candidate_fade(vec3 world_pos, float fade_begin, float fade_length) {
+	if (fade_begin > 0.0 && fade_length > 0.0) {
+		float dist = length(world_pos - params.cam_origin.xyz);
+		if (dist > fade_begin) {
+			if (dist >= fade_begin + fade_length) {
+				return 0.0;
+			}
+			return smoothstep(0.0, 1.0, 1.0 - (dist - fade_begin) / fade_length);
+		}
+	}
+	return 1.0;
+}
+
 bool is_candidate_visible(uint cbase) {
 	float fade_begin = uintBitsToFloat(staging.words[cbase + 28u]);
 	float fade_length = uintBitsToFloat(staging.words[cbase + 29u]);
@@ -342,10 +355,7 @@ bool is_candidate_visible(uint cbase) {
 				uintBitsToFloat(staging.words[cbase + 0u]),
 				uintBitsToFloat(staging.words[cbase + 1u]),
 				uintBitsToFloat(staging.words[cbase + 2u]));
-		float dist = length(world_pos - params.cam_origin.xyz);
-		if (dist >= fade_begin + fade_length) {
-			return false;
-		}
+		return compute_candidate_fade(world_pos, fade_begin, fade_length) > 0.0;
 	}
 	return true;
 }
@@ -377,26 +387,43 @@ void main() {
 
 	uvec4 my_key = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 	bool my_visible = false;
+	float my_fade = 0.0;
 	if (my_idx < N) {
 		uint cbase = 4u + my_idx * 32u;
-		my_visible = is_candidate_visible(cbase);
+		float my_fade_begin = uintBitsToFloat(staging.words[cbase + 28u]);
+		float my_fade_length = uintBitsToFloat(staging.words[cbase + 29u]);
+		if (my_fade_begin > 0.0 && my_fade_length > 0.0) {
+			vec3 my_world_pos = vec3(
+					uintBitsToFloat(staging.words[cbase + 0u]),
+					uintBitsToFloat(staging.words[cbase + 1u]),
+					uintBitsToFloat(staging.words[cbase + 2u]));
+			my_fade = compute_candidate_fade(my_world_pos, my_fade_begin, my_fade_length);
+		} else {
+			my_fade = 1.0;
+		}
+		my_visible = my_fade > 0.0;
 		if (my_visible) {
 			my_key = uvec4(staging.words[cbase + 23u], staging.words[cbase + 21u], staging.words[cbase + 20u], staging.words[cbase + 31u]);
 		}
 	}
 	uint my_owner = (my_key.w >> 8u) & 0xFFu;
+	uint my_wg_base = gl_WorkGroupID.x * 256u;
 	uint rank = 0u;
 	for (uint tile_base = 0u; tile_base < N; tile_base += 256u) {
-		uint load_idx = tile_base + tid;
-		if (load_idx < N) {
-			uint lbase = 4u + load_idx * 32u;
-			if (is_candidate_visible(lbase)) {
-				s_keys[tid] = uvec4(staging.words[lbase + 23u], staging.words[lbase + 21u], staging.words[lbase + 20u], staging.words[lbase + 31u]);
+		if (tile_base == my_wg_base) {
+			s_keys[tid] = my_key;
+		} else {
+			uint load_idx = tile_base + tid;
+			if (load_idx < N) {
+				uint lbase = 4u + load_idx * 32u;
+				if (is_candidate_visible(lbase)) {
+					s_keys[tid] = uvec4(staging.words[lbase + 23u], staging.words[lbase + 21u], staging.words[lbase + 20u], staging.words[lbase + 31u]);
+				} else {
+					s_keys[tid] = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+				}
 			} else {
 				s_keys[tid] = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 			}
-		} else {
-			s_keys[tid] = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 		}
 		barrier();
 
@@ -454,22 +481,12 @@ void main() {
 				uintBitsToFloat(staging.words[cbase + 25u]),
 				uintBitsToFloat(staging.words[cbase + 26u]),
 				uintBitsToFloat(staging.words[cbase + 27u]));
-		float fade_begin = uintBitsToFloat(staging.words[cbase + 28u]);
-		float fade_length = uintBitsToFloat(staging.words[cbase + 29u]);
-
-		float fade = 1.0;
-		if (fade_begin > 0.0 && fade_length > 0.0) {
-			float dist = length(world_pos - params.cam_origin.xyz);
-			if (dist > fade_begin) {
-				if (dist >= fade_begin + fade_length) {
-					fade = 0.0;
-				} else {
-					fade = smoothstep(0.0, 1.0, 1.0 - (dist - fade_begin) / fade_length);
-				}
-			}
-		}
-
+		float fade = my_fade;
 		if (fade <= 0.0) {
+			// Defense-in-depth: never leave the clear pass's -1.0 tail-break sentinel
+			// in a ranked slot; write 0.0 (continue sentinel) instead.
+			uint dbase = (base_decal + out_slot) * 60u;
+			decals_out.words[dbase + 16u] = floatBitsToUint(0.0);
 			return;
 		}
 

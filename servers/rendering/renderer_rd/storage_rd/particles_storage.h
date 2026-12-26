@@ -633,6 +633,7 @@ public:
 	const ParticlesMeshLightSortRD *get_mesh_light_sort_rd() const { return mesh_light_sort_rd; }
 	ParticlesDecalBridgeRD *get_decal_bridge_rd();
 	const ParticlesDecalBridgeRD *get_decal_bridge_rd() const;
+	ParticlesDecalBridgeRD *peek_decal_bridge_rd();
 	void reregister_fallback_external_slot_if_live(RID p_particles, const ExternalOutputOwner &p_owner);
 	ParticlesCollisionSceneRD *get_collision_scene_rd() { return collision_scene_rd; }
 	const ParticlesCollisionSceneRD *get_collision_scene_rd() const { return collision_scene_rd; }

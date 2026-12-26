@@ -510,7 +510,7 @@ SceneShaderForwardClustered::ShaderData::NativePipelineValueState SceneShaderFor
 	}
 
 	// The scene prepass does not guarantee a depth sample for an external packet.
-	const bool depth_pre_pass_enabled = p_depth_prepass && !p_pipeline_key.instance192;
+	const bool depth_pre_pass_enabled = p_depth_prepass && !p_pipeline_key.instance192 && !p_pipeline_key.indexed144;
 
 	RD::RenderPrimitive primitive_rd_table[RSE::PRIMITIVE_MAX] = {
 		RD::RENDER_PRIMITIVE_POINTS,
