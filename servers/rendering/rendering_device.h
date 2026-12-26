@@ -2322,7 +2322,7 @@ private:
 	size_t pipeline_cache_size = 0;
 	uint64_t pipeline_cache_dirty_pipelines = 0;
 	bool pipeline_cache_sync_saving = false;
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	bool pipeline_cache_ram_released = false;
 	std::atomic<bool> pipeline_cache_ever_released_ram{ false };
 #endif
@@ -2812,11 +2812,29 @@ public:
 	void compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline);
 	void compute_list_bind_uniform_set(ComputeListID p_list, RID p_uniform_set, uint32_t p_index);
 	void compute_list_set_push_constant(ComputeListID p_list, const void *p_data, uint32_t p_data_size);
+	struct ParticlesExternalGuardFusedBatchItem {
+		RID output_meta;
+		RID source_count;
+		RID source_gates[4];
+		RID proof;
+		RID scratch;
+		RID status;
+		RID commands;
+		uint32_t capacity = 0;
+		uint32_t sequence_low = 0;
+		uint32_t sequence_high = 0;
+		uint32_t surface_count = 0;
+		uint32_t flags = 0;
+	};
+
+	bool supports_particles_external_guard_fused_batch() const;
+	bool compute_list_dispatch_particles_external_guard_fused_batch(ComputeListID p_list, VectorView<ParticlesExternalGuardFusedBatchItem> p_items);
 	void compute_list_dispatch(ComputeListID p_list, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
 	void compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads);
 	void compute_list_dispatch_indirect(ComputeListID p_list, RID p_buffer, uint32_t p_offset);
 	void compute_list_add_barrier(ComputeListID p_list);
-	void _compute_list_add_intra_pass_barrier(ComputeListID p_list);
+	void compute_list_add_intra_pass_barrier(ComputeListID p_list, bool p_compute_only = false);
+	void _compute_list_add_intra_pass_barrier(ComputeListID p_list, bool p_compute_only = false);
 
 	void compute_list_end();
 

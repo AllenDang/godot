@@ -222,6 +222,12 @@ struct AndroidAdpfSession {
 		}
 		const int64_t active_target_ns = (target_ns > 0) ? target_ns : kMaxTargetDurationNs;
 		int64_t total_ns = MAX(valid_cpu_ns, valid_gpu_ns);
+		// When GPU load exceeds half the frame budget, include serial CPU-before-GPU
+		// critical-path latency (with up to 12.5% boost headroom above target) so
+		// PowerHAL keeps GPU OPP 1 step higher instead of hunting across the VSync cliff.
+		if (valid_gpu_ns > (active_target_ns / 2) && valid_cpu_ns > 0) {
+			total_ns = MAX(total_ns, MIN(valid_cpu_ns + valid_gpu_ns, active_target_ns + (active_target_ns / 8)));
+		}
 		// Whenever true wall-clock frame time overruns the target budget (beyond 6.25%
 		// VSync jitter tolerance), always report at least the true wall overrun so
 		// PowerHAL boosts instead of downclocking CPU/GPU during blocking waits.

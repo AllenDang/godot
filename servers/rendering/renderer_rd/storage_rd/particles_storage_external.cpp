@@ -3682,6 +3682,14 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 		RID validate_set;
 		RID finalize_set;
 		RID fused_set;
+		RID source_count_rid;
+		RID source_gate_rids[4];
+		RID output_meta_rid;
+		RID scratch_rid;
+		RID status_rid;
+		RID commands_rid;
+		RID proof_rid;
+		uint32_t fused_flags = 0;
 		bool need_validate = false;
 	};
 	static constexpr uint32_t INLINE_BATCH_CAPACITY = 128;
@@ -4051,6 +4059,33 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				continue;
 			}
 
+			uint32_t fused_flags = 0u;
+			switch (fused_mode) {
+				case Guard::INIT_FINALIZE_EMPTY:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
+					break;
+				case Guard::INIT_FINALIZE_NO_MOTION:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
+					break;
+				case Guard::INIT_FINALIZE_AUX:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+					break;
+				case Guard::INIT_FINALIZE_NO_MOTION_AUX:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED | RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+					break;
+				case Guard::INIT_FINALIZE_INSTANCE64:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
+					break;
+				case Guard::INIT_FINALIZE_INSTANCE64_AUX:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED | RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+					break;
+				case Guard::INIT_FINALIZE_INSTANCE64_EMPTY:
+					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
+					break;
+				default:
+					break;
+			}
+
 			BatchedGuardItem item;
 			item.input_index = idx;
 			item.owner = &owner;
@@ -4068,6 +4103,16 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			item.validate_set = validate_set;
 			item.finalize_set = finalize_set;
 			item.fused_set = fused_set;
+			item.source_count_rid = RID::from_uint64(in.source_count_rid);
+			for (uint32_t g = 0; g < 4; ++g) {
+				item.source_gate_rids[g] = RID::from_uint64(in.source_gate_rids[g]);
+			}
+			item.output_meta_rid = slot.storage->resources[ExternalOutputStorage::OUTPUT_META].rid;
+			item.scratch_rid = slot.storage->resources[ExternalOutputStorage::GUARD_SCRATCH].rid;
+			item.status_rid = slot.storage->resources[ExternalOutputStorage::GUARD_STATUS].rid;
+			item.commands_rid = slot.storage->resources[ExternalOutputStorage::PROTECTED_COMMANDS].rid;
+			item.proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
+			item.fused_flags = fused_flags;
 			item.need_validate = need_validate;
 			if (need_validate) {
 				any_need_validate = true;
@@ -4301,6 +4346,13 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				continue;
 			}
 
+			uint32_t fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144;
+			if (fused_mode == Guard::INIT_FINALIZE_EMPTY) {
+				fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
+			} else if (fused_mode == Guard::INIT_FINALIZE_NO_MOTION) {
+				fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
+			}
+
 			BatchedGuardItem item;
 			item.input_index = idx;
 			item.owner = &owner;
@@ -4318,6 +4370,16 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			item.validate_set = validate_set;
 			item.finalize_set = finalize_set;
 			item.fused_set = fused_set;
+			item.source_count_rid = RID::from_uint64(in.source_count_rid);
+			for (uint32_t g = 0; g < 4; ++g) {
+				item.source_gate_rids[g] = RID::from_uint64(in.source_gate_rids[g]);
+			}
+			item.output_meta_rid = slot.storage->resources[ExternalOutputStorage::OUTPUT_META].rid;
+			item.scratch_rid = slot.storage->resources[ExternalOutputStorage::GUARD_SCRATCH].rid;
+			item.status_rid = slot.storage->resources[ExternalOutputStorage::GUARD_STATUS].rid;
+			item.commands_rid = slot.storage->resources[ExternalOutputStorage::PROTECTED_COMMANDS].rid;
+			item.proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
+			item.fused_flags = fused_flags;
 			item.need_validate = need_validate;
 			if (need_validate) {
 				any_need_validate = true;
@@ -4333,118 +4395,182 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 	}
 
 	// Phase 2: Single compute_list executing all INSTANCE_192, INSTANCE_64, and INDEXED_144 guards:
-	//   Full mode:          Pass 1 (all INITs) -> 1 barrier -> Pass 2 (all VALIDATEs) -> 1 barrier -> Pass 3 (all FINALIZEs)
+	//   BDA fused batch:    1 single compute dispatch for all fused items (0 per-item binds/push-constants/barriers!)
 	//   Trusted Tier 2:     Single fused Pass (all INIT_FINALIZEs, 0 barriers, half the dispatches!)
+	//   Full mode:          Pass 1 (all INITs) -> 1 intra-pass barrier -> Pass 2 (all VALIDATEs) -> 1 intra-pass barrier -> Pass 3 (all FINALIZEs)
 	if (gpu_item_count > 0) {
+		static_assert(ExternalOutputConfig::MAX_FLATTENED_SURFACES == 2048u, "BDA fused guard shader assumes EXTERNAL_MAX_SURFACES == 2048u");
+
 		const RD::ComputeListID cl = rd->compute_list_begin();
 		if (cl == RD::INVALID_ID) {
 			for (uint32_t k = 0; k < gpu_item_count; ++k) {
 				set_item_result(get_gpu_item(k).input_index, ERR_CANT_CREATE);
 			}
 		} else {
-			struct GuardPushConstant32 {
-				uint32_t capacity = 0;
-				uint32_t sequence_low = 0;
-				uint32_t sequence_high = 0;
-				uint32_t surface_count = 0;
-				uint32_t base = 0;
-				uint32_t count = 0;
-				uint32_t reserved0 = 0;
-				uint32_t reserved1 = 0;
-			};
-			static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuard::PushConstant));
-			static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuardIndexed144::PushConstant));
-
-			if (!any_need_validate && all_fused_ready) {
-				// Fused single pass: INIT + FINALIZE in one 1-thread invocation per output (0 barriers).
-				RID bound_pipe;
+			bool dispatched_bda_fused_batch = false;
+			if (!any_need_validate && rd->supports_particles_external_guard_fused_batch()) {
+				RD::ParticlesExternalGuardFusedBatchItem inline_batch_items[INLINE_BATCH_CAPACITY];
+				LocalVector<RD::ParticlesExternalGuardFusedBatchItem> overflow_batch_items;
+				RD::ParticlesExternalGuardFusedBatchItem *batch_items = inline_batch_items;
+				if (gpu_item_count > INLINE_BATCH_CAPACITY) {
+					overflow_batch_items.resize(gpu_item_count);
+					batch_items = overflow_batch_items.ptr();
+				}
 				for (uint32_t k = 0; k < gpu_item_count; ++k) {
 					const BatchedGuardItem &item = get_gpu_item(k);
-					GuardPushConstant32 stage_pc;
-					stage_pc.capacity = item.capacity;
-					stage_pc.sequence_low = uint32_t(item.next_present_seq);
-					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
-					stage_pc.surface_count = item.surface_count;
-					if (item.fused_pipe != bound_pipe) {
-						rd->compute_list_bind_compute_pipeline(cl, item.fused_pipe);
-						bound_pipe = item.fused_pipe;
+					RD::ParticlesExternalGuardFusedBatchItem &dst = batch_items[k];
+					dst.output_meta = item.output_meta_rid;
+					dst.source_count = item.source_count_rid;
+					for (uint32_t g = 0; g < 4; ++g) {
+						dst.source_gates[g] = item.source_gate_rids[g];
 					}
-					rd->compute_list_bind_uniform_set(cl, item.fused_set, 0);
-					rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
-					rd->compute_list_dispatch(cl, 1, 1, 1);
+					dst.proof = item.proof_rid;
+					dst.scratch = item.scratch_rid;
+					dst.status = item.status_rid;
+					dst.commands = item.commands_rid;
+					dst.capacity = item.capacity;
+					dst.sequence_low = uint32_t(item.next_present_seq);
+					dst.sequence_high = uint32_t(item.next_present_seq >> 32);
+					dst.surface_count = item.surface_count;
+					dst.flags = item.fused_flags;
 				}
-			} else {
-				// Pass 1: All INITs (0 barriers between independent outputs).
-				RID bound_pipe;
-				for (uint32_t k = 0; k < gpu_item_count; ++k) {
-					const BatchedGuardItem &item = get_gpu_item(k);
-					GuardPushConstant32 stage_pc;
-					stage_pc.capacity = item.capacity;
-					stage_pc.sequence_low = uint32_t(item.next_present_seq);
-					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
-					stage_pc.surface_count = item.surface_count;
-					if (item.init_pipe != bound_pipe) {
-						rd->compute_list_bind_compute_pipeline(cl, item.init_pipe);
-						bound_pipe = item.init_pipe;
-					}
-					rd->compute_list_bind_uniform_set(cl, item.init_set, 0);
-					rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
-					rd->compute_list_dispatch(cl, 1, 1, 1);
-				}
-				rd->compute_list_add_barrier(cl);
+				dispatched_bda_fused_batch = rd->compute_list_dispatch_particles_external_guard_fused_batch(cl, VectorView<RD::ParticlesExternalGuardFusedBatchItem>(batch_items, gpu_item_count));
+			}
 
-				// Pass 2: All VALIDATEs required by this batch (skipped completely when every item has need_validate == false,
-				// e.g. single-mesh TRUSTED_TIER2 batches; multi-mesh INSTANCE_192 items always need VALIDATE for mesh_first/mesh_count).
-				if (any_need_validate) {
-					bool any_validated = false;
+			if (!dispatched_bda_fused_batch) {
+				// Group items by pipeline RID (stable insertion sort) so INSTANCE_192 / INSTANCE_64 / INDEXED_144
+				// do not thrash compute pipeline binds across consecutive items.
+				uint32_t inline_order[INLINE_BATCH_CAPACITY];
+				LocalVector<uint32_t> overflow_order;
+				uint32_t *order = inline_order;
+				if (gpu_item_count > INLINE_BATCH_CAPACITY) {
+					overflow_order.resize(gpu_item_count);
+					order = overflow_order.ptr();
+				}
+				const bool use_fused = (!any_need_validate && all_fused_ready);
+				for (uint32_t k = 0; k < gpu_item_count; ++k) {
+					order[k] = k;
+				}
+				for (uint32_t k = 1; k < gpu_item_count; ++k) {
+					const uint32_t cur_idx = order[k];
+					const uint64_t cur_pipe = use_fused ? get_gpu_item(cur_idx).fused_pipe.get_id() : get_gpu_item(cur_idx).init_pipe.get_id();
+					uint32_t j = k;
+					while (j > 0) {
+						const uint32_t prev_idx = order[j - 1];
+						const uint64_t prev_pipe = use_fused ? get_gpu_item(prev_idx).fused_pipe.get_id() : get_gpu_item(prev_idx).init_pipe.get_id();
+						if (prev_pipe <= cur_pipe) {
+							break;
+						}
+						order[j] = prev_idx;
+						--j;
+					}
+					order[j] = cur_idx;
+				}
+
+				struct GuardPushConstant32 {
+					uint32_t capacity = 0;
+					uint32_t sequence_low = 0;
+					uint32_t sequence_high = 0;
+					uint32_t surface_count = 0;
+					uint32_t base = 0;
+					uint32_t count = 0;
+					uint32_t reserved0 = 0;
+					uint32_t reserved1 = 0;
+				};
+				static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuard::PushConstant));
+				static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuardIndexed144::PushConstant));
+
+				if (use_fused) {
+					// Fused single pass: INIT + FINALIZE in one 1-thread invocation per output (0 barriers).
+					RID bound_pipe;
+					for (uint32_t k = 0; k < gpu_item_count; ++k) {
+						const BatchedGuardItem &item = get_gpu_item(order[k]);
+						GuardPushConstant32 stage_pc;
+						stage_pc.capacity = item.capacity;
+						stage_pc.sequence_low = uint32_t(item.next_present_seq);
+						stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+						stage_pc.surface_count = item.surface_count;
+						if (item.fused_pipe != bound_pipe) {
+							rd->compute_list_bind_compute_pipeline(cl, item.fused_pipe);
+							bound_pipe = item.fused_pipe;
+						}
+						rd->compute_list_bind_uniform_set(cl, item.fused_set, 0);
+						rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
+						rd->compute_list_dispatch(cl, 1, 1, 1);
+					}
+				} else {
+					// Pass 1: All INITs (0 barriers between independent outputs).
+					RID bound_pipe;
+					for (uint32_t k = 0; k < gpu_item_count; ++k) {
+						const BatchedGuardItem &item = get_gpu_item(order[k]);
+						GuardPushConstant32 stage_pc;
+						stage_pc.capacity = item.capacity;
+						stage_pc.sequence_low = uint32_t(item.next_present_seq);
+						stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+						stage_pc.surface_count = item.surface_count;
+						if (item.init_pipe != bound_pipe) {
+							rd->compute_list_bind_compute_pipeline(cl, item.init_pipe);
+							bound_pipe = item.init_pipe;
+						}
+						rd->compute_list_bind_uniform_set(cl, item.init_set, 0);
+						rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
+						rd->compute_list_dispatch(cl, 1, 1, 1);
+					}
+					rd->compute_list_add_intra_pass_barrier(cl, true);
+
+					// Pass 2: All VALIDATEs required by this batch (skipped completely when every item has need_validate == false,
+					// e.g. single-mesh TRUSTED_TIER2 batches; multi-mesh INSTANCE_192 items always need VALIDATE for mesh_first/mesh_count).
+					if (any_need_validate) {
+						bool any_validated = false;
+						bound_pipe = RID();
+						for (uint32_t k = 0; k < gpu_item_count; ++k) {
+							const BatchedGuardItem &item = get_gpu_item(order[k]);
+							if (!item.need_validate || item.capacity == 0) {
+								continue;
+							}
+							any_validated = true;
+							if (item.validate_pipe != bound_pipe) {
+								rd->compute_list_bind_compute_pipeline(cl, item.validate_pipe);
+								bound_pipe = item.validate_pipe;
+							}
+							rd->compute_list_bind_uniform_set(cl, item.validate_set, 0);
+							const uint64_t chunk_capacity = MIN(uint64_t(max_groups_x) * 64ull, uint64_t(item.capacity));
+							for (uint32_t base = 0; base < item.capacity;) {
+								GuardPushConstant32 chunk;
+								chunk.capacity = item.capacity;
+								chunk.sequence_low = uint32_t(item.next_present_seq);
+								chunk.sequence_high = uint32_t(item.next_present_seq >> 32);
+								chunk.surface_count = item.surface_count;
+								chunk.base = base;
+								chunk.count = uint32_t(MIN(chunk_capacity, uint64_t(item.capacity - base)));
+								const uint32_t groups_x = (chunk.count + 63u) / 64u;
+								rd->compute_list_set_push_constant(cl, &chunk, sizeof(chunk));
+								rd->compute_list_dispatch(cl, groups_x, 1, 1);
+								base += chunk.count;
+							}
+						}
+						if (any_validated) {
+							rd->compute_list_add_intra_pass_barrier(cl, true);
+						}
+					}
+
+					// Pass 3: All FINALIZEs (0 barriers between independent outputs).
 					bound_pipe = RID();
 					for (uint32_t k = 0; k < gpu_item_count; ++k) {
-						const BatchedGuardItem &item = get_gpu_item(k);
-						if (!item.need_validate || item.capacity == 0) {
-							continue;
+						const BatchedGuardItem &item = get_gpu_item(order[k]);
+						GuardPushConstant32 stage_pc;
+						stage_pc.capacity = item.capacity;
+						stage_pc.sequence_low = uint32_t(item.next_present_seq);
+						stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+						stage_pc.surface_count = item.surface_count;
+						if (item.finalize_pipe != bound_pipe) {
+							rd->compute_list_bind_compute_pipeline(cl, item.finalize_pipe);
+							bound_pipe = item.finalize_pipe;
 						}
-						any_validated = true;
-						if (item.validate_pipe != bound_pipe) {
-							rd->compute_list_bind_compute_pipeline(cl, item.validate_pipe);
-							bound_pipe = item.validate_pipe;
-						}
-						rd->compute_list_bind_uniform_set(cl, item.validate_set, 0);
-						const uint64_t chunk_capacity = MIN(uint64_t(max_groups_x) * 64ull, uint64_t(item.capacity));
-						for (uint32_t base = 0; base < item.capacity;) {
-							GuardPushConstant32 chunk;
-							chunk.capacity = item.capacity;
-							chunk.sequence_low = uint32_t(item.next_present_seq);
-							chunk.sequence_high = uint32_t(item.next_present_seq >> 32);
-							chunk.surface_count = item.surface_count;
-							chunk.base = base;
-							chunk.count = uint32_t(MIN(chunk_capacity, uint64_t(item.capacity - base)));
-							const uint32_t groups_x = (chunk.count + 63u) / 64u;
-							rd->compute_list_set_push_constant(cl, &chunk, sizeof(chunk));
-							rd->compute_list_dispatch(cl, groups_x, 1, 1);
-							base += chunk.count;
-						}
+						rd->compute_list_bind_uniform_set(cl, item.finalize_set, 0);
+						rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
+						rd->compute_list_dispatch(cl, 1, 1, 1);
 					}
-					if (any_validated) {
-						rd->compute_list_add_barrier(cl);
-					}
-				}
-
-				// Pass 3: All FINALIZEs (0 barriers between independent outputs).
-				bound_pipe = RID();
-				for (uint32_t k = 0; k < gpu_item_count; ++k) {
-					const BatchedGuardItem &item = get_gpu_item(k);
-					GuardPushConstant32 stage_pc;
-					stage_pc.capacity = item.capacity;
-					stage_pc.sequence_low = uint32_t(item.next_present_seq);
-					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
-					stage_pc.surface_count = item.surface_count;
-					if (item.finalize_pipe != bound_pipe) {
-						rd->compute_list_bind_compute_pipeline(cl, item.finalize_pipe);
-						bound_pipe = item.finalize_pipe;
-					}
-					rd->compute_list_bind_uniform_set(cl, item.finalize_set, 0);
-					rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
-					rd->compute_list_dispatch(cl, 1, 1, 1);
 				}
 			}
 			rd->compute_list_end();

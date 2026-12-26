@@ -306,15 +306,21 @@ public:
 		// stable-root custody and RT return; this method grants none.
 		RID create_native_pipeline_checked(PipelineKey, const NativePipelineValuePlan &, const RendererRD::NativePipelineFactorySink &, Error &r_factory_error);
 		// Shared by all external color-pass preparation, including probes.
-		// Fog-mask variants force disabled blending in the original builder.
+		// Fog-mask variants force disabled blending in the original builder;
+		// separate-translucency variants target the transparent after-DOF pass.
 		static bool external_color_version_supported(ShaderVersion p_version, bool p_transparent) {
 			switch (p_version) {
 				case SHADER_VERSION_COLOR_PASS:
 				case SHADER_VERSION_LIGHTMAP_COLOR_PASS:
+				case SHADER_VERSION_REACTIVE:
+				case SHADER_VERSION_REACTIVE_LIGHTMAP:
 					return true;
 				case SHADER_VERSION_COLOR_FOG_MASK:
 				case SHADER_VERSION_LIGHTMAP_FOG_MASK:
 					return !p_transparent;
+				case SHADER_VERSION_SEPARATE_TRANSLUCENCY:
+				case SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP:
+					return p_transparent;
 				default:
 					return false;
 			}
