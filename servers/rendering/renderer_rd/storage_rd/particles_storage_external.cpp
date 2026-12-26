@@ -4895,11 +4895,14 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 	struct PendingInternalUpload {
 		RID dst_buffer;
 		uint32_t byte_size = 0;
-		const uint8_t *direct_src = nullptr; // non-null for slot.guard_proof_payload
-		uint32_t status_word_offset = UINT32_MAX; // offset into pending_status_words if direct_src == nullptr
+		const uint8_t *direct_src = nullptr; // non-null for direct read-only source
+		uint32_t status_word_offset = UINT32_MAX; // offset into pending_status_words if direct_src == nullptr and staged_byte_offset == UINT32_MAX
+		uint8_t *commit_dst = nullptr; // non-null for staged GEOMETRY_PROOF committed to slot only after Phase 2 upload succeeds
+		uint32_t staged_byte_offset = UINT32_MAX; // byte offset into pending_proof_bytes
 	};
 	LocalVector<PendingInternalUpload> pending_internal_uploads;
 	LocalVector<uint32_t> pending_status_words;
+	LocalVector<uint8_t> pending_proof_bytes;
 
 	Error first_error = OK;
 	auto set_item_result = [&](uint32_t p_idx, Error p_err, uint32_t p_slot_index = UINT32_MAX, uint64_t p_lease_serial = 0, uint64_t p_present_seq = 0) {
@@ -5302,8 +5305,10 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 					set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
 					continue;
 				}
-				memcpy(slot.guard_proof_payload, &proof, sizeof(proof));
-				pending_internal_uploads.push_back({ proof_rid, uint32_t(sizeof(proof)), slot.guard_proof_payload, UINT32_MAX });
+				const uint32_t proof_off = pending_proof_bytes.size();
+				pending_proof_bytes.resize(proof_off + uint32_t(sizeof(proof)));
+				memcpy(pending_proof_bytes.ptr() + proof_off, &proof, sizeof(proof));
+				pending_internal_uploads.push_back({ proof_rid, uint32_t(sizeof(proof)), nullptr, UINT32_MAX, slot.guard_proof_payload, proof_off });
 			}
 			if (has_host_affine) {
 				slot.current_host = fast_refresh_decode_transform(in.current_host_affine);
@@ -5634,8 +5639,10 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 					set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
 					continue;
 				}
-				memcpy(slot.guard_proof_payload, &proof, sizeof(proof));
-				pending_internal_uploads.push_back({ proof_rid, uint32_t(sizeof(proof)), slot.guard_proof_payload, UINT32_MAX });
+				const uint32_t proof_off = pending_proof_bytes.size();
+				pending_proof_bytes.resize(proof_off + uint32_t(sizeof(proof)));
+				memcpy(pending_proof_bytes.ptr() + proof_off, &proof, sizeof(proof));
+				pending_internal_uploads.push_back({ proof_rid, uint32_t(sizeof(proof)), nullptr, UINT32_MAX, slot.guard_proof_payload, proof_off });
 			}
 			if (has_host_affine) {
 				slot.current_host = fast_refresh_decode_transform(in.current_host_affine);
@@ -5758,7 +5765,9 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 		c.dst_buffer = u.dst_buffer;
 		c.dst_offset = 0;
 		c.byte_size = u.byte_size;
-		c.src_data = u.direct_src ? u.direct_src : reinterpret_cast<const uint8_t *>(&pending_status_words[u.status_word_offset]);
+		c.src_data = (u.staged_byte_offset != UINT32_MAX)
+				? (pending_proof_bytes.ptr() + u.staged_byte_offset)
+				: (u.direct_src ? u.direct_src : reinterpret_cast<const uint8_t *>(&pending_status_words[u.status_word_offset]));
 		tls_upload_copies.push_back(c);
 	}
 	for (uint32_t i = 0; i < p_input->upload_slice_count; ++i) {
@@ -5788,6 +5797,12 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 		const Error upd_err = rd->buffer_update_batch_fast_refresh(VectorView<RD::FastRefreshUploadCopy>(tls_upload_copies.ptr(), tls_upload_copies.size()));
 		if (upd_err != OK) {
 			return fail_prepared_items(upd_err);
+		}
+		for (uint32_t i = 0; i < pending_internal_uploads.size(); ++i) {
+			const PendingInternalUpload &u = pending_internal_uploads[i];
+			if (u.commit_dst && u.staged_byte_offset != UINT32_MAX) {
+				memcpy(u.commit_dst, pending_proof_bytes.ptr() + u.staged_byte_offset, u.byte_size);
+			}
 		}
 	}
 
