@@ -161,6 +161,8 @@ class ExternalOutputOwner {
 		AABB scene_cull_local, scene_cull_world;
 		bool scene_cull_bound = false;
 		bool fast_refresh_active = false;
+		uint32_t last_fast_refresh_begin_batch_gen = 0;
+		uint32_t last_fast_refresh_end_batch_gen = 0;
 		RID fast_refresh_guard_sets[2][GUARD_MODE_CAPACITY];
 		uint64_t fast_refresh_source_count_rid[2] = {};
 		uint64_t fast_refresh_source_gate_rids[2][4] = {};

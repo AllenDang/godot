@@ -88,7 +88,9 @@ struct AngeProductionWaveHandleV1;
 struct AngeProductionWaveCompileInputV1;
 struct AngeProductionWaveCompileResultV1;
 struct AngeProductionWaveExecuteInputV1;
+struct AngeProductionWaveExecuteBatchInputV1;
 struct AngeProductionWaveExecuteResultV1;
+struct AngeProductionWavePollStatusBatchInputV1;
 struct AngeProductionWavePollStatusResultV1;
 #ifdef TESTS_ENABLED
 namespace TestDeviceExitEntry {
@@ -133,6 +135,8 @@ struct NativeSourceIssueView;
 struct PersistentSetKey;
 struct PersistentSetEntry;
 struct ProductionBatchPrepCache;
+struct CompiledProductionWave;
+struct ProductionWaveCloseDeferred;
 // Core physical call-frame identity only. Its serial is issued by the actual
 // protected RT entry and expires on return; no Runtime/source authority.
 using ProductionPhysicalContextRef = GDExtensionProductionPhysicalContextRefV1;
@@ -1109,6 +1113,7 @@ private:
 		bool live = false;
 		uint32_t refs = 0;
 		Sequence sessions;
+		LocalVector<uint64_t> pending_wave_buffers_to_dispose;
 	};
 	struct DeviceRef {
 		uint64_t serial = 0;
@@ -1308,7 +1313,10 @@ private:
 	void production_persistent_set_unindex_external_rids_locked(ProductionAttachment &, PersistentSetEntry &);
 	void production_persistent_sets_evict_lru_locked(ProductionAttachment &);
 	bool production_attachment_is_closing_locked(const ProductionAttachment &, const RenderingDevice *) const;
-	void production_waves_close_attachment_locked(ProductionAttachment &, RenderingDevice *);
+	void production_waves_close_attachment_locked(ProductionAttachment &, ProductionWaveCloseDeferred &);
+	void production_waves_flush_deferred_unlocked(ProductionWaveCloseDeferred &);
+	void production_waves_drain_pending_buffers_rt(RenderingDevice &);
+	bool production_wave_revalidate_physical_locked(ProductionAttachment &, RenderingDevice &, CompiledProductionWave &);
 	void production_persistent_sets_evict_for_dependency_rt(RenderingDevice *, QualificationPhysicalReturn *);
 	void production_persistent_sets_reap_and_retire_rt(RenderingDevice *, bool p_unlock_rd_around_free, bool p_advance_idle_ttl = true);
 	GDExtensionDeviceSessionResultV1 production_set_create_try_fast_locked(ProductionRequest &, uint32_t, uint32_t, uint32_t, const GDExtensionProductionSetBindingV1 *, uint32_t, bool &r_handled, uint32_t *r_miss_kind = nullptr, ProductionBatchPrepCache *p_batch_cache = nullptr);
@@ -1486,7 +1494,9 @@ public:
 	GDExtensionDeviceSessionResultV1 production_prepare_batch_v1(const AngeProductionPrepareBatchInputV1 *p_input, AngeProductionPrepareBatchResultV1 *r_result);
 	GDExtensionDeviceSessionResultV1 production_wave_compile_v1(const AngeProductionWaveCompileInputV1 *p_input, AngeProductionWaveCompileResultV1 *r_result);
 	GDExtensionDeviceSessionResultV1 production_wave_execute_v1(const AngeProductionWaveExecuteInputV1 *p_input, AngeProductionWaveExecuteResultV1 *r_result);
+	GDExtensionDeviceSessionResultV1 production_wave_execute_batch_v1(const AngeProductionWaveExecuteBatchInputV1 *p_input, AngeProductionWaveExecuteResultV1 *r_results);
 	GDExtensionDeviceSessionResultV1 production_wave_poll_status_v1(const AngeProductionWaveHandleV1 &p_wave, AngeProductionWavePollStatusResultV1 *r_result);
+	GDExtensionDeviceSessionResultV1 production_wave_poll_status_batch_v1(const AngeProductionWavePollStatusBatchInputV1 *p_input, AngeProductionWavePollStatusResultV1 *r_results);
 	GDExtensionDeviceSessionResultV1 production_wave_destroy_v1(const AngeProductionWaveHandleV1 &p_wave);
 	bool production_persistent_sets_evict_for_external_rids_rt(RenderingDevice *, const RID *, uint32_t);
 	GDExtensionDeviceSessionResultV1 production_read_revision(ProductionPhysicalContextRef, GDExtensionProductionRequestRefV1, uint64_t *);

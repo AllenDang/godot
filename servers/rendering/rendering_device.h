@@ -424,19 +424,95 @@ private:
 	};
 	struct ProductionOutputFastRefreshScope {
 		static constexpr uint32_t INLINE_CAPACITY = 128;
+		static constexpr uint32_t INDEX_THRESHOLD = 4;
+		struct HashSlot {
+			uint32_t gen = 0;
+			uint32_t entry_index = 0;
+		};
 		ProductionOutputFastRefreshEntry inline_entries[INLINE_CAPACITY];
 		LocalVector<ProductionOutputFastRefreshEntry> overflow_entries;
+		LocalVector<HashSlot> perm_table;
+		LocalVector<HashSlot> owner_table;
+		uint32_t table_mask = 0;
+		uint32_t index_gen = 0;
 		uint32_t count = 0;
 		bool active = false;
+		bool index_built = false;
 		// BUG-85B: Narrow RT-only flag authorizing live !use_closed auxiliary
 		// qualification resources inside a non-cleanup frozen record callback
-		// while production_recording_request == nullptr. Placed in trailing
-		// padding to preserve exact RenderingDevice layout.
+		// while production_recording_request == nullptr.
 		bool aux_pre_append_active = false;
+
+		static _FORCE_INLINE_ uint64_t _mix64(uint64_t p_x) {
+			p_x ^= p_x >> 30;
+			p_x *= 0xbf58476d1ce4e5b9ull;
+			p_x ^= p_x >> 27;
+			p_x *= 0x94d049bb133111ebull;
+			p_x ^= p_x >> 31;
+			return p_x;
+		}
+		static _FORCE_INLINE_ uint32_t _hash_permission(const GDExtensionDeviceExit::ProductionRequest *p_request, uint64_t p_request_serial, uint64_t p_pin_serial, uint64_t p_owned_group) {
+			uint64_t h = _mix64(p_pin_serial ^ 0x9e3779b97f4a7c15ull);
+			h ^= _mix64(p_owned_group + 0x517cc1b727220a95ull);
+			h ^= _mix64(p_request_serial + (uint64_t(reinterpret_cast<uintptr_t>(p_request)) >> 3));
+			return uint32_t(h ^ (h >> 32));
+		}
+		static _FORCE_INLINE_ uint32_t _hash_owner_slot(const ::RendererRD::ExternalOutputOwner *p_owner, uint32_t p_slot_index) {
+			uint64_t h = _mix64(uint64_t(reinterpret_cast<uintptr_t>(p_owner)) ^ (uint64_t(p_slot_index) * 0x9e3779b97f4a7c15ull));
+			return uint32_t(h ^ (h >> 32));
+		}
+		void _insert_perm_index(const ProductionOutputFastRefreshEntry &p_entry, uint32_t p_idx) {
+			uint32_t slot = _hash_permission(p_entry.request, p_entry.request_serial, p_entry.pin_serial, p_entry.owned_group) & table_mask;
+			while (perm_table[slot].gen == index_gen) {
+				slot = (slot + 1u) & table_mask;
+			}
+			perm_table[slot].gen = index_gen;
+			perm_table[slot].entry_index = p_idx;
+		}
+		void _insert_owner_index(const ProductionOutputFastRefreshEntry &p_entry, uint32_t p_idx) {
+			uint32_t slot = _hash_owner_slot(p_entry.owner, p_entry.slot_index) & table_mask;
+			while (owner_table[slot].gen == index_gen) {
+				slot = (slot + 1u) & table_mask;
+			}
+			owner_table[slot].gen = index_gen;
+			owner_table[slot].entry_index = p_idx;
+		}
+		void _rebuild_indices() {
+			uint32_t cap = perm_table.size();
+			uint32_t needed = 64u;
+			while (needed < count * 2u + 16u) {
+				needed <<= 1u;
+			}
+			if (cap < needed) {
+				perm_table.resize(needed);
+				owner_table.resize(needed);
+				for (uint32_t i = cap; i < needed; ++i) {
+					perm_table[i] = HashSlot();
+					owner_table[i] = HashSlot();
+				}
+				cap = needed;
+			}
+			table_mask = cap - 1u;
+			++index_gen;
+			if (unlikely(index_gen == 0u)) {
+				for (uint32_t i = 0; i < cap; ++i) {
+					perm_table[i].gen = 0u;
+					owner_table[i].gen = 0u;
+				}
+				index_gen = 1u;
+			}
+			for (uint32_t i = 0; i < count; ++i) {
+				const ProductionOutputFastRefreshEntry &e = entry_at(i);
+				_insert_perm_index(e, i);
+				_insert_owner_index(e, i);
+			}
+			index_built = true;
+		}
 
 		void clear() {
 			count = 0;
 			active = false;
+			index_built = false;
 			if (!overflow_entries.is_empty()) {
 				overflow_entries.clear();
 			}
@@ -447,17 +523,50 @@ private:
 			if (!overflow_entries.is_empty()) {
 				overflow_entries.clear();
 			}
+			index_built = false;
 			active = true;
 		}
 		void push(const ProductionOutputFastRefreshEntry &p_entry) {
-			for (uint32_t i = 0; i < count; ++i) {
-				ProductionOutputFastRefreshEntry &existing = entry_at(i);
+			if (!index_built) {
+				for (uint32_t i = 0; i < count; ++i) {
+					ProductionOutputFastRefreshEntry &existing = entry_at(i);
+					if (existing.owner == p_entry.owner && existing.slot_index == p_entry.slot_index) {
+						existing = p_entry;
+						active = true;
+						return;
+					}
+				}
+				if (count < INLINE_CAPACITY) {
+					inline_entries[count++] = p_entry;
+				} else {
+					overflow_entries.push_back(p_entry);
+					++count;
+				}
+				active = true;
+				if (count > INDEX_THRESHOLD) {
+					_rebuild_indices();
+				}
+				return;
+			}
+			uint32_t oslot = _hash_owner_slot(p_entry.owner, p_entry.slot_index) & table_mask;
+			while (owner_table[oslot].gen == index_gen) {
+				const uint32_t idx = owner_table[oslot].entry_index;
+				ProductionOutputFastRefreshEntry &existing = entry_at(idx);
 				if (existing.owner == p_entry.owner && existing.slot_index == p_entry.slot_index) {
+					const bool perm_changed = (existing.request != p_entry.request ||
+							existing.request_serial != p_entry.request_serial ||
+							existing.pin_serial != p_entry.pin_serial ||
+							existing.owned_group != p_entry.owned_group);
 					existing = p_entry;
+					if (perm_changed) {
+						_rebuild_indices();
+					}
 					active = true;
 					return;
 				}
+				oslot = (oslot + 1u) & table_mask;
 			}
+			const uint32_t new_idx = count;
 			if (count < INLINE_CAPACITY) {
 				inline_entries[count++] = p_entry;
 			} else {
@@ -465,6 +574,65 @@ private:
 				++count;
 			}
 			active = true;
+			if (count * 2u >= table_mask + 1u) {
+				_rebuild_indices();
+			} else {
+				owner_table[oslot].gen = index_gen;
+				owner_table[oslot].entry_index = new_idx;
+				_insert_perm_index(p_entry, new_idx);
+			}
+		}
+		bool matches_permission(const GDExtensionDeviceExit::ProductionRequest *p_request, uint64_t p_request_serial, uint64_t p_pin_serial, uint64_t p_owned_group) const {
+			if (!active || count == 0u) {
+				return false;
+			}
+			if (!index_built) {
+				for (uint32_t i = 0; i < count; ++i) {
+					const ProductionOutputFastRefreshEntry &entry = entry_at(i);
+					if (p_request == entry.request &&
+							p_request_serial == entry.request_serial &&
+							p_pin_serial == entry.pin_serial &&
+							p_owned_group == entry.owned_group) {
+						return true;
+					}
+				}
+				return false;
+			}
+			uint32_t slot = _hash_permission(p_request, p_request_serial, p_pin_serial, p_owned_group) & table_mask;
+			while (perm_table[slot].gen == index_gen) {
+				const ProductionOutputFastRefreshEntry &entry = entry_at(perm_table[slot].entry_index);
+				if (p_request == entry.request &&
+						p_request_serial == entry.request_serial &&
+						p_pin_serial == entry.pin_serial &&
+						p_owned_group == entry.owned_group) {
+					return true;
+				}
+				slot = (slot + 1u) & table_mask;
+			}
+			return false;
+		}
+		bool contains_owner(const ::RendererRD::ExternalOutputOwner *p_owner, uint32_t p_slot_index) const {
+			if (!active || count == 0u || !p_owner) {
+				return false;
+			}
+			if (!index_built) {
+				for (uint32_t i = 0; i < count; ++i) {
+					const ProductionOutputFastRefreshEntry &entry = entry_at(i);
+					if (entry.owner == p_owner && entry.slot_index == p_slot_index) {
+						return true;
+					}
+				}
+				return false;
+			}
+			uint32_t slot = _hash_owner_slot(p_owner, p_slot_index) & table_mask;
+			while (owner_table[slot].gen == index_gen) {
+				const ProductionOutputFastRefreshEntry &entry = entry_at(owner_table[slot].entry_index);
+				if (entry.owner == p_owner && entry.slot_index == p_slot_index) {
+					return true;
+				}
+				slot = (slot + 1u) & table_mask;
+			}
+			return false;
 		}
 		const ProductionOutputFastRefreshEntry &entry_at(uint32_t p_index) const {
 			return p_index < INLINE_CAPACITY ? inline_entries[p_index] : overflow_entries[p_index - INLINE_CAPACITY];
@@ -496,6 +664,11 @@ private:
 				overflow_entries.resize(count - INLINE_CAPACITY);
 			}
 			active = (count > 0);
+			if (count <= INDEX_THRESHOLD) {
+				index_built = false;
+			} else if (index_built) {
+				_rebuild_indices();
+			}
 		}
 	} production_output_fast_refresh;
 	bool _production_output_fast_refresh_buffer_permitted(RID p_rid) const;
@@ -2826,6 +2999,28 @@ public:
 		uint32_t surface_count = 0;
 		uint32_t flags = 0;
 	};
+
+	struct FastRefreshUploadCopy {
+		RID dst_buffer;
+		uint32_t dst_offset = 0;
+		uint32_t byte_size = 0;
+		const uint8_t *src_data = nullptr;
+	};
+	struct FastRefreshDispatchItem {
+		RID pipeline;
+		RID uniform_sets[2];
+		RID indirect_args;
+		uint32_t pass_index = 0;
+		uint32_t set_mask = 0;
+		uint32_t indirect_byte_offset = 0;
+		uint32_t groups_x = 0;
+		uint32_t groups_y = 0;
+		uint32_t groups_z = 0;
+		uint32_t push_bytes = 0;
+		uint8_t push_data[16] = {};
+	};
+	Error buffer_update_batch_fast_refresh(VectorView<FastRefreshUploadCopy> p_copies);
+	Error compute_list_dispatch_fast_refresh_batch(ComputeListID p_list, VectorView<FastRefreshDispatchItem> p_dispatches, uint32_t &r_emitted_dispatches);
 
 	bool supports_particles_external_guard_fused_batch() const;
 	bool compute_list_dispatch_particles_external_guard_fused_batch(ComputeListID p_list, VectorView<ParticlesExternalGuardFusedBatchItem> p_items);

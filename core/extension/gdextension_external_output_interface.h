@@ -114,6 +114,145 @@ enum {
 };
 
 enum {
+	ANGE_FAST_REFRESH_EXEC_FLAG_TRUSTED_TIER2 = 1u << 0,
+	ANGE_FAST_REFRESH_EXEC_FLAG_FUSE_EXPORT_AND_GUARD_CL = 1u << 1,
+};
+
+enum {
+	ANGE_FAST_REFRESH_ITEM_HAS_HOST_AFFINE = 1u << 0,
+	ANGE_FAST_REFRESH_ITEM_USE_VIEWPORT_RID = 1u << 1,
+};
+
+enum {
+	ANGE_FAST_REFRESH_DISPATCH_BIND_SET0 = 1u << 0,
+	ANGE_FAST_REFRESH_DISPATCH_BIND_SET1 = 1u << 1,
+};
+
+typedef struct AngeFastRefreshUploadSliceV1 {
+	uint64_t dst_buffer_rid; // offset 0
+	uint32_t dst_offset; // offset 8
+	uint32_t src_blob_offset; // offset 12
+	uint32_t byte_size; // offset 16
+	uint32_t item_index; // offset 20 (index into items[], or UINT32_MAX for unconditional)
+} AngeFastRefreshUploadSliceV1; // sizeof=24, align=8
+
+typedef struct AngeFastRefreshDispatchItemV1 {
+	uint64_t pipeline_rid; // offset 0
+	uint64_t uniform_set_rids[2]; // offset 8
+	uint64_t indirect_args_rid; // offset 24 (0 = direct dispatch, non-zero = indirect dispatch)
+	uint32_t item_index; // offset 32 (index into items[], or UINT32_MAX for unconditional)
+	uint32_t pass_index; // offset 36 (monotonically non-decreasing; barrier on transitions)
+	uint32_t set_mask_and_flags; // offset 40 (bit0=bind set0, bit1=bind set1)
+	uint32_t indirect_byte_offset; // offset 44
+	uint32_t groups_x; // offset 48
+	uint32_t groups_y; // offset 52
+	uint32_t groups_z; // offset 56
+	uint32_t push_bytes; // offset 60 (0..16, multiple of 4)
+	uint8_t push_data[16]; // offset 64
+} AngeFastRefreshDispatchItemV1; // sizeof=80, align=8
+
+typedef struct AngeFastRefreshExecuteItemV1 {
+	uint64_t particles_rid; // offset 0
+	uint64_t next_present_seq; // offset 8
+	uint64_t target_viewport_rid; // offset 16
+	uint64_t expected_slot_lease_serial; // offset 24 (0 = skip lease_serial check)
+	uint64_t source_count_rid; // offset 32
+	uint64_t source_gate_rids[4]; // offset 40
+	uint32_t expected_slot_index; // offset 72
+	uint32_t parity_bank; // offset 76 (0 or 1)
+	uint32_t item_flags; // offset 80 (ANGE_FAST_REFRESH_ITEM_*)
+	uint32_t source_count_word_offset; // offset 84 (UINT32_MAX = keep existing)
+	uint32_t source_gate_word_offsets[4]; // offset 88 (UINT32_MAX = keep existing)
+	float current_host_affine[12]; // offset 104
+	float previous_host_affine[12]; // offset 152
+} AngeFastRefreshExecuteItemV1; // sizeof=200, align=8
+
+typedef struct AngeFastRefreshExecuteItemResultV1 {
+	int32_t native_error; // offset 0 (0 = OK)
+	uint32_t slot_index; // offset 4
+	uint64_t lease_serial; // offset 8
+	uint64_t current_present_seq; // offset 16
+} AngeFastRefreshExecuteItemResultV1; // sizeof=24, align=8
+
+typedef struct AngeFastRefreshExecuteBatchInputV1 {
+	uint32_t abi_version; // offset 0 (must be 1)
+	uint32_t struct_size; // offset 4 (sizeof(AngeFastRefreshExecuteBatchInputV1))
+	uint32_t flags; // offset 8 (ANGE_FAST_REFRESH_EXEC_FLAG_*)
+	uint32_t item_count; // offset 12
+	const AngeFastRefreshExecuteItemV1 *items; // offset 16
+	const uint8_t *upload_blob; // offset 24
+	uint32_t upload_blob_bytes; // offset 32
+	uint32_t upload_slice_count; // offset 36
+	const AngeFastRefreshUploadSliceV1 *upload_slices; // offset 40
+	const AngeFastRefreshDispatchItemV1 *dispatches; // offset 48
+	uint32_t dispatch_count; // offset 56
+	uint32_t reserved; // offset 60 (must be 0)
+} AngeFastRefreshExecuteBatchInputV1; // sizeof=64, align=8
+
+static_assert(std::is_standard_layout_v<AngeFastRefreshUploadSliceV1> && std::is_trivially_copyable_v<AngeFastRefreshUploadSliceV1>);
+static_assert(sizeof(AngeFastRefreshUploadSliceV1) == 24 && alignof(AngeFastRefreshUploadSliceV1) == 8);
+static_assert(offsetof(AngeFastRefreshUploadSliceV1, dst_buffer_rid) == 0);
+static_assert(offsetof(AngeFastRefreshUploadSliceV1, dst_offset) == 8);
+static_assert(offsetof(AngeFastRefreshUploadSliceV1, src_blob_offset) == 12);
+static_assert(offsetof(AngeFastRefreshUploadSliceV1, byte_size) == 16);
+static_assert(offsetof(AngeFastRefreshUploadSliceV1, item_index) == 20);
+
+static_assert(std::is_standard_layout_v<AngeFastRefreshDispatchItemV1> && std::is_trivially_copyable_v<AngeFastRefreshDispatchItemV1>);
+static_assert(sizeof(AngeFastRefreshDispatchItemV1) == 80 && alignof(AngeFastRefreshDispatchItemV1) == 8);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, pipeline_rid) == 0);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, uniform_set_rids) == 8);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, indirect_args_rid) == 24);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, item_index) == 32);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, pass_index) == 36);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, set_mask_and_flags) == 40);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, indirect_byte_offset) == 44);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, groups_x) == 48);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, groups_y) == 52);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, groups_z) == 56);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, push_bytes) == 60);
+static_assert(offsetof(AngeFastRefreshDispatchItemV1, push_data) == 64);
+
+static_assert(std::is_standard_layout_v<AngeFastRefreshExecuteItemV1> && std::is_trivially_copyable_v<AngeFastRefreshExecuteItemV1>);
+static_assert(sizeof(AngeFastRefreshExecuteItemV1) == 200 && alignof(AngeFastRefreshExecuteItemV1) == 8);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, particles_rid) == 0);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, next_present_seq) == 8);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, target_viewport_rid) == 16);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, expected_slot_lease_serial) == 24);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, source_count_rid) == 32);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, source_gate_rids) == 40);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, expected_slot_index) == 72);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, parity_bank) == 76);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, item_flags) == 80);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, source_count_word_offset) == 84);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, source_gate_word_offsets) == 88);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, current_host_affine) == 104);
+static_assert(offsetof(AngeFastRefreshExecuteItemV1, previous_host_affine) == 152);
+
+static_assert(std::is_standard_layout_v<AngeFastRefreshExecuteItemResultV1> && std::is_trivially_copyable_v<AngeFastRefreshExecuteItemResultV1>);
+static_assert(sizeof(AngeFastRefreshExecuteItemResultV1) == 24 && alignof(AngeFastRefreshExecuteItemResultV1) == 8);
+static_assert(offsetof(AngeFastRefreshExecuteItemResultV1, native_error) == 0);
+static_assert(offsetof(AngeFastRefreshExecuteItemResultV1, slot_index) == 4);
+static_assert(offsetof(AngeFastRefreshExecuteItemResultV1, lease_serial) == 8);
+static_assert(offsetof(AngeFastRefreshExecuteItemResultV1, current_present_seq) == 16);
+
+static_assert(std::is_standard_layout_v<AngeFastRefreshExecuteBatchInputV1> && std::is_trivially_copyable_v<AngeFastRefreshExecuteBatchInputV1>);
+#if UINTPTR_MAX == UINT64_MAX
+static_assert(sizeof(AngeFastRefreshExecuteBatchInputV1) == 64 && alignof(AngeFastRefreshExecuteBatchInputV1) == 8);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, abi_version) == 0);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, struct_size) == 4);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, flags) == 8);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, item_count) == 12);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, items) == 16);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, upload_blob) == 24);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, upload_blob_bytes) == 32);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, upload_slice_count) == 36);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, upload_slices) == 40);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, dispatches) == 48);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, dispatch_count) == 56);
+static_assert(offsetof(AngeFastRefreshExecuteBatchInputV1, reserved) == 60);
+#endif
+
+enum {
 	ANGE_RD_RELEASE_TRANSITION_FLUSH_PIPELINE_CACHE = 1u << 0,
 	ANGE_RD_RELEASE_TRANSITION_RELEASE_PIPELINE_CACHE_RAM = 1u << 1,
 	ANGE_RD_RELEASE_TRANSITION_PURGE_COMPILER_HEAP = 1u << 2,
@@ -314,6 +453,7 @@ int32_t ange_external_output_release_fast_refresh_v1(uint64_t p_particles_rid, u
 int32_t ange_external_output_begin_fast_refresh_batch_v1(uint32_t p_count, const GDExtensionFastRefreshBeginInputV1 *p_inputs, GDExtensionFastRefreshTargetsV1 *p_out_targets);
 int32_t ange_external_output_begin_fast_refresh_batch_v2(uint32_t p_count, const GDExtensionFastRefreshBeginInputV2 *p_inputs, GDExtensionFastRefreshTargetsV1 *p_out_targets);
 int32_t ange_external_output_end_fast_refresh_batch_v1(uint32_t p_count, const GDExtensionFastRefreshEndInputV1 *p_inputs, uint32_t p_flags, int32_t *p_out_errors);
+int32_t ange_external_output_fast_refresh_execute_batch_v1(const AngeFastRefreshExecuteBatchInputV1 *p_input, AngeFastRefreshExecuteItemResultV1 *p_out_results);
 int32_t ange_external_output_query_viewport_depth_pair_v1(const GDExtensionViewportDepthPairQueryInputV1 *p_input, GDExtensionViewportDepthPairResultV1 *p_out_result);
 int32_t ange_external_output_query_viewport_depth_triple_v1(const GDExtensionViewportDepthTripleQueryInputV1 *p_input, GDExtensionViewportDepthTripleResultV1 *p_out_result);
 int32_t ange_external_output_warm_render_pipeline_v1(uint64_t p_material_rid, uint64_t p_mesh_rid, uint32_t p_surface_index, uint32_t p_profile, uint32_t p_pass_mask);

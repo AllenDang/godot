@@ -222,6 +222,20 @@ typedef struct AngeProductionWavePollStatusResultV1 {
 	uint32_t reserved; // offset 68
 } AngeProductionWavePollStatusResultV1; // sizeof=72, align=8
 
+typedef struct AngeProductionWaveExecuteBatchInputV1 {
+	GDExtensionDeviceExitAbi abi; // offset 0
+	uint32_t count; // offset 16
+	uint32_t flags; // offset 20 (must be 0)
+	const AngeProductionWaveExecuteInputV1 *inputs; // offset 24
+} AngeProductionWaveExecuteBatchInputV1; // sizeof=32, align=8
+
+typedef struct AngeProductionWavePollStatusBatchInputV1 {
+	GDExtensionDeviceExitAbi abi; // offset 0
+	uint32_t count; // offset 16
+	uint32_t flags; // offset 20 (must be 0)
+	const AngeProductionWaveHandleV1 *waves; // offset 24
+} AngeProductionWavePollStatusBatchInputV1; // sizeof=32, align=8
+
 // Standard-layout, trivial-copyability, sizeof, alignof, and offsetof lockstep assertions.
 static_assert(std::is_standard_layout_v<AngeWaveStatusHeaderV1> && std::is_trivially_copyable_v<AngeWaveStatusHeaderV1>);
 static_assert(sizeof(AngeWaveStatusHeaderV1) == 32 && alignof(AngeWaveStatusHeaderV1) == 8);
@@ -303,7 +317,25 @@ static_assert(offsetof(AngeProductionWavePollStatusResultV1, fault_or_accumulato
 static_assert(offsetof(AngeProductionWavePollStatusResultV1, ready) == 64);
 #endif
 
-// 4 Additive GDExtension Entrypoints (zero breaking changes to v1/v2).
+static_assert(std::is_standard_layout_v<AngeProductionWaveExecuteBatchInputV1> && std::is_trivially_copyable_v<AngeProductionWaveExecuteBatchInputV1>);
+#if UINTPTR_MAX == UINT64_MAX
+static_assert(sizeof(AngeProductionWaveExecuteBatchInputV1) == 32 && alignof(AngeProductionWaveExecuteBatchInputV1) == 8);
+static_assert(offsetof(AngeProductionWaveExecuteBatchInputV1, abi) == 0);
+static_assert(offsetof(AngeProductionWaveExecuteBatchInputV1, count) == 16);
+static_assert(offsetof(AngeProductionWaveExecuteBatchInputV1, flags) == 20);
+static_assert(offsetof(AngeProductionWaveExecuteBatchInputV1, inputs) == 24);
+#endif
+
+static_assert(std::is_standard_layout_v<AngeProductionWavePollStatusBatchInputV1> && std::is_trivially_copyable_v<AngeProductionWavePollStatusBatchInputV1>);
+#if UINTPTR_MAX == UINT64_MAX
+static_assert(sizeof(AngeProductionWavePollStatusBatchInputV1) == 32 && alignof(AngeProductionWavePollStatusBatchInputV1) == 8);
+static_assert(offsetof(AngeProductionWavePollStatusBatchInputV1, abi) == 0);
+static_assert(offsetof(AngeProductionWavePollStatusBatchInputV1, count) == 16);
+static_assert(offsetof(AngeProductionWavePollStatusBatchInputV1, flags) == 20);
+static_assert(offsetof(AngeProductionWavePollStatusBatchInputV1, waves) == 24);
+#endif
+
+// Additive GDExtension Entrypoints (zero breaking changes to v1/v2).
 using AngeProductionWaveCompileFnV1 = GDExtensionDeviceSessionResultV1 (*)(
 		const AngeProductionWaveCompileInputV1 *p_input,
 		AngeProductionWaveCompileResultV1 *r_result);
@@ -312,9 +344,17 @@ using AngeProductionWaveExecuteFnV1 = GDExtensionDeviceSessionResultV1 (*)(
 		const AngeProductionWaveExecuteInputV1 *p_input,
 		AngeProductionWaveExecuteResultV1 *r_result);
 
+using AngeProductionWaveExecuteBatchFnV1 = GDExtensionDeviceSessionResultV1 (*)(
+		const AngeProductionWaveExecuteBatchInputV1 *p_input,
+		AngeProductionWaveExecuteResultV1 *r_results);
+
 using AngeProductionWavePollStatusFnV1 = GDExtensionDeviceSessionResultV1 (*)(
 		AngeProductionWaveHandleV1 p_wave,
 		AngeProductionWavePollStatusResultV1 *r_result);
+
+using AngeProductionWavePollStatusBatchFnV1 = GDExtensionDeviceSessionResultV1 (*)(
+		const AngeProductionWavePollStatusBatchInputV1 *p_input,
+		AngeProductionWavePollStatusResultV1 *r_results);
 
 using AngeProductionWaveDestroyFnV1 = GDExtensionDeviceSessionResultV1 (*)(
 		AngeProductionWaveHandleV1 p_wave);
@@ -336,9 +376,17 @@ GDExtensionDeviceSessionResultV1 ange_production_wave_execute_v1(
 		const AngeProductionWaveExecuteInputV1 *p_input,
 		AngeProductionWaveExecuteResultV1 *r_result);
 
+GDExtensionDeviceSessionResultV1 ange_production_wave_execute_batch_v1(
+		const AngeProductionWaveExecuteBatchInputV1 *p_input,
+		AngeProductionWaveExecuteResultV1 *r_results);
+
 GDExtensionDeviceSessionResultV1 ange_production_wave_poll_status_v1(
 		AngeProductionWaveHandleV1 p_wave,
 		AngeProductionWavePollStatusResultV1 *r_result);
+
+GDExtensionDeviceSessionResultV1 ange_production_wave_poll_status_batch_v1(
+		const AngeProductionWavePollStatusBatchInputV1 *p_input,
+		AngeProductionWavePollStatusResultV1 *r_results);
 
 GDExtensionDeviceSessionResultV1 ange_production_wave_destroy_v1(
 		AngeProductionWaveHandleV1 p_wave);
