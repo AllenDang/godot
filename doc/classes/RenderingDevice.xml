@@ -133,6 +133,14 @@
 				Raises a Vulkan compute barrier in the specified [param compute_list].
 			</description>
 		</method>
+		<method name="compute_list_add_intra_pass_barrier">
+			<return type="void" />
+			<param index="0" name="compute_list" type="int" />
+			<param index="1" name="compute_only" type="bool" default="false" />
+			<description>
+				Raises an intra-pass compute memory barrier inside the specified [param compute_list] without splitting the render graph compute list. When [param compute_only] is [code]true[/code], indirect dispatch stages are excluded from the barrier.
+			</description>
+		</method>
 		<method name="compute_list_begin">
 			<return type="int" />
 			<description>
