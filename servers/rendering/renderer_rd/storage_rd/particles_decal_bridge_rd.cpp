@@ -1092,6 +1092,10 @@ Error ParticlesDecalBridgeRD::_ensure_decal_gpu_bridge(RenderingDevice *p_rd) {
 		return OK;
 	}
 	if (decal_gpu_bridge_rd != nullptr && decal_gpu_bridge_rd != p_rd) {
+		pending_evicted_decal_uniform_sets.clear();
+		decal_uniform_set_tick = 0;
+		decal_uniform_set_pin_tick = 0;
+		decal_uniform_set_epoch = 0;
 		for (uint32_t i = 0; i < UNIFORM_SET_CACHE_CAPACITY; ++i) {
 			decal_uniform_set_cache[i] = CachedDecalUniformSet{};
 		}

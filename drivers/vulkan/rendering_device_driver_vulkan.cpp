@@ -5167,6 +5167,83 @@ static const uint32_t kBdaParticlesExternalGuardFusedSpv[7375] = {
 	0x0000050fu, 0x000200f9u, 0x00000592u, 0x000200f8u, 0x00000592u, 0x000100fdu, 0x00010038u
 };
 
+struct BdaStatusWordCopyDesc {
+	uint64_t src_addr;
+	uint64_t dst_addr;
+};
+static_assert(sizeof(BdaStatusWordCopyDesc) == 16, "BdaStatusWordCopyDesc must be 16 bytes");
+static_assert(offsetof(BdaStatusWordCopyDesc, src_addr) == 0, "BdaStatusWordCopyDesc::src_addr offset mismatch");
+static_assert(offsetof(BdaStatusWordCopyDesc, dst_addr) == 8, "BdaStatusWordCopyDesc::dst_addr offset mismatch");
+
+// Compiled with: glslangValidator -V --target-env vulkan1.1 | spirv-opt --strip-debug -O | spirv-val --target-env vulkan1.1 (and vulkan1.2)
+// Verified via spirv-dis: ONLY OpCapability Shader + PhysicalStorageBufferAddresses (ZERO Int64 / ZERO OpTypeInt 64).
+// GLSL source (bda_wave_status_gather_batch.comp):
+//   64-lane batched 4-byte word gather across all waves in a single dispatch (1 lane per 32-bit status word).
+//   #version 450
+//   #extension GL_EXT_buffer_reference : require
+//   #extension GL_EXT_buffer_reference_uvec2 : require
+//   layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+//   struct BdaStatusWordCopyDesc { uvec2 src_addr; uvec2 dst_addr; };
+//   layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer DescBuf { BdaStatusWordCopyDesc descs[]; };
+//   layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SrcU32 { uint val; };
+//   layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer DstU32 { uint val; };
+//   layout(push_constant) uniform PushConstants { uvec2 desc_addr; uint word_count; uint pad0; } pc;
+//   void main() {
+//     uint idx = gl_GlobalInvocationID.x;
+//     if (idx >= pc.word_count) { return; }
+//     BdaStatusWordCopyDesc d = DescBuf(pc.desc_addr).descs[idx];
+//     DstU32(d.dst_addr).val = SrcU32(d.src_addr).val;
+//   }
+static const uint32_t kBdaWaveStatusGatherBatchSpv[373] = {
+	0x07230203u, 0x00010300u, 0x0008000bu, 0x00000052u, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
+	0x000014e3u, 0x0009000au, 0x5f565053u, 0x5f52484bu, 0x73796870u, 0x6c616369u, 0x6f74735fu, 0x65676172u,
+	0x6675625fu, 0x00726566u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u,
+	0x0003000eu, 0x000014e4u, 0x00000001u, 0x0006000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u,
+	0x0000000bu, 0x00060010u, 0x00000004u, 0x00000011u, 0x00000040u, 0x00000001u, 0x00000001u, 0x00040047u,
+	0x0000000bu, 0x0000000bu, 0x0000001cu, 0x00030047u, 0x00000012u, 0x00000002u, 0x00050048u, 0x00000012u,
+	0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000012u, 0x00000001u, 0x00000023u, 0x00000008u,
+	0x00050048u, 0x00000012u, 0x00000002u, 0x00000023u, 0x0000000cu, 0x00050048u, 0x00000027u, 0x00000000u,
+	0x00000023u, 0x00000000u, 0x00050048u, 0x00000027u, 0x00000001u, 0x00000023u, 0x00000008u, 0x00040047u,
+	0x00000028u, 0x00000006u, 0x00000010u, 0x00030047u, 0x00000029u, 0x00000002u, 0x00040048u, 0x00000029u,
+	0x00000000u, 0x00000018u, 0x00050048u, 0x00000029u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u,
+	0x00000037u, 0x00000002u, 0x00040048u, 0x00000037u, 0x00000000u, 0x00000019u, 0x00050048u, 0x00000037u,
+	0x00000000u, 0x00000023u, 0x00000000u, 0x00030047u, 0x0000003cu, 0x00000002u, 0x00040048u, 0x0000003cu,
+	0x00000000u, 0x00000018u, 0x00050048u, 0x0000003cu, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u,
+	0x00000044u, 0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u,
+	0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040017u, 0x00000009u, 0x00000006u, 0x00000003u,
+	0x00040020u, 0x0000000au, 0x00000001u, 0x00000009u, 0x0004003bu, 0x0000000au, 0x0000000bu, 0x00000001u,
+	0x0004002bu, 0x00000006u, 0x0000000cu, 0x00000000u, 0x00040020u, 0x0000000du, 0x00000001u, 0x00000006u,
+	0x00040017u, 0x00000011u, 0x00000006u, 0x00000002u, 0x0005001eu, 0x00000012u, 0x00000011u, 0x00000006u,
+	0x00000006u, 0x00040020u, 0x00000013u, 0x00000009u, 0x00000012u, 0x0004003bu, 0x00000013u, 0x00000014u,
+	0x00000009u, 0x00040015u, 0x00000015u, 0x00000020u, 0x00000001u, 0x0004002bu, 0x00000015u, 0x00000016u,
+	0x00000001u, 0x00040020u, 0x00000017u, 0x00000009u, 0x00000006u, 0x00020014u, 0x0000001au, 0x0004002bu,
+	0x00000015u, 0x00000022u, 0x00000000u, 0x00040020u, 0x00000023u, 0x00000009u, 0x00000011u, 0x00030027u,
+	0x00000026u, 0x000014e5u, 0x0004001eu, 0x00000027u, 0x00000011u, 0x00000011u, 0x0003001du, 0x00000028u,
+	0x00000027u, 0x0003001eu, 0x00000029u, 0x00000028u, 0x00040020u, 0x00000026u, 0x000014e5u, 0x00000029u,
+	0x00040020u, 0x0000002cu, 0x000014e5u, 0x00000027u, 0x00030027u, 0x00000036u, 0x000014e5u, 0x0003001eu,
+	0x00000037u, 0x00000006u, 0x00040020u, 0x00000036u, 0x000014e5u, 0x00000037u, 0x00030027u, 0x0000003bu,
+	0x000014e5u, 0x0003001eu, 0x0000003cu, 0x00000006u, 0x00040020u, 0x0000003bu, 0x000014e5u, 0x0000003cu,
+	0x00040020u, 0x0000003eu, 0x000014e5u, 0x00000006u, 0x0004002bu, 0x00000006u, 0x00000042u, 0x00000040u,
+	0x0004002bu, 0x00000006u, 0x00000043u, 0x00000001u, 0x0006002cu, 0x00000009u, 0x00000044u, 0x00000042u,
+	0x00000043u, 0x00000043u, 0x00040020u, 0x0000004du, 0x000014e5u, 0x00000011u, 0x00050036u, 0x00000002u,
+	0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x000300f7u, 0x00000045u, 0x00000000u,
+	0x000300fbu, 0x0000000cu, 0x00000046u, 0x000200f8u, 0x00000046u, 0x00050041u, 0x0000000du, 0x0000000eu,
+	0x0000000bu, 0x0000000cu, 0x0004003du, 0x00000006u, 0x0000000fu, 0x0000000eu, 0x00050041u, 0x00000017u,
+	0x00000018u, 0x00000014u, 0x00000016u, 0x0004003du, 0x00000006u, 0x00000019u, 0x00000018u, 0x000500aeu,
+	0x0000001au, 0x0000001bu, 0x0000000fu, 0x00000019u, 0x000300f7u, 0x0000001du, 0x00000000u, 0x000400fau,
+	0x0000001bu, 0x0000001cu, 0x0000001du, 0x000200f8u, 0x0000001cu, 0x000200f9u, 0x00000045u, 0x000200f8u,
+	0x0000001du, 0x00050041u, 0x00000023u, 0x00000024u, 0x00000014u, 0x00000022u, 0x0004003du, 0x00000011u,
+	0x00000025u, 0x00000024u, 0x0004007cu, 0x00000026u, 0x0000002au, 0x00000025u, 0x00060041u, 0x0000002cu,
+	0x0000002du, 0x0000002au, 0x00000022u, 0x0000000fu, 0x00050041u, 0x0000004du, 0x0000004eu, 0x0000002du,
+	0x0000000cu, 0x0006003du, 0x00000011u, 0x0000004fu, 0x0000004eu, 0x00000002u, 0x00000008u, 0x00050041u,
+	0x0000004du, 0x00000050u, 0x0000002du, 0x00000043u, 0x0006003du, 0x00000011u, 0x00000051u, 0x00000050u,
+	0x00000002u, 0x00000008u, 0x0004007cu, 0x00000036u, 0x00000038u, 0x00000051u, 0x0004007cu, 0x0000003bu,
+	0x0000003du, 0x0000004fu, 0x00050041u, 0x0000003eu, 0x0000003fu, 0x0000003du, 0x00000022u, 0x0006003du,
+	0x00000006u, 0x00000040u, 0x0000003fu, 0x00000002u, 0x00000004u, 0x00050041u, 0x0000003eu, 0x00000041u,
+	0x00000038u, 0x00000022u, 0x0005003eu, 0x00000041u, 0x00000040u, 0x00000002u, 0x00000004u, 0x000200f9u,
+	0x00000045u, 0x000200f8u, 0x00000045u, 0x000100fdu, 0x00010038u
+};
+
 } // namespace
 
 void RenderingDeviceDriverVulkan::_probe_bda_transfer_capability() {
@@ -5317,9 +5394,11 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 	// - kBdaScatterCopySpv: scatter copies + small zero-clears (<= 1 KiB) in 256 B sub-warp chunks.
 	// - kBdaBulkClearSpv: bulk zero-clears (> 1 KiB) in 4 KiB 64-lane full-warp chunks.
 	// - kBdaParticlesExternalGuardFusedSpv: batched fused MODE_INIT_FINALIZE ParticlesExternalGuard (64 items/WG).
+	// - kBdaWaveStatusGatherBatchSpv: 64-lane batched 4-byte word gather across all waves in 1 dispatch.
 	bda_scatter_copy_pipeline = create_compute_pipe(kBdaScatterCopySpv, sizeof(kBdaScatterCopySpv), "bda_scatter_copy");
 	bda_bulk_clear_pipeline = create_compute_pipe(kBdaBulkClearSpv, sizeof(kBdaBulkClearSpv), "bda_bulk_clear");
 	bda_particles_external_guard_fused_pipeline = create_compute_pipe(kBdaParticlesExternalGuardFusedSpv, sizeof(kBdaParticlesExternalGuardFusedSpv), "bda_particles_external_guard_fused");
+	bda_wave_status_gather_batch_pipeline = create_compute_pipe(kBdaWaveStatusGatherBatchSpv, sizeof(kBdaWaveStatusGatherBatchSpv), "bda_wave_status_gather_batch");
 	if (bda_scatter_copy_pipeline != VK_NULL_HANDLE) {
 		bda_transfer_supported = true;
 		log_boot_status(nullptr, VK_SUCCESS);
@@ -5335,6 +5414,7 @@ void RenderingDeviceDriverVulkan::_destroy_bda_transfer_pipelines_locked() {
 		bda_scatter_copy_pipeline = VK_NULL_HANDLE;
 		bda_bulk_clear_pipeline = VK_NULL_HANDLE;
 		bda_particles_external_guard_fused_pipeline = VK_NULL_HANDLE;
+		bda_wave_status_gather_batch_pipeline = VK_NULL_HANDLE;
 		bda_transfer_pipeline_layout = VK_NULL_HANDLE;
 		return;
 	}
@@ -5349,6 +5429,10 @@ void RenderingDeviceDriverVulkan::_destroy_bda_transfer_pipelines_locked() {
 	if (bda_particles_external_guard_fused_pipeline != VK_NULL_HANDLE) {
 		vkDestroyPipeline(vk_device, bda_particles_external_guard_fused_pipeline, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE));
 		bda_particles_external_guard_fused_pipeline = VK_NULL_HANDLE;
+	}
+	if (bda_wave_status_gather_batch_pipeline != VK_NULL_HANDLE) {
+		vkDestroyPipeline(vk_device, bda_wave_status_gather_batch_pipeline, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE));
+		bda_wave_status_gather_batch_pipeline = VK_NULL_HANDLE;
 	}
 	if (bda_transfer_pipeline_layout != VK_NULL_HANDLE) {
 		vkDestroyPipelineLayout(vk_device, bda_transfer_pipeline_layout, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_LAYOUT));
@@ -11171,6 +11255,42 @@ bool RenderingDeviceDriverVulkan::_bda_scratch_upload(CommandBufferInfo *p_cmd_b
 	return true;
 }
 
+VkBuffer RenderingDeviceDriverVulkan::_get_zero_staging_vk_buffer() {
+	const BufferInfo *existing = zero_staging_buffer_info.load(std::memory_order_acquire);
+	if (likely(existing != nullptr)) {
+		return existing->vk_buffer;
+	}
+	MutexLock lock(zero_staging_buffer_mutex);
+	existing = zero_staging_buffer_info.load(std::memory_order_relaxed);
+	if (existing != nullptr) {
+		return existing->vk_buffer;
+	}
+	constexpr uint64_t ZERO_STAGING_BYTES = 64u;
+	BufferID buf = buffer_create(
+			ZERO_STAGING_BYTES,
+			BUFFER_USAGE_TRANSFER_FROM_BIT,
+			MEMORY_ALLOCATION_TYPE_CPU,
+			UINT64_MAX);
+	if (unlikely(!buf.id)) {
+		return VK_NULL_HANDLE;
+	}
+	uint8_t *mapped = buffer_map(buf);
+	const BufferInfo *bi = (const BufferInfo *)buf.id;
+	if (unlikely(!mapped || !bi || bi->vk_buffer == VK_NULL_HANDLE)) {
+		if (mapped) {
+			buffer_unmap(buf);
+		}
+		buffer_free(buf);
+		return VK_NULL_HANDLE;
+	}
+	memset(mapped, 0, ZERO_STAGING_BYTES);
+	vmaFlushAllocation(allocator, bi->allocation.handle, 0, ZERO_STAGING_BYTES);
+	buffer_unmap(buf);
+	zero_staging_buffer = buf;
+	zero_staging_buffer_info.store(bi, std::memory_order_release);
+	return bi->vk_buffer;
+}
+
 void RenderingDeviceDriverVulkan::command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *buf_info = (const BufferInfo *)p_buffer.id;
@@ -11193,31 +11313,81 @@ void RenderingDeviceDriverVulkan::_command_clear_buffer_batch_transfer(CommandBu
 	if (p_wrap_compute_barriers) {
 		VkMemoryBarrier pre = {};
 		pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
 				0, 1, &pre, 0, nullptr, 0, nullptr);
 	}
+	VkBuffer zero_vk_buf = VK_NULL_HANDLE;
 	for (uint32_t i = 0; i < p_clears.size(); ++i) {
 		const BufferBatchClear &c = p_clears[i];
 		if (!c.buffer.id || c.size == 0u) {
 			continue;
 		}
 		const BufferInfo *buf_info = (const BufferInfo *)c.buffer.id;
-		vkCmdFillBuffer(command_buffer->vk_command_buffer, buf_info->vk_buffer, c.offset, c.size, 0);
+		const bool offset_aligned = (c.offset & 3ull) == 0ull;
+		const bool size_aligned = (c.size == VK_WHOLE_SIZE) || ((c.size & 3ull) == 0ull);
+		if (likely(offset_aligned && size_aligned)) {
+			vkCmdFillBuffer(command_buffer->vk_command_buffer, buf_info->vk_buffer, c.offset, c.size, 0);
+			continue;
+		}
+		// Vulkan VUID-vkCmdFillBuffer-dstOffset-00025 / size-00028 prohibit non-4B-aligned
+		// offsets or sizes (other than VK_WHOLE_SIZE). Split into <=3B zero-staging copies
+		// (vkCmdCopyBuffer has no 4B alignment restriction) plus a 4B-aligned vkCmdFillBuffer middle.
+		uint64_t cur_off = c.offset;
+		uint64_t rem = (c.size == VK_WHOLE_SIZE)
+				? (cur_off < buf_info->size ? (buf_info->size - cur_off) : 0ull)
+				: c.size;
+		if (rem == 0ull) {
+			continue;
+		}
+		if (zero_vk_buf == VK_NULL_HANDLE) {
+			zero_vk_buf = _get_zero_staging_vk_buffer();
+		}
+		if ((cur_off & 3ull) != 0ull) {
+			const uint64_t head = MIN(rem, 4ull - (cur_off & 3ull));
+			if (likely(zero_vk_buf != VK_NULL_HANDLE)) {
+				VkBufferCopy region = {};
+				region.srcOffset = 0;
+				region.dstOffset = cur_off;
+				region.size = head;
+				vkCmdCopyBuffer(command_buffer->vk_command_buffer, zero_vk_buf, buf_info->vk_buffer, 1, &region);
+			} else {
+				ERR_PRINT_ONCE("Vulkan zero staging buffer unavailable for unaligned clear head.");
+			}
+			cur_off += head;
+			rem -= head;
+		}
+		if (rem >= 4ull) {
+			const uint64_t aligned_mid = rem & ~3ull;
+			vkCmdFillBuffer(command_buffer->vk_command_buffer, buf_info->vk_buffer, cur_off, aligned_mid, 0);
+			cur_off += aligned_mid;
+			rem -= aligned_mid;
+		}
+		if (rem > 0ull) {
+			if (likely(zero_vk_buf != VK_NULL_HANDLE)) {
+				VkBufferCopy region = {};
+				region.srcOffset = 0;
+				region.dstOffset = cur_off;
+				region.size = rem;
+				vkCmdCopyBuffer(command_buffer->vk_command_buffer, zero_vk_buf, buf_info->vk_buffer, 1, &region);
+			} else {
+				ERR_PRINT_ONCE("Vulkan zero staging buffer unavailable for unaligned clear tail.");
+			}
+		}
 	}
 	if (p_wrap_compute_barriers) {
 		VkMemoryBarrier post = {};
 		post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				0, 1, &post, 0, nullptr, 0, nullptr);
 	}
 }
@@ -11432,11 +11602,11 @@ void RenderingDeviceDriverVulkan::_command_copy_buffer_batch_transfer(CommandBuf
 	if (p_wrap_compute_barriers) {
 		VkMemoryBarrier pre = {};
 		pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
 				0, 1, &pre, 0, nullptr, 0, nullptr);
 	}
@@ -11475,11 +11645,11 @@ void RenderingDeviceDriverVulkan::_command_copy_buffer_batch_transfer(CommandBuf
 		VkMemoryBarrier post = {};
 		post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				0, 1, &post, 0, nullptr, 0, nullptr);
 	}
 }
@@ -11949,6 +12119,191 @@ bool RenderingDeviceDriverVulkan::command_wave_status_gather(
 		return true;
 	}
 	return false;
+}
+
+bool RenderingDeviceDriverVulkan::command_wave_status_gather_batch(
+		CommandBufferID p_cmd_buffer,
+		VectorView<WaveStatusGatherBatchItem> p_items,
+		VectorView<WaveStatusGatherDesc> p_all_gathers) {
+	const uint32_t item_count = p_items.size();
+	if (item_count == 0u) {
+		return true;
+	}
+	if (!bda_transfer_capable) {
+		return RenderingDeviceDriver::command_wave_status_gather_batch(p_cmd_buffer, p_items, p_all_gathers);
+	}
+	const NativeDrainDiagnostic::EnvironmentValue env_disable_batch_val("ANGE_VFX_DISABLE_VULKAN_BATCH_STATUS_GATHER");
+	const char *env_disable_batch = env_disable_batch_val.get();
+	if (unlikely(env_disable_batch != nullptr && env_disable_batch[0] == '1')) {
+		return RenderingDeviceDriver::command_wave_status_gather_batch(p_cmd_buffer, p_items, p_all_gathers);
+	}
+	const NativeDrainDiagnostic::EnvironmentValue env_disable_bda_val("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const char *env_disable_bda = env_disable_bda_val.get();
+	if (unlikely(env_disable_bda != nullptr && env_disable_bda[0] == '1')) {
+		_log_vulkan_bda_runtime_disabled_once();
+		return RenderingDeviceDriver::command_wave_status_gather_batch(p_cmd_buffer, p_items, p_all_gathers);
+	}
+	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
+	if (!command_buffer) {
+		return false;
+	}
+	if (!_ensure_bda_transfer_pipelines_initialized() ||
+			bda_wave_status_gather_batch_pipeline == VK_NULL_HANDLE ||
+			bda_transfer_pipeline_layout == VK_NULL_HANDLE) {
+		return RenderingDeviceDriver::command_wave_status_gather_batch(p_cmd_buffer, p_items, p_all_gathers);
+	}
+
+	static constexpr uint32_t MAX_STATUS_WORD_DESCS = 131072u; // 2 MiB scratch / 512 KiB gathered status words per batch.
+	struct DstWriteRange {
+		uint64_t dst_id = 0;
+		uint64_t start = 0;
+		uint64_t end = 0;
+	};
+	thread_local LocalVector<BdaStatusWordCopyDesc> tls_word_descs;
+	thread_local LocalVector<BufferBatchCopy> tls_fallback_copies;
+	thread_local LocalVector<uint64_t> tls_dst_ids;
+	thread_local LocalVector<DstWriteRange> tls_dst_ranges;
+	tls_word_descs.clear();
+	tls_fallback_copies.clear();
+	tls_dst_ids.clear();
+	tls_dst_ranges.clear();
+
+	bool any_shared_dst_buf = false;
+	tls_dst_ids.reserve(item_count);
+	for (uint32_t wi = 0u; wi < item_count; ++wi) {
+		const uint64_t dst_id = p_items[wi].dst_status_buffer.id;
+		if (dst_id == 0u) {
+			continue;
+		}
+		bool seen = false;
+		for (uint32_t k = 0u; k < tls_dst_ids.size(); ++k) {
+			if (tls_dst_ids[k] == dst_id) {
+				seen = true;
+				any_shared_dst_buf = true;
+				break;
+			}
+		}
+		if (!seen) {
+			tls_dst_ids.push_back(dst_id);
+		}
+	}
+
+	bool any_host_visible_dst = false;
+	bool need_sequential_fallback = false;
+	for (uint32_t wi = 0u; wi < item_count && !need_sequential_fallback; ++wi) {
+		const WaveStatusGatherBatchItem &item = p_items[wi];
+		if (item.dst_status_buffer.id == 0u || item.desc_count == 0u ||
+				item.desc_offset > p_all_gathers.size() || item.desc_count > p_all_gathers.size() - item.desc_offset) {
+			continue;
+		}
+		const BufferInfo *dst_info = (const BufferInfo *)item.dst_status_buffer.id;
+		const uint64_t dst_base = dst_info ? dst_info->device_address : 0ull;
+		for (uint32_t di = 0u; di < item.desc_count; ++di) {
+			const WaveStatusGatherDesc &g = p_all_gathers[item.desc_offset + di];
+			if (!g.source.id || g.byte_size == 0u) {
+				continue;
+			}
+			for (uint32_t k = 0u; k < tls_dst_ids.size(); ++k) {
+				if (tls_dst_ids[k] == g.source.id) {
+					need_sequential_fallback = true;
+					break;
+				}
+			}
+			if (unlikely(need_sequential_fallback)) {
+				break;
+			}
+			const uint64_t dst_off = item.dst_slot_byte_offset + uint64_t(g.dst_byte_offset);
+			const uint64_t copy_bytes = uint64_t(g.byte_size);
+			if (unlikely(any_shared_dst_buf || item.desc_count > 1u)) {
+				const uint64_t dst_end = dst_off + copy_bytes;
+				for (uint32_t r = 0u; r < tls_dst_ranges.size(); ++r) {
+					const DstWriteRange &prev = tls_dst_ranges[r];
+					if (prev.dst_id == item.dst_status_buffer.id &&
+							dst_off < prev.end && prev.start < dst_end) {
+						need_sequential_fallback = true;
+						break;
+					}
+				}
+				if (unlikely(need_sequential_fallback)) {
+					break;
+				}
+				tls_dst_ranges.push_back({ item.dst_status_buffer.id, dst_off, dst_end });
+			}
+
+			const BufferInfo *src_info = (const BufferInfo *)g.source.id;
+			const uint64_t src_base = src_info ? src_info->device_address : 0ull;
+			if (unlikely(src_base == 0ull || dst_base == 0ull ||
+						((src_base | g.src_byte_offset | dst_base | dst_off | copy_bytes) & 3ull) != 0ull)) {
+				BufferBatchCopy c;
+				c.source = g.source;
+				c.destination = item.dst_status_buffer;
+				c.region.src_offset = g.src_byte_offset;
+				c.region.dst_offset = dst_off;
+				c.region.size = copy_bytes;
+				tls_fallback_copies.push_back(c);
+				continue;
+			}
+
+			const uint32_t words = uint32_t(copy_bytes >> 2u);
+			if (unlikely(words > MAX_STATUS_WORD_DESCS || tls_word_descs.size() > MAX_STATUS_WORD_DESCS - words)) {
+				need_sequential_fallback = true;
+				break;
+			}
+			if (unlikely(dst_info->is_host_visible)) {
+				any_host_visible_dst = true;
+			}
+			const uint64_t s_addr = src_base + g.src_byte_offset;
+			const uint64_t d_addr = dst_base + dst_off;
+			const uint32_t base_idx = tls_word_descs.size();
+			tls_word_descs.resize_uninitialized(base_idx + words);
+			BdaStatusWordCopyDesc *out = tls_word_descs.ptr() + base_idx;
+			for (uint32_t w = 0u; w < words; ++w) {
+				const uint64_t byte_off = uint64_t(w) << 2u;
+				out[w].src_addr = s_addr + byte_off;
+				out[w].dst_addr = d_addr + byte_off;
+			}
+		}
+	}
+
+	if (unlikely(need_sequential_fallback)) {
+		return RenderingDeviceDriver::command_wave_status_gather_batch(p_cmd_buffer, p_items, p_all_gathers);
+	}
+
+	if (!tls_word_descs.is_empty()) {
+		const uint32_t word_count = tls_word_descs.size();
+		const uint32_t desc_bytes = word_count * uint32_t(sizeof(BdaStatusWordCopyDesc));
+		uint64_t desc_addr = 0;
+		if (unlikely(!_bda_scratch_upload(command_buffer, tls_word_descs.ptr(), desc_bytes, &desc_addr))) {
+			_log_vulkan_bda_fallback("status_gather_batch", "scratch_upload_failed", item_count, uint64_t(word_count) * 4ull, 1u);
+			return RenderingDeviceDriver::command_wave_status_gather_batch(p_cmd_buffer, p_items, p_all_gathers);
+		}
+		BdaTransferPushConstants pc{ desc_addr, word_count, 0u };
+		vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_wave_status_gather_batch_pipeline);
+		vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+		vkCmdDispatch(command_buffer->vk_command_buffer, (word_count + 63u) / 64u, 1u, 1u);
+		// Vulkan spec 7.9: defer SHADER_WRITE -> HOST_READ barrier until command_buffer_end so
+		// mid-frame waves do not stall behind an Adreno UCHE L2 flush.
+		if (any_host_visible_dst) {
+			command_buffer->needs_bda_host_read_barrier = true;
+		}
+		command_buffer->reset_compute_bind_cache();
+	}
+
+	if (unlikely(!tls_fallback_copies.is_empty())) {
+		_command_copy_buffer_batch_transfer(p_cmd_buffer, VectorView<BufferBatchCopy>(tls_fallback_copies.ptr(), tls_fallback_copies.size()), true);
+	}
+
+	for (uint32_t wi = 0u; wi < item_count; ++wi) {
+		const WaveStatusGatherBatchItem &item = p_items[wi];
+		if (item.completion_callback != nullptr) {
+			PendingWaveCompletion pending;
+			pending.cb = item.completion_callback;
+			pending.userdata = item.completion_userdata;
+			pending.exec_seq = item.wave_exec_seq;
+			command_buffer->pending_wave_completions.push_back(pending);
+		}
+	}
+	return true;
 }
 
 void RenderingDeviceDriverVulkan::command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) {
@@ -14988,6 +15343,11 @@ RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
 		buffer_free(breadcrumb_buffer);
 	}
 #endif
+	if (zero_staging_buffer != BufferID()) {
+		buffer_free(zero_staging_buffer);
+		zero_staging_buffer = BufferID();
+		zero_staging_buffer_info.store(nullptr, std::memory_order_release);
+	}
 	_destroy_bda_transfer_pipelines();
 
 	if (powervr_rogue_shader_crash_workaround_mutex) {

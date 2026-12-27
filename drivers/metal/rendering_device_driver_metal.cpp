@@ -63,6 +63,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdlib>
 #if TARGET_OS_OSX
 #include <fcntl.h>
 #include <signal.h>
@@ -2709,6 +2710,21 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 
 		cs->local = MTL::Size(refl.compute_local_size[0], refl.compute_local_size[1], refl.compute_local_size[2]);
 		cs->has_specialization_constants = !refl.specialization_constants.is_empty();
+		bool writes_tex = false;
+		for (uint32_t s = 0; s < uint32_t(cs->sets.size()) && !writes_tex; ++s) {
+			const LocalVector<UniformInfo> &set_uniforms = cs->sets[s].uniforms;
+			for (uint32_t u = 0; u < set_uniforms.size(); ++u) {
+				const UniformInfo &ui = set_uniforms[u];
+				if ((ui.usage & MTL::ResourceUsageWrite) != 0 &&
+						(ui.dataType == MTL::DataTypeTexture ||
+								ui.slot.texture != UINT32_MAX ||
+								ui.arg_buffer.texture != UINT32_MAX)) {
+					writes_tex = true;
+					break;
+				}
+			}
+		}
+		cs->writes_texture = writes_tex;
 		if (prewarmed_state || (cs->kernel && cs->kernel->get_cache_key() != nullptr)) {
 			cs->library_key = prewarmed_state ? prewarmed_key : *cs->kernel->get_cache_key();
 			cs->cached_unspecialized_pso = std::move(prewarmed_state);
@@ -3041,7 +3057,7 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 			if (unified_shared && _arg_buffer_arena.allocate(shader_set.buffer_size, allocator, base_hazard_tracking, _enable_debug_labels, arena_buf, arena_off, arena_bucket, arena_chunk)) {
 				if (shader_set.buffer_sizes.resource_count != 0 &&
 						!shader_set.buffer_sizes.write_address(arg_buffer_data.ptrw(), arena_buf->gpuAddress(), arena_off)) {
-					_arg_buffer_arena.release(arena_bucket, arena_chunk, arena_off);
+					_arg_buffer_arena.release(arena_bucket, arena_chunk, arena_off, next_native_call_serial.load(std::memory_order_acquire));
 					memdelete(set);
 					ERR_FAIL_V_MSG(UniformSetID(), "Metal buffer-size table address overflow.");
 				}
@@ -3143,18 +3159,33 @@ bool RenderingDeviceDriverMetal::MDArgBufferArena::allocate(uint32_t p_size, Met
 	if (!fl.is_empty()) {
 		const FreeSlot slot = fl[fl.size() - 1];
 		fl.remove_at(fl.size() - 1);
-		r_buffer = chunks[slot.chunk_index].buffer.buffer.get();
+		Chunk &c = chunks[slot.chunk_index];
+		DEV_ASSERT(c.buffer.buffer.get() != nullptr);
+		c.live_count++;
+		c.empty_epoch = 0;
+		c.empty_serial = 0;
+		r_buffer = c.buffer.buffer.get();
 		r_offset = slot.offset;
 		r_bucket = bucket;
 		r_chunk = slot.chunk_index;
 		return true;
 	}
 
+	uint32_t reuse_idx = UINT32_MAX;
 	for (uint32_t ci = 0; ci < chunks.size(); ci++) {
 		Chunk &c = chunks[ci];
+		if (!c.buffer.buffer) {
+			if (reuse_idx == UINT32_MAX) {
+				reuse_idx = ci;
+			}
+			continue;
+		}
 		const uint32_t aligned_head = round_up_to_alignment(c.head, min_align);
-		if (aligned_head + slot_size <= CHUNK_SIZE) {
+		if (aligned_head <= c.capacity && slot_size <= c.capacity - aligned_head) {
 			c.head = aligned_head + slot_size;
+			c.live_count++;
+			c.empty_epoch = 0;
+			c.empty_serial = 0;
 			r_buffer = c.buffer.buffer.get();
 			r_offset = aligned_head;
 			r_bucket = bucket;
@@ -3163,13 +3194,15 @@ bool RenderingDeviceDriverMetal::MDArgBufferArena::allocate(uint32_t p_size, Met
 		}
 	}
 
-	if (chunks.size() >= UINT16_MAX) {
+	if (reuse_idx == UINT32_MAX && chunks.size() >= UINT16_MAX) {
 		r_bucket = UINT16_MAX;
 		return false;
 	}
 
+	const uint32_t aligned_needed = round_up_to_alignment(slot_size, min_align);
+	const uint32_t alloc_chunk_size = MAX(chunk_size, aligned_needed);
 	Chunk new_chunk;
-	new_chunk.buffer = p_allocator->new_buffer(CHUNK_SIZE, p_base_hazard_tracking | MTL::ResourceStorageModeShared | MTL::ResourceCPUCacheModeWriteCombined);
+	new_chunk.buffer = p_allocator->new_buffer(alloc_chunk_size, p_base_hazard_tracking | MTL::ResourceStorageModeShared | MTL::ResourceCPUCacheModeWriteCombined);
 	if (!new_chunk.buffer.buffer) {
 		r_bucket = UINT16_MAX;
 		return false;
@@ -3178,8 +3211,18 @@ bool RenderingDeviceDriverMetal::MDArgBufferArena::allocate(uint32_t p_size, Met
 		new_chunk.buffer.buffer->setLabel(MTLSTR("Argument Buffer Arena"));
 	}
 	new_chunk.head = slot_size;
-	const uint16_t chunk_idx = static_cast<uint16_t>(chunks.size());
-	chunks.push_back(std::move(new_chunk));
+	new_chunk.capacity = alloc_chunk_size;
+	new_chunk.live_count = 1;
+	new_chunk.empty_epoch = 0;
+	new_chunk.empty_serial = 0;
+	uint16_t chunk_idx = 0;
+	if (reuse_idx != UINT32_MAX) {
+		chunk_idx = static_cast<uint16_t>(reuse_idx);
+		chunks[reuse_idx] = std::move(new_chunk);
+	} else {
+		chunk_idx = static_cast<uint16_t>(chunks.size());
+		chunks.push_back(std::move(new_chunk));
+	}
 	r_buffer = chunks[chunk_idx].buffer.buffer.get();
 	r_offset = 0;
 	r_bucket = bucket;
@@ -3187,12 +3230,119 @@ bool RenderingDeviceDriverMetal::MDArgBufferArena::allocate(uint32_t p_size, Met
 	return true;
 }
 
-void RenderingDeviceDriverMetal::MDArgBufferArena::release(uint16_t p_bucket, uint16_t p_chunk, uint32_t p_offset) {
+void RenderingDeviceDriverMetal::MDArgBufferArena::release(uint16_t p_bucket, uint16_t p_chunk, uint32_t p_offset, uint64_t p_current_serial) {
 	if (p_bucket >= BUCKET_COUNT) {
 		return;
 	}
 	MutexLock lock(mutex);
-	free_lists[p_bucket].push_back({ p_chunk, p_offset });
+	if (p_chunk < chunks.size() && chunks[p_chunk].buffer.buffer) {
+		Chunk &c = chunks[p_chunk];
+		if (c.live_count > 0) {
+			c.live_count--;
+		}
+		if (c.live_count == 0) {
+			c.empty_epoch = idle_epoch;
+			c.empty_serial = p_current_serial;
+		}
+		free_lists[p_bucket].push_back({ p_chunk, p_offset });
+	}
+}
+
+void RenderingDeviceDriverMetal::MDArgBufferArena::trim_idle(MetalAllocator *p_allocator, uint64_t p_min_idle_epochs, uint64_t p_min_inflight_serial, uint64_t p_snapshot_next_serial, bool p_all_gpu_idle) {
+	LocalVector<MetalBuffer> to_free;
+	{
+		MutexLock lock(mutex);
+		const uint64_t epoch = ++idle_epoch;
+		if (p_allocator == nullptr || chunks.is_empty()) {
+			return;
+		}
+		LocalVector<uint8_t> reclaimed;
+		bool any_reclaimed = false;
+		for (uint32_t ci = 0; ci < chunks.size(); ci++) {
+			Chunk &c = chunks[ci];
+			if (!c.buffer.buffer || c.live_count != 0) {
+				continue;
+			}
+			if (epoch < c.empty_epoch || (epoch - c.empty_epoch) < p_min_idle_epochs) {
+				continue;
+			}
+			// Reject any chunk emptied after the GPU-state snapshot was taken (TOCTOU guard)
+			// or while any command buffer submitted up to and including the frame when this
+			// chunk became empty could still be in flight on the GPU.
+			if (c.empty_serial > p_snapshot_next_serial) {
+				continue;
+			}
+			if (!p_all_gpu_idle && p_min_inflight_serial <= c.empty_serial) {
+				continue;
+			}
+			if (!any_reclaimed) {
+				reclaimed.resize_initialized(chunks.size());
+				any_reclaimed = true;
+			}
+			reclaimed[ci] = 1;
+			to_free.push_back(std::move(c.buffer));
+			c.buffer = MetalBuffer();
+			c.head = 0;
+			c.capacity = 0;
+			c.empty_epoch = 0;
+			c.empty_serial = 0;
+		}
+		if (any_reclaimed) {
+			for (uint32_t b = 0; b < BUCKET_COUNT; b++) {
+				LocalVector<FreeSlot> &fl = free_lists[b];
+				uint32_t write_idx = 0;
+				for (uint32_t i = 0; i < fl.size(); i++) {
+					const FreeSlot &slot = fl[i];
+					if (slot.chunk_index < reclaimed.size() && reclaimed[slot.chunk_index] != 0) {
+						continue;
+					}
+					if (write_idx != i) {
+						fl[write_idx] = slot;
+					}
+					write_idx++;
+				}
+				fl.resize(write_idx);
+			}
+		}
+	}
+	if (!to_free.is_empty()) {
+		NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		for (MetalBuffer &buf : to_free) {
+			p_allocator->free_buffer(buf);
+		}
+	}
+}
+
+void RenderingDeviceDriverMetal::_trim_arg_buffer_arena_idle() {
+	if (allocator == nullptr) {
+		return;
+	}
+	uint64_t snapshot_next_serial = 0;
+	uint64_t min_inflight_serial = 0;
+	bool all_gpu_idle = false;
+	{
+		MutexLock lock(completion_records_mutex);
+		if (open_command_buffers.load(std::memory_order_acquire) != 0u ||
+				submitting_command_buffers.load(std::memory_order_acquire) != 0u) {
+			// Skip trimming and do not advance idle_epoch while any command buffer is
+			// open/recording or mid-submission (between serial reservation and
+			// completion-record registration).
+			return;
+		}
+		snapshot_next_serial = next_native_call_serial.load(std::memory_order_acquire);
+		min_inflight_serial = snapshot_next_serial;
+		all_gpu_idle = true;
+		for (const CompletionRecord *record : completion_records) {
+			if (record != nullptr && !record->completed.load(std::memory_order_acquire)) {
+				all_gpu_idle = false;
+				if (record->serial < min_inflight_serial) {
+					min_inflight_serial = record->serial;
+				}
+			}
+		}
+	}
+	const uint64_t min_idle_epochs = tight_4gb_ios ? 2u : MAX(uint64_t(_frame_count) + 1u, 4u);
+	_arg_buffer_arena.trim_idle(allocator, min_idle_epochs, min_inflight_serial, snapshot_next_serial, all_gpu_idle);
 }
 
 void RenderingDeviceDriverMetal::MDArgBufferArena::clear(MetalAllocator *p_allocator) {
@@ -3202,7 +3352,9 @@ void RenderingDeviceDriverMetal::MDArgBufferArena::clear(MetalAllocator *p_alloc
 	}
 	if (p_allocator != nullptr) {
 		for (uint32_t i = 0; i < chunks.size(); i++) {
-			p_allocator->free_buffer(chunks[i].buffer);
+			if (chunks[i].buffer.buffer) {
+				p_allocator->free_buffer(chunks[i].buffer);
+			}
 		}
 	}
 	chunks.clear();
@@ -3212,7 +3364,7 @@ void RenderingDeviceDriverMetal::uniform_set_free(UniformSetID p_uniform_set) {
 	NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	MDUniformSet *obj = (MDUniformSet *)p_uniform_set.id;
 	if (obj->arg_arena_bucket != UINT16_MAX) {
-		_arg_buffer_arena.release(obj->arg_arena_bucket, obj->arg_arena_chunk, obj->arg_buffer_offset);
+		_arg_buffer_arena.release(obj->arg_arena_bucket, obj->arg_arena_chunk, obj->arg_buffer_offset, next_native_call_serial.load(std::memory_order_acquire));
 	} else if (obj->arg_buffer.buffer) {
 		allocator->free_buffer(obj->arg_buffer);
 	}
@@ -3314,6 +3466,24 @@ bool RenderingDeviceDriverMetal::command_wave_status_gather_batch(
 		VectorView<WaveStatusGatherDesc> p_all_gathers) {
 	MDCommandBufferBase *cmd = (MDCommandBufferBase *)(p_cmd_buffer.id);
 	return cmd->wave_status_gather_batch(p_items, p_all_gathers);
+}
+
+bool RenderingDeviceDriverMetal::supports_particles_external_guard_fused_batch() const {
+	const char *disable_env = std::getenv("ANGE_VFX_DISABLE_METAL_GUARD_FUSED_BATCH");
+	if (unlikely(disable_env != nullptr && disable_env[0] == '1')) {
+		return false;
+	}
+	if (sync_mode != SyncMode::Barriers ||
+			device_properties == nullptr ||
+			!device_properties->features.supports_gpu_address) {
+		return false;
+	}
+	return const_cast<RenderingDeviceDriverMetal *>(this)->get_particles_external_guard_fused_batch_pipeline() != nullptr;
+}
+
+void RenderingDeviceDriverMetal::command_particles_external_guard_fused_batch(CommandBufferID p_cmd_buffer, VectorView<ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst) {
+	MDCommandBufferBase *cmd = (MDCommandBufferBase *)(p_cmd_buffer.id);
+	cmd->particles_external_guard_fused_batch(p_descs, p_any_host_visible_dst);
 }
 
 void RenderingDeviceDriverMetal::command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) {
@@ -6739,6 +6909,7 @@ void RenderingDeviceDriverMetal::_tick_local_idle_maintenance() {
 	_ios_maybe_relief_after_cold_pso_burst(tick_frame);
 #endif
 	if (allocator != nullptr) {
+		_trim_arg_buffer_arena_idle();
 		allocator->trim_idle();
 	}
 }
@@ -8559,6 +8730,7 @@ void RenderingDeviceDriverMetal::begin_segment(uint32_t p_frame_index, uint32_t 
 #endif
 	}
 	if (allocator != nullptr && (is_local_rendering_device() || effective_frame != prev_segment_frame || effective_frame == 0u)) {
+		_trim_arg_buffer_arena_idle();
 		allocator->trim_idle();
 	}
 	if (!is_local_rendering_device() && advanced_real_frame) {
@@ -9274,6 +9446,8 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 			status_gather_reduce_pipeline.reset();
 			status_gather_reduce_batch_pipeline_raw.store(nullptr, std::memory_order_release);
 			status_gather_reduce_batch_pipeline.reset();
+			particles_external_guard_fused_batch_pipeline_raw.store(nullptr, std::memory_order_release);
+			particles_external_guard_fused_batch_pipeline.reset();
 		}
 		compute_pso_keys_by_library.clear();
 		failed_compute_pso_keys_by_library.clear();
@@ -9740,7 +9914,7 @@ kernel void status_gather_reduce_batch(
 	NS::Error *err = nullptr;
 	NS::SharedPtr<MTL::CompileOptions> options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
 	NS::SharedPtr<MTL::Library> lib = NS::TransferPtr(device->newLibrary(NS::String::string(STATUS_GATHER_REDUCE_MSL, NS::UTF8StringEncoding), options.get(), &err));
-	if (!lib || err != nullptr) {
+	if (!lib) {
 		return;
 	}
 	auto create_pso = [&](NS::String *p_fn_name) -> NS::SharedPtr<MTL::ComputePipelineState> {
@@ -9777,6 +9951,417 @@ MTL::ComputePipelineState *RenderingDeviceDriverMetal::get_status_gather_reduce_
 		_ensure_status_gather_reduce_pipelines_initialized();
 	}
 	return status_gather_reduce_batch_pipeline_raw.load(std::memory_order_acquire);
+}
+
+void RenderingDeviceDriverMetal::_ensure_particles_external_guard_fused_batch_pipeline_initialized() {
+	MutexLock lock(particles_external_guard_fused_batch_pipeline_mutex);
+	if (particles_external_guard_fused_batch_pipeline_attempted.load(std::memory_order_relaxed)) {
+		return;
+	}
+	struct MarkAttemptedOnExit {
+		std::atomic<bool> &flag;
+		~MarkAttemptedOnExit() { flag.store(true, std::memory_order_release); }
+	} mark_attempted{ particles_external_guard_fused_batch_pipeline_attempted };
+	if (device == nullptr || device_properties == nullptr || !device_properties->features.supports_gpu_address) {
+		return;
+	}
+	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+	static constexpr const char *PARTICLES_EXTERNAL_GUARD_FUSED_BATCH_MSL = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint FLAG_INDEXED144 = 1u << 0;
+constant uint FLAG_INSTANCE64 = 1u << 1;
+constant uint FLAG_MODE_EMPTY = 1u << 2;
+constant uint FLAG_MOTION_DISABLED = 1u << 3;
+constant uint FLAG_AUX_PARAMS_ENABLED = 1u << 4;
+
+constant uint EXTERNAL_MAX_SURFACES = 2048u;
+constant uint SOURCE_FAULT = 1u;
+constant uint COUNT_FAULT = 2u;
+constant uint META_FAULT = 4u;
+constant uint NUMERIC_FAULT = 16u;
+constant uint MAX_MESH_VARIANTS = 8u;
+constant uint MESH_FIRST_OFFSET = 16u;
+constant uint MESH_COUNT_OFFSET = 24u;
+constant uint INDICES_PER_SEGMENT = 6u;
+constant uint SOFT_BOUNDS_CULL_FLAG = 1u;
+
+struct GuardFusedDesc {
+	device const uint *output_meta;
+	device const uint *source_count;
+	device const uint *source_gate0;
+	device const uint *source_gate1;
+	device const uint *source_gate2;
+	device const uint *source_gate3;
+	device const uchar *proof;
+	device uint *scratch;
+	device uint *status;
+	device uint *commands;
+	uint output_meta_words;
+	uint source_count_words;
+	uint source_gate0_words;
+	uint source_gate1_words;
+	uint source_gate2_words;
+	uint source_gate3_words;
+	uint proof_surfaces_len;
+	uint scratch_words;
+	uint status_words;
+	uint commands_words;
+	uint capacity;
+	uint sequence_low;
+	uint sequence_high;
+	uint surface_count;
+	uint flags;
+	uint reserved;
+};
+
+struct ProofHeader {
+	float4 current_decl_min;
+	float4 current_decl_max;
+	float4 previous_decl_min;
+	float4 previous_decl_max;
+	float4 cull_min;
+	float4 cull_max;
+	float4 current_host_inverse_rows[3];
+	float4 previous_host_inverse_rows[3];
+	uint4 source_accessor;
+	uint4 source_gate_words;
+	uint4 options;
+};
+
+struct SurfaceProof {
+	float4 current_mesh_min;
+	float4 current_mesh_max;
+	float4 current_displacement_min;
+	float4 current_displacement_max;
+	float4 previous_mesh_min;
+	float4 previous_mesh_max;
+	float4 previous_displacement_min;
+	float4 previous_displacement_max;
+	uint4 command;
+};
+
+struct RibbonSurfaceProof {
+	float4 current_displacement_min;
+	float4 current_displacement_max;
+	float4 previous_displacement_min;
+	float4 previous_displacement_max;
+	uint4 command;
+};
+
+static_assert(sizeof(GuardFusedDesc) == 144, "GuardFusedDesc must be 144 bytes");
+static_assert(sizeof(ProofHeader) == 240, "ProofHeader must be 240 bytes");
+static_assert(sizeof(SurfaceProof) == 144, "SurfaceProof must be 144 bytes");
+static_assert(sizeof(RibbonSurfaceProof) == 80, "RibbonSurfaceProof must be 80 bytes");
+
+static inline uint finite_vec3_bad(float3 v) {
+	uint3 m = uint3(as_type<uint>(v.x), as_type<uint>(v.y), as_type<uint>(v.z)) & uint3(0x7fffffffu);
+	return uint(!all(m < uint3(0x7f800000u))) | uint(!all((m - uint3(1u)) >= uint3(0x007fffffu)));
+}
+
+static inline uint finite_vec4_bad(float4 v) {
+	uint4 m = as_type<uint4>(v) & uint4(0x7fffffffu);
+	return uint(!all(m < uint4(0x7f800000u))) | uint(!all((m - uint4(1u)) >= uint4(0x007fffffu)));
+}
+
+static inline uint bounds_shape_bad(float4 lower, float4 upper, bool strict) {
+	uint cmp_bad = strict ? uint(!all(lower.xyz < upper.xyz)) : uint(!all(lower.xyz <= upper.xyz));
+	return finite_vec3_bad(lower.xyz) | finite_vec3_bad(upper.xyz) |
+			uint((as_type<uint>(lower.w) | as_type<uint>(upper.w)) != 0u) | cmp_bad;
+}
+
+kernel void particles_external_guard_fused_batch(
+		device const GuardFusedDesc *descs [[buffer(0)]],
+		constant uint &desc_count [[buffer(1)]],
+		uint idx [[thread_position_in_grid]]) {
+	if (idx >= desc_count) {
+		return;
+	}
+	const GuardFusedDesc d = descs[idx];
+	if (d.scratch_words < 16u || d.status_words < 8u) {
+		return;
+	}
+
+	const bool is_indexed144 = (d.flags & FLAG_INDEXED144) != 0u;
+	const bool is_instance64 = (d.flags & FLAG_INSTANCE64) != 0u;
+	const bool mode_empty = (d.flags & FLAG_MODE_EMPTY) != 0u;
+	const bool motion_disabled = (d.flags & FLAG_MOTION_DISABLED) != 0u;
+	const bool aux_enabled = (d.flags & FLAG_AUX_PARAMS_ENABLED) != 0u;
+
+	device uint *scratch = d.scratch;
+	device uint *status = d.status;
+	device uint *commands = d.commands;
+	device const ProofHeader *proof_hdr = reinterpret_cast<device const ProofHeader *>(d.proof);
+
+	for (uint i = 0u; i < 16u; ++i) {
+		scratch[i] = 0u;
+	}
+	scratch[9] = 0xffffffffu;
+	scratch[11] = d.surface_count;
+
+	const uint4 source_accessor = proof_hdr->source_accessor;
+	const uint4 source_gate_words = proof_hdr->source_gate_words;
+	const uint4 options = proof_hdr->options;
+	const uint mesh_variant_count = is_indexed144 ? 0u : options.z;
+
+	if (!is_indexed144) {
+		scratch[12] = mesh_variant_count;
+		if (d.scratch_words >= 32u) {
+			for (uint m = 0u; m < MAX_MESH_VARIANTS; ++m) {
+				scratch[MESH_FIRST_OFFSET + m] = 0xffffffffu;
+				scratch[MESH_COUNT_OFFSET + m] = 0u;
+			}
+		}
+	}
+
+	const bool valid_surface_span = (uint(d.surface_count > 0u) &
+			uint(d.surface_count <= EXTERNAL_MAX_SURFACES) &
+			uint(d.surface_count <= d.commands_words / 5u) &
+			uint(d.surface_count <= d.proof_surfaces_len)) != 0u;
+
+	uint initial_fault = 0u;
+	if (mode_empty && d.capacity != 0u) {
+		initial_fault |= COUNT_FAULT;
+	}
+	const uint max_capacity = is_indexed144 ? (1u << 18u) : (1u << 20u);
+	if (!valid_surface_span || d.capacity > max_capacity) {
+		initial_fault |= META_FAULT;
+	}
+
+	const uint expected_profile = is_indexed144 ? 2u : (is_instance64 ? 6u : 1u);
+	uint meta0 = 0u;
+	if (d.output_meta_words < 8u) {
+		initial_fault |= META_FAULT;
+	} else {
+		device const uint *output_meta = d.output_meta;
+		const uint m0 = output_meta[0];
+		const uint m1 = output_meta[1];
+		const uint m2 = output_meta[2];
+		const uint m3 = output_meta[3];
+		const uint m4 = output_meta[4];
+		const uint m5 = output_meta[5];
+		const uint m6 = output_meta[6];
+		const uint m7 = output_meta[7];
+		scratch[0] = m0;
+		scratch[1] = m1;
+		scratch[2] = m2;
+		scratch[3] = m3;
+		scratch[4] = m4;
+		scratch[5] = m5;
+		scratch[6] = m6;
+		scratch[7] = m7;
+		meta0 = m0;
+		if (m3 != 0u) {
+			initial_fault |= SOURCE_FAULT;
+		}
+		if ((uint(m0 > d.capacity) | uint(m4 != d.capacity)) != 0u) {
+			initial_fault |= COUNT_FAULT;
+		}
+		if ((m1 | m2 | (m5 ^ expected_profile) | (m6 ^ d.sequence_low) | (m7 ^ d.sequence_high)) != 0u) {
+			initial_fault |= META_FAULT;
+		}
+	}
+
+	if (source_accessor.x >= d.source_count_words) {
+		initial_fault |= SOURCE_FAULT;
+	} else if (d.source_count[source_accessor.x] != meta0) {
+		initial_fault |= COUNT_FAULT;
+	}
+
+	if (source_gate_words.x >= d.source_gate0_words) {
+		initial_fault |= SOURCE_FAULT;
+	} else if (d.source_gate0[source_gate_words.x] != 0u) {
+		initial_fault |= SOURCE_FAULT;
+	}
+	if (source_gate_words.y >= d.source_gate1_words) {
+		initial_fault |= SOURCE_FAULT;
+	} else if (d.source_gate1[source_gate_words.y] != 0u) {
+		initial_fault |= SOURCE_FAULT;
+	}
+	if (source_gate_words.z >= d.source_gate2_words) {
+		initial_fault |= SOURCE_FAULT;
+	} else if (d.source_gate2[source_gate_words.z] != 0u) {
+		initial_fault |= SOURCE_FAULT;
+	}
+	if (source_gate_words.w >= d.source_gate3_words) {
+		initial_fault |= SOURCE_FAULT;
+	} else if (d.source_gate3[source_gate_words.w] != 0u) {
+		initial_fault |= SOURCE_FAULT;
+	}
+
+	const bool check_prev = is_indexed144 ? (options.x == 1u) : (options.x != 0u);
+
+	uint profile_bad;
+	if (is_indexed144) {
+		profile_bad = options.y | options.z;
+	} else {
+		const uint aux_bad = uint(aux_enabled ? (options.y != 1u) : (options.y != 0u));
+		const uint multi_mesh_bad = uint(mesh_variant_count != 0u) &
+				(uint(is_instance64) | uint(mesh_variant_count < 2u) | uint(mesh_variant_count > MAX_MESH_VARIANTS) |
+						uint(d.surface_count < mesh_variant_count) | uint(d.scratch_words < 32u));
+		profile_bad = aux_bad | uint(options.y > 1u) | multi_mesh_bad;
+	}
+
+	const uint hdr_bad = (uint(motion_disabled) & uint(options.x != 0u)) |
+			source_accessor.y | source_accessor.z |
+			uint(source_accessor.w < 1u) | uint(source_accessor.w > 2u) |
+			uint(options.x > 1u) | profile_bad | (options.w & ~SOFT_BOUNDS_CULL_FLAG) |
+			bounds_shape_bad(proof_hdr->current_decl_min, proof_hdr->current_decl_max, true) |
+			(check_prev ? bounds_shape_bad(proof_hdr->previous_decl_min, proof_hdr->previous_decl_max, true) : 0u) |
+			bounds_shape_bad(proof_hdr->cull_min, proof_hdr->cull_max, true);
+	if (hdr_bad != 0u) {
+		initial_fault |= META_FAULT;
+	}
+
+	uint inv_bad = 0u;
+	for (uint row = 0u; row < 3u; ++row) {
+		inv_bad |= finite_vec4_bad(proof_hdr->current_host_inverse_rows[row]);
+		if (check_prev) {
+			inv_bad |= finite_vec4_bad(proof_hdr->previous_host_inverse_rows[row]);
+		}
+	}
+	if (inv_bad != 0u) {
+		initial_fault |= NUMERIC_FAULT;
+	}
+
+	const uint surf_loop_count = min(min(d.surface_count, EXTERNAL_MAX_SURFACES), d.proof_surfaces_len);
+	if (is_indexed144) {
+		device const RibbonSurfaceProof *surfaces = reinterpret_cast<device const RibbonSurfaceProof *>(d.proof + 240u);
+		for (uint i = 0u; i < surf_loop_count; ++i) {
+			const RibbonSurfaceProof bound = surfaces[i];
+			const uint bad = bounds_shape_bad(bound.current_displacement_min, bound.current_displacement_max, false) |
+					(check_prev ? bounds_shape_bad(bound.previous_displacement_min, bound.previous_displacement_max, false) : 0u) |
+					(bound.command.x ^ 1u) | (bound.command.y ^ INDICES_PER_SEGMENT) | bound.command.z | bound.command.w;
+			if (bad != 0u) {
+				initial_fault |= META_FAULT;
+			}
+		}
+	} else {
+		device const SurfaceProof *surfaces = reinterpret_cast<device const SurfaceProof *>(d.proof + 240u);
+		uint surface_mesh_mask = 0u;
+		for (uint i = 0u; i < surf_loop_count; ++i) {
+			const SurfaceProof bound = surfaces[i];
+			const uint invalid_mesh_index = mesh_variant_count != 0u ? uint(bound.command.z >= mesh_variant_count) : uint(bound.command.z != 0u);
+			const uint bad = bounds_shape_bad(bound.current_mesh_min, bound.current_mesh_max, false) |
+					(check_prev ? bounds_shape_bad(bound.previous_mesh_min, bound.previous_mesh_max, false) : 0u) |
+					bounds_shape_bad(bound.current_displacement_min, bound.current_displacement_max, false) |
+					(check_prev ? bounds_shape_bad(bound.previous_displacement_min, bound.previous_displacement_max, false) : 0u) |
+					uint(bound.command.x > 1u) | uint(bound.command.y == 0u) | invalid_mesh_index | bound.command.w;
+			if (bad != 0u) {
+				initial_fault |= META_FAULT;
+			} else if (mesh_variant_count != 0u && mesh_variant_count <= MAX_MESH_VARIANTS) {
+				surface_mesh_mask |= (1u << bound.command.z);
+			}
+		}
+		if (mesh_variant_count >= 2u && mesh_variant_count <= MAX_MESH_VARIANTS &&
+				surface_mesh_mask != ((1u << mesh_variant_count) - 1u)) {
+			initial_fault |= META_FAULT;
+		}
+	}
+
+	scratch[10] = initial_fault;
+	uint fault_bits = initial_fault;
+	uint fault_ordinal = (initial_fault != 0u) ? 0u : 0xffffffffu;
+
+	if (!valid_surface_span || (!is_indexed144 && mesh_variant_count != 0u && d.scratch_words < 32u)) {
+		fault_bits |= META_FAULT;
+		fault_ordinal = 0u;
+	}
+	if (!is_indexed144 && fault_bits == 0u && mesh_variant_count != 0u && meta0 != 0u) {
+		uint total_mesh_count = 0u;
+		uint expected_next = 0u;
+		for (uint m = 0u; m < mesh_variant_count; ++m) {
+			const uint m_cnt = scratch[MESH_COUNT_OFFSET + m];
+			const uint m_first = scratch[MESH_FIRST_OFFSET + m];
+			if (m_cnt > 0u) {
+				if (m_first != expected_next || m_cnt > meta0 - expected_next) {
+					fault_bits |= META_FAULT;
+					fault_ordinal = 0u;
+					break;
+				}
+				expected_next += m_cnt;
+			}
+			total_mesh_count += m_cnt;
+		}
+		if (total_mesh_count != meta0) {
+			fault_bits |= META_FAULT;
+			fault_ordinal = 0u;
+		}
+	}
+
+	scratch[8] = fault_bits;
+	scratch[9] = fault_ordinal;
+
+	status[0] = fault_bits;
+	status[1] = (fault_bits == 0u) ? meta0 : 0u;
+	status[2] = 0u;
+	status[3] = 0u;
+	status[4] = d.sequence_low;
+	status[5] = d.sequence_high;
+	status[6] = is_indexed144 ? 2u : 1u;
+	status[7] = 0u;
+
+	const uint clear_words = min(EXTERNAL_MAX_SURFACES * 5u, d.commands_words);
+	for (uint i = 0u; i < clear_words; ++i) {
+		commands[i] = 0u;
+	}
+
+	if (fault_bits == 0u && meta0 != 0u) {
+		if (is_indexed144) {
+			for (uint i = 0u; i < d.surface_count; ++i) {
+				commands[i * 5u + 0u] = meta0 * INDICES_PER_SEGMENT;
+				commands[i * 5u + 1u] = 1u;
+				commands[i * 5u + 2u] = 0u;
+				commands[i * 5u + 3u] = 0u;
+				commands[i * 5u + 4u] = 0u;
+			}
+		} else {
+			device const SurfaceProof *surfaces = reinterpret_cast<device const SurfaceProof *>(d.proof + 240u);
+			for (uint i = 0u; i < d.surface_count; ++i) {
+				const uint4 cmd = surfaces[i].command;
+				const uint m = cmd.z;
+				const uint cnt = (mesh_variant_count != 0u) ? scratch[MESH_COUNT_OFFSET + m] : meta0;
+				const uint first = (mesh_variant_count != 0u) ? scratch[MESH_FIRST_OFFSET + m] : 0u;
+				if (cnt > 0u) {
+					commands[i * 5u] = cmd.y;
+					commands[i * 5u + 1u] = cnt;
+					if (cmd.x != 0u) {
+						commands[i * 5u + 4u] = first;
+					} else {
+						commands[i * 5u + 3u] = first;
+					}
+				}
+			}
+		}
+	}
+}
+)";
+	NS::Error *err = nullptr;
+	// Disable fast-math so IEEE-754 NaN/Inf/subnormal and ordered bounds checks match Vulkan bit-for-bit.
+	NS::SharedPtr<MTL::CompileOptions> options = make_shader_compile_options(device_properties->features.msl_target_version, false, false, true);
+	NS::SharedPtr<MTL::Library> lib = NS::TransferPtr(device->newLibrary(NS::String::string(PARTICLES_EXTERNAL_GUARD_FUSED_BATCH_MSL, NS::UTF8StringEncoding), options.get(), &err));
+	if (!lib) {
+		return;
+	}
+	NS::SharedPtr<MTL::Function> fn = NS::TransferPtr(lib->newFunction(MTLSTR("particles_external_guard_fused_batch")));
+	if (!fn) {
+		return;
+	}
+	NS::Error *pso_err = nullptr;
+	NS::SharedPtr<MTL::ComputePipelineState> pso = NS::TransferPtr(device->newComputePipelineState(fn.get(), &pso_err));
+	if (!pso) {
+		return;
+	}
+	particles_external_guard_fused_batch_pipeline = std::move(pso);
+	particles_external_guard_fused_batch_pipeline_raw.store(particles_external_guard_fused_batch_pipeline.get(), std::memory_order_release);
+}
+
+MTL::ComputePipelineState *RenderingDeviceDriverMetal::get_particles_external_guard_fused_batch_pipeline() {
+	if (unlikely(!particles_external_guard_fused_batch_pipeline_attempted.load(std::memory_order_acquire))) {
+		_ensure_particles_external_guard_fused_batch_pipeline_initialized();
+	}
+	return particles_external_guard_fused_batch_pipeline_raw.load(std::memory_order_acquire);
 }
 
 void RenderingDeviceDriverMetal::_check_capabilities() {
@@ -9865,6 +10450,13 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 
 	device_properties = memnew(MetalDeviceProperties(device));
 	_arg_buffer_arena.min_align = MAX(64u, (uint32_t)device_properties->limits.minUniformBufferOffsetAlignment);
+#if defined(IOS_ENABLED)
+	_arg_buffer_arena.chunk_size = tight_4gb_ios ? MDArgBufferArena::IOS_4GB_CHUNK_SIZE : MDArgBufferArena::IOS_CHUNK_SIZE;
+#elif defined(APPLE_EMBEDDED_ENABLED)
+	_arg_buffer_arena.chunk_size = MDArgBufferArena::IOS_CHUNK_SIZE;
+#else
+	_arg_buffer_arena.chunk_size = MDArgBufferArena::DEFAULT_CHUNK_SIZE;
+#endif
 	pixel_formats = memnew(PixelFormats(device, device_properties->features));
 	device_profile = device_profile_from_properties(device_properties);
 	resource_cache = std::make_unique<MDResourceCache>(device, *pixel_formats, device_properties->limits.maxPerStageBufferCount);

@@ -1762,17 +1762,26 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 
 					// Scan immediately-following setup instructions up to the next dispatch/barrier/
 					// pipeline-change to compute the exact set mask and push-constant coverage.
-					const ComputeListInstruction *next_inst = reinterpret_cast<const ComputeListInstruction *>(&p_instruction_data[next_cursor]);
-					const bool next_binds_pipeline = (next_inst->type == ComputeListInstruction::TYPE_BIND_PIPELINE);
+					uint32_t probe_cursor = next_cursor;
+					while (probe_cursor < p_instruction_data_size) {
+						const ComputeListInstruction *probe_inst = reinterpret_cast<const ComputeListInstruction *>(&p_instruction_data[probe_cursor]);
+						if (probe_inst->type == ComputeListInstruction::TYPE_UNIFORM_SET_PREPARE_FOR_USE) {
+							probe_cursor = GRAPH_ALIGN(probe_cursor + sizeof(ComputeListUniformSetPrepareForUseInstruction));
+						} else {
+							break;
+						}
+					}
+					const bool next_binds_pipeline = (probe_cursor < p_instruction_data_size) &&
+							(reinterpret_cast<const ComputeListInstruction *>(&p_instruction_data[probe_cursor])->type == ComputeListInstruction::TYPE_BIND_PIPELINE);
 					const RDD::PipelineID next_pipeline = next_binds_pipeline
-							? reinterpret_cast<const ComputeListBindPipelineInstruction *>(next_inst)->pipeline
+							? reinterpret_cast<const ComputeListBindPipelineInstruction *>(&p_instruction_data[probe_cursor])->pipeline
 							: RDD::PipelineID();
 
 					uint32_t covered_mask = 0u;
 					bool next_sets_push_constant = false;
 					uint32_t scan_cursor = next_binds_pipeline
-							? GRAPH_ALIGN(next_cursor + sizeof(ComputeListBindPipelineInstruction))
-							: next_cursor;
+							? GRAPH_ALIGN(probe_cursor + sizeof(ComputeListBindPipelineInstruction))
+							: probe_cursor;
 					while (scan_cursor < p_instruction_data_size) {
 						const ComputeListInstruction *scan_inst = reinterpret_cast<const ComputeListInstruction *>(&p_instruction_data[scan_cursor]);
 						if (scan_inst->type == ComputeListInstruction::TYPE_BIND_UNIFORM_SETS) {

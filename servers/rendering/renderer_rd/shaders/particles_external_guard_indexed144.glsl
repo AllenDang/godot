@@ -337,7 +337,9 @@ uint validate_vertex(uint v_index, bool previous, uint seg_ordinal, out uint fir
 		vec2 wx = add_interval(rounded_interval(pos.x, numeric_valid), vec2(disp_min.x, disp_max.x), numeric_valid);
 		vec2 wy = add_interval(rounded_interval(pos.y, numeric_valid), vec2(disp_min.y, disp_max.y), numeric_valid);
 		vec2 wz = add_interval(rounded_interval(pos.z, numeric_valid), vec2(disp_min.z, disp_max.z), numeric_valid);
-		bool inside_cull = contained(wx, wy, wz, proof.cull_min.xyz, proof.cull_max.xyz);
+		// Frame N-1 motion-history vertices live in Frame N-1's world volume (validated
+		// against previous_decl_min..previous_decl_max), not Frame N's recentered cull box.
+		bool inside_cull = previous || contained(wx, wy, wz, proof.cull_min.xyz, proof.cull_max.xyz);
 
 		vec2 lx = wx;
 		vec2 ly = wy;
