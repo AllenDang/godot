@@ -318,7 +318,6 @@ private:
 	std::atomic<const BufferInfo *> zero_staging_buffer_info{ nullptr };
 
 public:
-
 	virtual BufferID buffer_create(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, uint64_t p_frames_drawn) override final;
 	virtual bool buffer_set_texel_format(BufferID p_buffer, DataFormat p_format) override final;
 	virtual void buffer_free(BufferID p_buffer) override final;
