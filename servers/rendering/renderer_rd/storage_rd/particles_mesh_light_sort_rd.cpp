@@ -1761,6 +1761,10 @@ Error ParticlesMeshLightSortRD::_ensure_light_gpu_bridge(RenderingDevice *p_rd) 
 		return OK;
 	}
 	if (light_gpu_bridge_rd != nullptr && light_gpu_bridge_rd != p_rd) {
+		pending_evicted_light_uniform_sets.clear();
+		light_uniform_set_tick = 0;
+		light_uniform_set_pin_tick = 0;
+		light_uniform_set_epoch = 0;
 		for (uint32_t i = 0; i < UNIFORM_SET_CACHE_CAPACITY; ++i) {
 			light_uniform_set_cache[i] = CachedLightUniformSet{};
 		}

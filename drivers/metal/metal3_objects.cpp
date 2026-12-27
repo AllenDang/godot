@@ -2009,6 +2009,71 @@ bool MDCommandBuffer::wave_status_gather_batch(
 	return true;
 }
 
+void MDCommandBuffer::particles_external_guard_fused_batch(VectorView<RDD::ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst) {
+	(void)p_any_host_visible_dst;
+	const uint32_t total_count = p_descs.size();
+	if (unlikely(total_count == 0u)) {
+		return;
+	}
+	if (unlikely(sync_mode != RDM::SyncMode::Barriers || !device_driver->get_device_properties().features.supports_gpu_address)) {
+		ERR_FAIL_MSG("Metal 3 particles external guard fused batch requires Barriers mode and GPU address support.");
+	}
+	MTL::ComputePipelineState *pso = device_driver->get_particles_external_guard_fused_batch_pipeline();
+	ERR_FAIL_NULL_MSG(pso, "Metal 3 particles external guard fused batch pipeline is unavailable.");
+
+	static_assert(sizeof(RDD::ParticlesExternalGuardFusedDesc) == 144, "ParticlesExternalGuardFusedDesc must match MSL GuardFusedDesc size");
+	constexpr uint32_t MAX_DESCS_PER_CHUNK = MDRingBuffer::MAX_SINGLE_ALLOCATION_SIZE / uint32_t(sizeof(RDD::ParticlesExternalGuardFusedDesc));
+	static_assert(MAX_DESCS_PER_CHUNK > 0u, "MDRingBuffer::MAX_SINGLE_ALLOCATION_SIZE must hold at least one guard descriptor");
+
+	struct ChunkAlloc {
+		MDRingBuffer::Allocation alloc;
+		uint32_t count = 0;
+	};
+	thread_local LocalVector<ChunkAlloc> tls_chunks;
+	tls_chunks.clear();
+	for (uint32_t off = 0u; off < total_count; off += MAX_DESCS_PER_CHUNK) {
+		const uint32_t cnt = MIN(MAX_DESCS_PER_CHUNK, total_count - off);
+		const uint32_t bytes = cnt * uint32_t(sizeof(RDD::ParticlesExternalGuardFusedDesc));
+		MDRingBuffer::Allocation alloc = _scratch.allocate(bytes);
+		if (unlikely(!alloc.is_valid())) {
+			ERR_FAIL_MSG("Metal 3 ring buffer allocation failed for particles external guard fused batch.");
+		}
+		memcpy(alloc.ptr, p_descs.ptr() + off, bytes);
+		tls_chunks.push_back({ alloc, cnt });
+	}
+
+	compute_begin_pass();
+	MTL::ComputeCommandEncoder *enc = compute.encoder.get();
+	if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
+		_encode_residency(enc);
+	}
+	enc->setComputePipelineState(pso);
+	const uint32_t tg_x = MAX(1u, MIN(64u, uint32_t(pso->maxTotalThreadsPerThreadgroup())));
+	for (uint32_t ci = 0u; ci < tls_chunks.size(); ++ci) {
+		const ChunkAlloc &chunk = tls_chunks[ci];
+		enc->setBuffer(chunk.alloc.buffer, chunk.alloc.offset, 0);
+		enc->setBytes(&chunk.count, sizeof(uint32_t), 1);
+		enc->dispatchThreadgroups(MTL::Size((chunk.count + tg_x - 1u) / tg_x, 1, 1), MTL::Size(tg_x, 1, 1));
+	}
+	compute.barrier_since_last_compute_write = false;
+
+	compute.pipeline = nullptr;
+	compute.current_pipeline_writes_texture = false;
+	compute.dirty.set_flag(ComputeState::DIRTY_PIPELINE);
+	compute.dirty.clear_flag(ComputeState::DIRTY_PUSH);
+	push_constant_binding = MetalPushConstantBinding();
+	push_constant_data_len = 0;
+	compute.uniform_sets.clear();
+	compute.uniform_set_mask = 0;
+	compute.dynamic_offsets = 0;
+	compute.dirty.clear_flag(ComputeState::DIRTY_UNIFORMS);
+	memset(compute.bound_arg_buffers, 0, sizeof(compute.bound_arg_buffers));
+	memset(compute.bound_arg_offsets, 0, sizeof(compute.bound_arg_offsets));
+	compute.last_push_binding = UINT32_MAX;
+	compute.last_push_len = 0;
+	binding_cache.clear();
+}
+
 void MDCommandBuffer::copy_texture(RDD::TextureID p_src_texture, RDD::TextureID p_dst_texture, VectorView<RDD::TextureCopyRegion> p_regions) {
 	MTL::Texture *src = rid::get<RDM::TextureInfo>(p_src_texture)->texture.get();
 	MTL::Texture *dst = rid::get<RDM::TextureInfo>(p_dst_texture)->texture.get();

@@ -906,6 +906,10 @@ public:
 		}
 		return true;
 	}
+	virtual void particles_external_guard_fused_batch(VectorView<RDD::ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst) {
+		(void)p_descs;
+		(void)p_any_host_visible_dst;
+	}
 	virtual void copy_texture(RDD::TextureID p_src_texture, RDD::TextureID p_dst_texture, VectorView<RDD::TextureCopyRegion> p_regions) = 0;
 	virtual void copy_buffer_to_texture(RDD::BufferID p_src_buffer, RDD::TextureID p_dst_texture, VectorView<RDD::BufferTextureCopyRegion> p_regions) = 0;
 	virtual void copy_texture_to_buffer(RDD::TextureID p_src_texture, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferTextureCopyRegion> p_regions) = 0;

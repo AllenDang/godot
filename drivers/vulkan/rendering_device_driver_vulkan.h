@@ -200,6 +200,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	VkPipeline bda_scatter_copy_pipeline = VK_NULL_HANDLE;
 	VkPipeline bda_bulk_clear_pipeline = VK_NULL_HANDLE;
 	VkPipeline bda_particles_external_guard_fused_pipeline = VK_NULL_HANDLE;
+	VkPipeline bda_wave_status_gather_batch_pipeline = VK_NULL_HANDLE;
 	bool vulkan_memory_model_support = false;
 	bool vulkan_memory_model_device_scope_support = false;
 	AccelerationStructureCapabilities acceleration_structure_capabilities;
@@ -310,6 +311,13 @@ public:
 		uint64_t last_frame_mapped = 0;
 #endif
 	};
+
+private:
+	Mutex zero_staging_buffer_mutex;
+	BufferID zero_staging_buffer;
+	std::atomic<const BufferInfo *> zero_staging_buffer_info{ nullptr };
+
+public:
 
 	virtual BufferID buffer_create(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, uint64_t p_frames_drawn) override final;
 	virtual bool buffer_set_texel_format(BufferID p_buffer, DataFormat p_format) override final;
@@ -908,6 +916,10 @@ public:
 			VectorView<WaveStatusGatherDesc> p_gathers,
 			WaveCompletionCallback p_completion_callback,
 			void *p_completion_userdata) override final;
+	virtual bool command_wave_status_gather_batch(
+			CommandBufferID p_cmd_buffer,
+			VectorView<WaveStatusGatherBatchItem> p_items,
+			VectorView<WaveStatusGatherDesc> p_all_gathers) override final;
 	virtual void poll_wave_completions() override final;
 	virtual bool supports_compute_batch_transfers() const override final { return bda_transfer_capable; }
 	virtual bool supports_particles_external_guard_fused_batch() const override final;
@@ -915,6 +927,7 @@ public:
 
 private:
 	bool _bda_scratch_upload(CommandBufferInfo *p_cmd_buffer, const void *p_data, uint32_t p_bytes, uint64_t *r_address);
+	VkBuffer _get_zero_staging_vk_buffer();
 	void _command_clear_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears, bool p_wrap_compute_barriers);
 	void _command_copy_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies, bool p_wrap_compute_barriers);
 

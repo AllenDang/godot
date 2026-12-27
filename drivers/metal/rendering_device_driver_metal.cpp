@@ -63,6 +63,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdlib>
 #if TARGET_OS_OSX
 #include <fcntl.h>
 #include <signal.h>
@@ -3465,6 +3466,24 @@ bool RenderingDeviceDriverMetal::command_wave_status_gather_batch(
 		VectorView<WaveStatusGatherDesc> p_all_gathers) {
 	MDCommandBufferBase *cmd = (MDCommandBufferBase *)(p_cmd_buffer.id);
 	return cmd->wave_status_gather_batch(p_items, p_all_gathers);
+}
+
+bool RenderingDeviceDriverMetal::supports_particles_external_guard_fused_batch() const {
+	const char *disable_env = std::getenv("ANGE_VFX_DISABLE_METAL_GUARD_FUSED_BATCH");
+	if (unlikely(disable_env != nullptr && disable_env[0] == '1')) {
+		return false;
+	}
+	if (sync_mode != SyncMode::Barriers ||
+			device_properties == nullptr ||
+			!device_properties->features.supports_gpu_address) {
+		return false;
+	}
+	return const_cast<RenderingDeviceDriverMetal *>(this)->get_particles_external_guard_fused_batch_pipeline() != nullptr;
+}
+
+void RenderingDeviceDriverMetal::command_particles_external_guard_fused_batch(CommandBufferID p_cmd_buffer, VectorView<ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst) {
+	MDCommandBufferBase *cmd = (MDCommandBufferBase *)(p_cmd_buffer.id);
+	cmd->particles_external_guard_fused_batch(p_descs, p_any_host_visible_dst);
 }
 
 void RenderingDeviceDriverMetal::command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) {
@@ -9427,6 +9446,8 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 			status_gather_reduce_pipeline.reset();
 			status_gather_reduce_batch_pipeline_raw.store(nullptr, std::memory_order_release);
 			status_gather_reduce_batch_pipeline.reset();
+			particles_external_guard_fused_batch_pipeline_raw.store(nullptr, std::memory_order_release);
+			particles_external_guard_fused_batch_pipeline.reset();
 		}
 		compute_pso_keys_by_library.clear();
 		failed_compute_pso_keys_by_library.clear();
@@ -9893,7 +9914,7 @@ kernel void status_gather_reduce_batch(
 	NS::Error *err = nullptr;
 	NS::SharedPtr<MTL::CompileOptions> options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
 	NS::SharedPtr<MTL::Library> lib = NS::TransferPtr(device->newLibrary(NS::String::string(STATUS_GATHER_REDUCE_MSL, NS::UTF8StringEncoding), options.get(), &err));
-	if (!lib || err != nullptr) {
+	if (!lib) {
 		return;
 	}
 	auto create_pso = [&](NS::String *p_fn_name) -> NS::SharedPtr<MTL::ComputePipelineState> {
@@ -9930,6 +9951,417 @@ MTL::ComputePipelineState *RenderingDeviceDriverMetal::get_status_gather_reduce_
 		_ensure_status_gather_reduce_pipelines_initialized();
 	}
 	return status_gather_reduce_batch_pipeline_raw.load(std::memory_order_acquire);
+}
+
+void RenderingDeviceDriverMetal::_ensure_particles_external_guard_fused_batch_pipeline_initialized() {
+	MutexLock lock(particles_external_guard_fused_batch_pipeline_mutex);
+	if (particles_external_guard_fused_batch_pipeline_attempted.load(std::memory_order_relaxed)) {
+		return;
+	}
+	struct MarkAttemptedOnExit {
+		std::atomic<bool> &flag;
+		~MarkAttemptedOnExit() { flag.store(true, std::memory_order_release); }
+	} mark_attempted{ particles_external_guard_fused_batch_pipeline_attempted };
+	if (device == nullptr || device_properties == nullptr || !device_properties->features.supports_gpu_address) {
+		return;
+	}
+	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+	static constexpr const char *PARTICLES_EXTERNAL_GUARD_FUSED_BATCH_MSL = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint FLAG_INDEXED144 = 1u << 0;
+constant uint FLAG_INSTANCE64 = 1u << 1;
+constant uint FLAG_MODE_EMPTY = 1u << 2;
+constant uint FLAG_MOTION_DISABLED = 1u << 3;
+constant uint FLAG_AUX_PARAMS_ENABLED = 1u << 4;
+
+constant uint EXTERNAL_MAX_SURFACES = 2048u;
+constant uint SOURCE_FAULT = 1u;
+constant uint COUNT_FAULT = 2u;
+constant uint META_FAULT = 4u;
+constant uint NUMERIC_FAULT = 16u;
+constant uint MAX_MESH_VARIANTS = 8u;
+constant uint MESH_FIRST_OFFSET = 16u;
+constant uint MESH_COUNT_OFFSET = 24u;
+constant uint INDICES_PER_SEGMENT = 6u;
+constant uint SOFT_BOUNDS_CULL_FLAG = 1u;
+
+struct GuardFusedDesc {
+	device const uint *output_meta;
+	device const uint *source_count;
+	device const uint *source_gate0;
+	device const uint *source_gate1;
+	device const uint *source_gate2;
+	device const uint *source_gate3;
+	device const uchar *proof;
+	device uint *scratch;
+	device uint *status;
+	device uint *commands;
+	uint output_meta_words;
+	uint source_count_words;
+	uint source_gate0_words;
+	uint source_gate1_words;
+	uint source_gate2_words;
+	uint source_gate3_words;
+	uint proof_surfaces_len;
+	uint scratch_words;
+	uint status_words;
+	uint commands_words;
+	uint capacity;
+	uint sequence_low;
+	uint sequence_high;
+	uint surface_count;
+	uint flags;
+	uint reserved;
+};
+
+struct ProofHeader {
+	float4 current_decl_min;
+	float4 current_decl_max;
+	float4 previous_decl_min;
+	float4 previous_decl_max;
+	float4 cull_min;
+	float4 cull_max;
+	float4 current_host_inverse_rows[3];
+	float4 previous_host_inverse_rows[3];
+	uint4 source_accessor;
+	uint4 source_gate_words;
+	uint4 options;
+};
+
+struct SurfaceProof {
+	float4 current_mesh_min;
+	float4 current_mesh_max;
+	float4 current_displacement_min;
+	float4 current_displacement_max;
+	float4 previous_mesh_min;
+	float4 previous_mesh_max;
+	float4 previous_displacement_min;
+	float4 previous_displacement_max;
+	uint4 command;
+};
+
+struct RibbonSurfaceProof {
+	float4 current_displacement_min;
+	float4 current_displacement_max;
+	float4 previous_displacement_min;
+	float4 previous_displacement_max;
+	uint4 command;
+};
+
+static_assert(sizeof(GuardFusedDesc) == 144, "GuardFusedDesc must be 144 bytes");
+static_assert(sizeof(ProofHeader) == 240, "ProofHeader must be 240 bytes");
+static_assert(sizeof(SurfaceProof) == 144, "SurfaceProof must be 144 bytes");
+static_assert(sizeof(RibbonSurfaceProof) == 80, "RibbonSurfaceProof must be 80 bytes");
+
+static inline uint finite_vec3_bad(float3 v) {
+	uint3 m = uint3(as_type<uint>(v.x), as_type<uint>(v.y), as_type<uint>(v.z)) & uint3(0x7fffffffu);
+	return uint(!all(m < uint3(0x7f800000u))) | uint(!all((m - uint3(1u)) >= uint3(0x007fffffu)));
+}
+
+static inline uint finite_vec4_bad(float4 v) {
+	uint4 m = as_type<uint4>(v) & uint4(0x7fffffffu);
+	return uint(!all(m < uint4(0x7f800000u))) | uint(!all((m - uint4(1u)) >= uint4(0x007fffffu)));
+}
+
+static inline uint bounds_shape_bad(float4 lower, float4 upper, bool strict) {
+	uint cmp_bad = strict ? uint(!all(lower.xyz < upper.xyz)) : uint(!all(lower.xyz <= upper.xyz));
+	return finite_vec3_bad(lower.xyz) | finite_vec3_bad(upper.xyz) |
+			uint((as_type<uint>(lower.w) | as_type<uint>(upper.w)) != 0u) | cmp_bad;
+}
+
+kernel void particles_external_guard_fused_batch(
+		device const GuardFusedDesc *descs [[buffer(0)]],
+		constant uint &desc_count [[buffer(1)]],
+		uint idx [[thread_position_in_grid]]) {
+	if (idx >= desc_count) {
+		return;
+	}
+	const GuardFusedDesc d = descs[idx];
+	if (d.scratch_words < 16u || d.status_words < 8u) {
+		return;
+	}
+
+	const bool is_indexed144 = (d.flags & FLAG_INDEXED144) != 0u;
+	const bool is_instance64 = (d.flags & FLAG_INSTANCE64) != 0u;
+	const bool mode_empty = (d.flags & FLAG_MODE_EMPTY) != 0u;
+	const bool motion_disabled = (d.flags & FLAG_MOTION_DISABLED) != 0u;
+	const bool aux_enabled = (d.flags & FLAG_AUX_PARAMS_ENABLED) != 0u;
+
+	device uint *scratch = d.scratch;
+	device uint *status = d.status;
+	device uint *commands = d.commands;
+	device const ProofHeader *proof_hdr = reinterpret_cast<device const ProofHeader *>(d.proof);
+
+	for (uint i = 0u; i < 16u; ++i) {
+		scratch[i] = 0u;
+	}
+	scratch[9] = 0xffffffffu;
+	scratch[11] = d.surface_count;
+
+	const uint4 source_accessor = proof_hdr->source_accessor;
+	const uint4 source_gate_words = proof_hdr->source_gate_words;
+	const uint4 options = proof_hdr->options;
+	const uint mesh_variant_count = is_indexed144 ? 0u : options.z;
+
+	if (!is_indexed144) {
+		scratch[12] = mesh_variant_count;
+		if (d.scratch_words >= 32u) {
+			for (uint m = 0u; m < MAX_MESH_VARIANTS; ++m) {
+				scratch[MESH_FIRST_OFFSET + m] = 0xffffffffu;
+				scratch[MESH_COUNT_OFFSET + m] = 0u;
+			}
+		}
+	}
+
+	const bool valid_surface_span = (uint(d.surface_count > 0u) &
+			uint(d.surface_count <= EXTERNAL_MAX_SURFACES) &
+			uint(d.surface_count <= d.commands_words / 5u) &
+			uint(d.surface_count <= d.proof_surfaces_len)) != 0u;
+
+	uint initial_fault = 0u;
+	if (mode_empty && d.capacity != 0u) {
+		initial_fault |= COUNT_FAULT;
+	}
+	const uint max_capacity = is_indexed144 ? (1u << 18u) : (1u << 20u);
+	if (!valid_surface_span || d.capacity > max_capacity) {
+		initial_fault |= META_FAULT;
+	}
+
+	const uint expected_profile = is_indexed144 ? 2u : (is_instance64 ? 6u : 1u);
+	uint meta0 = 0u;
+	if (d.output_meta_words < 8u) {
+		initial_fault |= META_FAULT;
+	} else {
+		device const uint *output_meta = d.output_meta;
+		const uint m0 = output_meta[0];
+		const uint m1 = output_meta[1];
+		const uint m2 = output_meta[2];
+		const uint m3 = output_meta[3];
+		const uint m4 = output_meta[4];
+		const uint m5 = output_meta[5];
+		const uint m6 = output_meta[6];
+		const uint m7 = output_meta[7];
+		scratch[0] = m0;
+		scratch[1] = m1;
+		scratch[2] = m2;
+		scratch[3] = m3;
+		scratch[4] = m4;
+		scratch[5] = m5;
+		scratch[6] = m6;
+		scratch[7] = m7;
+		meta0 = m0;
+		if (m3 != 0u) {
+			initial_fault |= SOURCE_FAULT;
+		}
+		if ((uint(m0 > d.capacity) | uint(m4 != d.capacity)) != 0u) {
+			initial_fault |= COUNT_FAULT;
+		}
+		if ((m1 | m2 | (m5 ^ expected_profile) | (m6 ^ d.sequence_low) | (m7 ^ d.sequence_high)) != 0u) {
+			initial_fault |= META_FAULT;
+		}
+	}
+
+	if (source_accessor.x >= d.source_count_words) {
+		initial_fault |= SOURCE_FAULT;
+	} else if (d.source_count[source_accessor.x] != meta0) {
+		initial_fault |= COUNT_FAULT;
+	}
+
+	if (source_gate_words.x >= d.source_gate0_words) {
+		initial_fault |= SOURCE_FAULT;
+	} else if (d.source_gate0[source_gate_words.x] != 0u) {
+		initial_fault |= SOURCE_FAULT;
+	}
+	if (source_gate_words.y >= d.source_gate1_words) {
+		initial_fault |= SOURCE_FAULT;
+	} else if (d.source_gate1[source_gate_words.y] != 0u) {
+		initial_fault |= SOURCE_FAULT;
+	}
+	if (source_gate_words.z >= d.source_gate2_words) {
+		initial_fault |= SOURCE_FAULT;
+	} else if (d.source_gate2[source_gate_words.z] != 0u) {
+		initial_fault |= SOURCE_FAULT;
+	}
+	if (source_gate_words.w >= d.source_gate3_words) {
+		initial_fault |= SOURCE_FAULT;
+	} else if (d.source_gate3[source_gate_words.w] != 0u) {
+		initial_fault |= SOURCE_FAULT;
+	}
+
+	const bool check_prev = is_indexed144 ? (options.x == 1u) : (options.x != 0u);
+
+	uint profile_bad;
+	if (is_indexed144) {
+		profile_bad = options.y | options.z;
+	} else {
+		const uint aux_bad = uint(aux_enabled ? (options.y != 1u) : (options.y != 0u));
+		const uint multi_mesh_bad = uint(mesh_variant_count != 0u) &
+				(uint(is_instance64) | uint(mesh_variant_count < 2u) | uint(mesh_variant_count > MAX_MESH_VARIANTS) |
+						uint(d.surface_count < mesh_variant_count) | uint(d.scratch_words < 32u));
+		profile_bad = aux_bad | uint(options.y > 1u) | multi_mesh_bad;
+	}
+
+	const uint hdr_bad = (uint(motion_disabled) & uint(options.x != 0u)) |
+			source_accessor.y | source_accessor.z |
+			uint(source_accessor.w < 1u) | uint(source_accessor.w > 2u) |
+			uint(options.x > 1u) | profile_bad | (options.w & ~SOFT_BOUNDS_CULL_FLAG) |
+			bounds_shape_bad(proof_hdr->current_decl_min, proof_hdr->current_decl_max, true) |
+			(check_prev ? bounds_shape_bad(proof_hdr->previous_decl_min, proof_hdr->previous_decl_max, true) : 0u) |
+			bounds_shape_bad(proof_hdr->cull_min, proof_hdr->cull_max, true);
+	if (hdr_bad != 0u) {
+		initial_fault |= META_FAULT;
+	}
+
+	uint inv_bad = 0u;
+	for (uint row = 0u; row < 3u; ++row) {
+		inv_bad |= finite_vec4_bad(proof_hdr->current_host_inverse_rows[row]);
+		if (check_prev) {
+			inv_bad |= finite_vec4_bad(proof_hdr->previous_host_inverse_rows[row]);
+		}
+	}
+	if (inv_bad != 0u) {
+		initial_fault |= NUMERIC_FAULT;
+	}
+
+	const uint surf_loop_count = min(min(d.surface_count, EXTERNAL_MAX_SURFACES), d.proof_surfaces_len);
+	if (is_indexed144) {
+		device const RibbonSurfaceProof *surfaces = reinterpret_cast<device const RibbonSurfaceProof *>(d.proof + 240u);
+		for (uint i = 0u; i < surf_loop_count; ++i) {
+			const RibbonSurfaceProof bound = surfaces[i];
+			const uint bad = bounds_shape_bad(bound.current_displacement_min, bound.current_displacement_max, false) |
+					(check_prev ? bounds_shape_bad(bound.previous_displacement_min, bound.previous_displacement_max, false) : 0u) |
+					(bound.command.x ^ 1u) | (bound.command.y ^ INDICES_PER_SEGMENT) | bound.command.z | bound.command.w;
+			if (bad != 0u) {
+				initial_fault |= META_FAULT;
+			}
+		}
+	} else {
+		device const SurfaceProof *surfaces = reinterpret_cast<device const SurfaceProof *>(d.proof + 240u);
+		uint surface_mesh_mask = 0u;
+		for (uint i = 0u; i < surf_loop_count; ++i) {
+			const SurfaceProof bound = surfaces[i];
+			const uint invalid_mesh_index = mesh_variant_count != 0u ? uint(bound.command.z >= mesh_variant_count) : uint(bound.command.z != 0u);
+			const uint bad = bounds_shape_bad(bound.current_mesh_min, bound.current_mesh_max, false) |
+					(check_prev ? bounds_shape_bad(bound.previous_mesh_min, bound.previous_mesh_max, false) : 0u) |
+					bounds_shape_bad(bound.current_displacement_min, bound.current_displacement_max, false) |
+					(check_prev ? bounds_shape_bad(bound.previous_displacement_min, bound.previous_displacement_max, false) : 0u) |
+					uint(bound.command.x > 1u) | uint(bound.command.y == 0u) | invalid_mesh_index | bound.command.w;
+			if (bad != 0u) {
+				initial_fault |= META_FAULT;
+			} else if (mesh_variant_count != 0u && mesh_variant_count <= MAX_MESH_VARIANTS) {
+				surface_mesh_mask |= (1u << bound.command.z);
+			}
+		}
+		if (mesh_variant_count >= 2u && mesh_variant_count <= MAX_MESH_VARIANTS &&
+				surface_mesh_mask != ((1u << mesh_variant_count) - 1u)) {
+			initial_fault |= META_FAULT;
+		}
+	}
+
+	scratch[10] = initial_fault;
+	uint fault_bits = initial_fault;
+	uint fault_ordinal = (initial_fault != 0u) ? 0u : 0xffffffffu;
+
+	if (!valid_surface_span || (!is_indexed144 && mesh_variant_count != 0u && d.scratch_words < 32u)) {
+		fault_bits |= META_FAULT;
+		fault_ordinal = 0u;
+	}
+	if (!is_indexed144 && fault_bits == 0u && mesh_variant_count != 0u && meta0 != 0u) {
+		uint total_mesh_count = 0u;
+		uint expected_next = 0u;
+		for (uint m = 0u; m < mesh_variant_count; ++m) {
+			const uint m_cnt = scratch[MESH_COUNT_OFFSET + m];
+			const uint m_first = scratch[MESH_FIRST_OFFSET + m];
+			if (m_cnt > 0u) {
+				if (m_first != expected_next || m_cnt > meta0 - expected_next) {
+					fault_bits |= META_FAULT;
+					fault_ordinal = 0u;
+					break;
+				}
+				expected_next += m_cnt;
+			}
+			total_mesh_count += m_cnt;
+		}
+		if (total_mesh_count != meta0) {
+			fault_bits |= META_FAULT;
+			fault_ordinal = 0u;
+		}
+	}
+
+	scratch[8] = fault_bits;
+	scratch[9] = fault_ordinal;
+
+	status[0] = fault_bits;
+	status[1] = (fault_bits == 0u) ? meta0 : 0u;
+	status[2] = 0u;
+	status[3] = 0u;
+	status[4] = d.sequence_low;
+	status[5] = d.sequence_high;
+	status[6] = is_indexed144 ? 2u : 1u;
+	status[7] = 0u;
+
+	const uint clear_words = min(EXTERNAL_MAX_SURFACES * 5u, d.commands_words);
+	for (uint i = 0u; i < clear_words; ++i) {
+		commands[i] = 0u;
+	}
+
+	if (fault_bits == 0u && meta0 != 0u) {
+		if (is_indexed144) {
+			for (uint i = 0u; i < d.surface_count; ++i) {
+				commands[i * 5u + 0u] = meta0 * INDICES_PER_SEGMENT;
+				commands[i * 5u + 1u] = 1u;
+				commands[i * 5u + 2u] = 0u;
+				commands[i * 5u + 3u] = 0u;
+				commands[i * 5u + 4u] = 0u;
+			}
+		} else {
+			device const SurfaceProof *surfaces = reinterpret_cast<device const SurfaceProof *>(d.proof + 240u);
+			for (uint i = 0u; i < d.surface_count; ++i) {
+				const uint4 cmd = surfaces[i].command;
+				const uint m = cmd.z;
+				const uint cnt = (mesh_variant_count != 0u) ? scratch[MESH_COUNT_OFFSET + m] : meta0;
+				const uint first = (mesh_variant_count != 0u) ? scratch[MESH_FIRST_OFFSET + m] : 0u;
+				if (cnt > 0u) {
+					commands[i * 5u] = cmd.y;
+					commands[i * 5u + 1u] = cnt;
+					if (cmd.x != 0u) {
+						commands[i * 5u + 4u] = first;
+					} else {
+						commands[i * 5u + 3u] = first;
+					}
+				}
+			}
+		}
+	}
+}
+)";
+	NS::Error *err = nullptr;
+	// Disable fast-math so IEEE-754 NaN/Inf/subnormal and ordered bounds checks match Vulkan bit-for-bit.
+	NS::SharedPtr<MTL::CompileOptions> options = make_shader_compile_options(device_properties->features.msl_target_version, false, false, true);
+	NS::SharedPtr<MTL::Library> lib = NS::TransferPtr(device->newLibrary(NS::String::string(PARTICLES_EXTERNAL_GUARD_FUSED_BATCH_MSL, NS::UTF8StringEncoding), options.get(), &err));
+	if (!lib) {
+		return;
+	}
+	NS::SharedPtr<MTL::Function> fn = NS::TransferPtr(lib->newFunction(MTLSTR("particles_external_guard_fused_batch")));
+	if (!fn) {
+		return;
+	}
+	NS::Error *pso_err = nullptr;
+	NS::SharedPtr<MTL::ComputePipelineState> pso = NS::TransferPtr(device->newComputePipelineState(fn.get(), &pso_err));
+	if (!pso) {
+		return;
+	}
+	particles_external_guard_fused_batch_pipeline = std::move(pso);
+	particles_external_guard_fused_batch_pipeline_raw.store(particles_external_guard_fused_batch_pipeline.get(), std::memory_order_release);
+}
+
+MTL::ComputePipelineState *RenderingDeviceDriverMetal::get_particles_external_guard_fused_batch_pipeline() {
+	if (unlikely(!particles_external_guard_fused_batch_pipeline_attempted.load(std::memory_order_acquire))) {
+		_ensure_particles_external_guard_fused_batch_pipeline_initialized();
+	}
+	return particles_external_guard_fused_batch_pipeline_raw.load(std::memory_order_acquire);
 }
 
 void RenderingDeviceDriverMetal::_check_capabilities() {

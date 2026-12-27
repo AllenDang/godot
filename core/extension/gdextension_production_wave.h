@@ -119,6 +119,7 @@ struct CompiledProductionWave {
 		HashMap<uint32_t, LocalVector<uint32_t>> set_patch_offsets;
 		uint32_t dispatch_count = 0;
 		uint32_t barrier_count = 0;
+		uint32_t min_required_param_slab_bytes = 0;
 	};
 
 	uint64_t wave_serial = 0;

@@ -1472,7 +1472,20 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					attachment->persistent_set_mark_evicted(entry);
 					cleanup_wave_on_error(true);
 				} else {
-					// Attachment was already closed; clear wave without touching attachment.
+					// Attachment was already closed; detach qualification return, free RID/entry, and clear wave without touching attachment.
+					entry->physical.use_closed.store(true, std::memory_order_release);
+					if (RenderingDevice::UniformSet *us = rd->uniform_set_owner.get_or_null(rid)) {
+						if (us->qualification_return == &entry->physical) {
+							us->qualification_return = nullptr;
+						}
+					}
+					if (entry->physical.event_capacity_reserved) {
+						rd->_qualification_release_free_event(&entry->physical);
+					}
+					memdelete(entry);
+					unlock_mutex_for_call();
+					rd->free_rid(rid);
+					relock_mutex_after_call();
 					cleanup_wave_on_error(false);
 				}
 				return fail(3u, wave_result(ERR_BUSY, 16u));
@@ -1560,6 +1573,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			}
 			CompiledProductionWave::BankPlan &bank = wave->banks[b];
 			bank.scatter_copies.push_back({ sc.src_slab_offset, sc.byte_size, sc.dst_byte_offset, dst_rs.buffer->driver_id });
+			const uint32_t req_end = sc.src_slab_offset + sc.byte_size;
+			if (req_end > bank.min_required_param_slab_bytes) {
+				bank.min_required_param_slab_bytes = req_end;
+			}
 			push_unique_tracker(bank.upload_dst_trackers, upload_dst_seen[b], dst_rs.buffer->draw_tracker);
 		}
 	}
@@ -2294,8 +2311,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 	}
 
 	const uint32_t parity_bank = wave->dual_parity ? (p_input->parity_bank & 1u) : 0u;
-
-	if (p_input->param_slab_bytes > wave->param_slab_bytes) {
+	const CompiledProductionWave::BankPlan &exec_bank_check = wave->banks[parity_bank];
+	if (p_input->param_slab_bytes > wave->param_slab_bytes ||
+			(!exec_bank_check.scatter_copies.is_empty() && p_input->param_slab_bytes < exec_bank_check.min_required_param_slab_bytes)) {
 		r_result->status = wave_result(ERR_INVALID_PARAMETER, 2u);
 		return r_result->status;
 	}
@@ -3639,7 +3657,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 		}
 
 		const uint32_t parity_bank = wave->dual_parity ? (in.parity_bank & 1u) : 0u;
-		if (in.param_slab_bytes > wave->param_slab_bytes) {
+		const CompiledProductionWave::BankPlan &exec_bank_check = wave->banks[parity_bank];
+		if (in.param_slab_bytes > wave->param_slab_bytes ||
+				(!exec_bank_check.scatter_copies.is_empty() && in.param_slab_bytes < exec_bank_check.min_required_param_slab_bytes)) {
 			r_result->status = wave_result(ERR_INVALID_PARAMETER, 2u);
 			continue;
 		}
