@@ -2637,10 +2637,37 @@ uint32_t ParticlesStorage::particles_external_select_fast_refresh_slot(const Ext
 		}
 		const bool is_adopted = cand.state == ExternalOutputOwner::LeaseState::ADOPTED;
 		const bool is_sealed = cand.state == ExternalOutputOwner::LeaseState::SEALED_RECORDED;
-		if ((!is_adopted && !is_sealed) || cand.storage == nullptr ||
+		const bool requires_adopted_draw =
+				ExternalOutputConfig::is_instance_profile(p_owner.config.profile) ||
+				p_owner.config.profile == ExternalOutputConfig::INDEXED_144;
+		if ((!is_adopted && (requires_adopted_draw || !is_sealed)) || cand.storage == nullptr ||
 				cand.publication_closed || cand.pass_uses_closed ||
 				cand.original_pin.is_empty() || p_owner.preparation_request(i) == nullptr) {
 			continue;
+		}
+		// Draw-pass profiles (INSTANCE_192 / INDEXED_144) must have completed at least one
+		// draw-side pipeline preparation & adoption before entering in-place Fast Refresh.
+		// Otherwise an un-adopted SEALED_RECORDED slot created during boot prewarm or before
+		// shader readiness gets reused in-place forever without updating native_camera_source
+		// or building a READY pipeline row, causing acquire_camera_view() to return ERR_UNAVAILABLE
+		// on every subsequent gameplay frame.
+		if (requires_adopted_draw && p_owner.config.capacity > 0) {
+			bool has_ready_row = false;
+			if (p_owner.preparation_rows && p_owner.preparation_capacity) {
+				for (uint32_t r = 0; r < p_owner.preparation_capacity; ++r) {
+					const auto &row = p_owner.preparation_rows[r];
+					if (row.owner == &p_owner && row.owner_slot == i &&
+							row.tuple_state == ExternalPipelinePreparation::TupleState::READY &&
+							row.finish_complete && row.finish_error == OK &&
+							row.backend_error == OK && row.pipeline_sealed) {
+						has_ready_row = true;
+						break;
+					}
+				}
+			}
+			if (!has_ready_row) {
+				continue;
+			}
 		}
 		if (!fast_refresh_slot_presentation_valid(cand.scene_cull_viewport, cand.request.common.current_camera_token.view_id, cand.request.view_epoch)) {
 			continue;

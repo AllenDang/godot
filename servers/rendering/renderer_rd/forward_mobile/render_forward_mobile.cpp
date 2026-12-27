@@ -4499,7 +4499,7 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 		// The original row retains preparation errors and partial custody. Only
 		// the in-list resolver can accept a complete ready row for this key.
 		const Error prep_err = external_pipeline_prepare_for_view(surface, view, item.request, preparation, true);
-		if (prep_err != OK) {
+		if (prep_err != OK && prep_err != ERR_BUSY) {
 			static std::atomic<uint64_t> external_prep_err_count{ 0 };
 			const uint64_t count = external_prep_err_count.fetch_add(1, std::memory_order_relaxed) + 1;
 			if (count <= 4 || (count & (count - 1)) == 0) {

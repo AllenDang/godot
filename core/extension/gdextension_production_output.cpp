@@ -455,10 +455,15 @@ Error Registry::production_output_preparation_validate_locked(ProductionOutputPi
 						(backend == Backend::ANGE_UNIFIED && scene == RenderAngeUnified::get_singleton()));
 		const auto &capture = action.preinput_camera_source;
 		const uint64_t seal_ordinal = action.output_plan.seal_action_ordinal;
+		const bool adopted_replay_reuse = retained_tuple &&
+				slot.state == RendererRD::ExternalOutputOwner::LeaseState::ADOPTED &&
+				preparation->tuple_state == RendererRD::ExternalPipelinePreparation::TupleState::READY &&
+				preparation->finish_complete && preparation->pipeline_sealed;
 		if (!packet || slot.publication_closed || !slot.guard_resources_ready || !action.output_plan_prepared || !action.output_guard_complete ||
 				action.output_camera_pending || action.preinput_camera_returned || seal_ordinal <= action_ordinal || seal_ordinal >= request.action_count ||
 				!backend_matches || selected_view->flattened_surface != surface_ordinal ||
-				capture.is_null() || capture != slot.native_camera_source || capture != owner.view_cells[selected_view->view_cell].camera_source ||
+				capture.is_null() || capture != slot.native_camera_source ||
+				(!adopted_replay_reuse && capture != owner.view_cells[selected_view->view_cell].camera_source) ||
 				capture->get_viewport() != action.camera_ready_viewport) {
 			return ERR_UNAUTHORIZED;
 		}
@@ -470,15 +475,24 @@ Error Registry::production_output_preparation_validate_locked(ProductionOutputPi
 				!seal.original_append.operation_bound || !same_original_operation_identity(seal.original_append.operation, operation)) {
 			return ERR_UNAUTHORIZED;
 		}
-		if (!request.native_stage_budget.deadline_micros ||
-				(!production_native_stage_budget_is_latched_locked(request) && OS::get_singleton()->get_ticks_usec() >= request.native_stage_budget.deadline_micros)) {
+		if (!adopted_replay_reuse &&
+				(!request.native_stage_budget.deadline_micros ||
+						(!production_native_stage_budget_is_latched_locked(request) && OS::get_singleton()->get_ticks_usec() >= request.native_stage_budget.deadline_micros))) {
 			return ERR_BUSY;
 		}
 		// Compare the already cached Ref without creating a new camera source.
 		const auto *viewport = RSG::viewport ? RSG::viewport->viewport_owner.get_or_null(capture->get_viewport()) : nullptr;
 		const auto &key = capture->get_presentation_key();
 		const auto &invocation = capture->get_invocation();
-		if (!viewport || !viewport->presentation_registered || !viewport->captured_camera_data_valid || viewport->captured_camera != capture ||
+		if (adopted_replay_reuse) {
+			if (!viewport || !viewport->presentation_registered ||
+					viewport->presentation_key.view_id != key.view_id ||
+					viewport->presentation_key.view_epoch != key.view_epoch ||
+					viewport->camera != invocation.camera || viewport->render_buffers != invocation.render_buffers || viewport->render_target != invocation.render_target ||
+					viewport->view_count != invocation.view_count || viewport->use_xr != invocation.use_xr) {
+				return ERR_UNAUTHORIZED;
+			}
+		} else if (!viewport || !viewport->presentation_registered || !viewport->captured_camera_data_valid || viewport->captured_camera != capture ||
 				viewport->current_camera_token != capture->get_token() || viewport->presentation_key.view_id != key.view_id ||
 				viewport->presentation_key.view_epoch != key.view_epoch || viewport->presentation_key.present_seq != key.present_seq ||
 				viewport->camera != invocation.camera || viewport->render_buffers != invocation.render_buffers || viewport->render_target != invocation.render_target ||
