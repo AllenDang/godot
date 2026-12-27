@@ -1190,7 +1190,7 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 					const RD::FramebufferFormatID composite_target_fb =
 							(last_external_separate_transparent_fb_format != RD::INVALID_FORMAT_ID)
 							? last_external_separate_transparent_fb_format
-							: ((color_subpass == 0u) ? color_fb_format : RD::INVALID_FORMAT_ID);
+							: ((color_subpass == 0u) ? color_fb_format : RD::FramebufferFormatID(RD::INVALID_FORMAT_ID));
 					copy_fx->warm_half_res_alpha_pipelines(composite_target_fb, half_depth_fmt);
 					const uint32_t color_only_usage = RenderSceneBuffersRD::get_color_usage_bits(false, false, _render_buffers_can_be_storage());
 					auto warm_color_only_composite = [&](RD::DataFormat p_color_fmt) {

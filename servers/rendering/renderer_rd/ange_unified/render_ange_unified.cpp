@@ -2450,14 +2450,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				// once depth/screen-reading particles flip tile_output/separate_transparents.
 				if (!using_engine_taau) {
 					const RID sep_fb = rb_data->get_single_forward_fb(resolve_depth);
-					last_external_separate_transparent_fb_format = sep_fb.is_valid() ? RD::get_singleton()->framebuffer_get_format(sep_fb) : RD::INVALID_FORMAT_ID;
+					last_external_separate_transparent_fb_format = sep_fb.is_valid() ? RD::get_singleton()->framebuffer_get_format(sep_fb) : RD::FramebufferFormatID(RD::INVALID_FORMAT_ID);
 				} else {
 					last_external_separate_transparent_fb_format = RD::INVALID_FORMAT_ID;
 				}
 				if (tile_output && !defer_fog) {
 					uint32_t non_tile_subpass = 0u;
 					const RID non_tile_fb = rb_data->get_main_multipass_fb(RID(), use_flora_tile_vis, flora_desktop_compute, flora_has_velocity, fused_water_layout, fog_subpass_mode, &non_tile_subpass);
-					last_external_non_tile_opaque_fb_format = non_tile_fb.is_valid() ? RD::get_singleton()->framebuffer_get_format(non_tile_fb) : RD::INVALID_FORMAT_ID;
+					last_external_non_tile_opaque_fb_format = non_tile_fb.is_valid() ? RD::get_singleton()->framebuffer_get_format(non_tile_fb) : RD::FramebufferFormatID(RD::INVALID_FORMAT_ID);
 					last_external_non_tile_opaque_subpass = non_tile_subpass;
 				} else {
 					last_external_non_tile_opaque_fb_format = RD::INVALID_FORMAT_ID;
