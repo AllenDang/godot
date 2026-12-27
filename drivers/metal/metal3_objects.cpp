@@ -691,6 +691,245 @@ void MDCommandBuffer::clear_buffer(RDD::BufferID p_buffer, uint64_t p_offset, ui
 	blit_enc->fillBuffer(buffer->buffer.get(), NS::Range(p_offset, p_size), 0);
 }
 
+void MDCommandBuffer::clear_buffer_batch(VectorView<RDD::BufferBatchClear> p_clears) {
+	const uint32_t count = p_clears.size();
+	if (count == 0u) {
+		return;
+	}
+	ERR_FAIL_COND(!p_clears.ptr());
+
+	// Fast path on Metal 3 Barriers mode (Apple Silicon with GPU addresses & heap residency):
+	// Collapse hundreds/thousands of serial blit fillBuffer() calls into 1-2 coalesced uint4
+	// compute dispatches (small <= 1 KiB, bulk > 1 KiB) inside the active compute encoder.
+	if (device_driver->supports_compute_batch_transfers()) {
+		MTL::ComputePipelineState *small_pso = device_driver->get_scatter_clear_small_pipeline();
+		MTL::ComputePipelineState *bulk_pso = device_driver->get_scatter_clear_bulk_pipeline();
+		if (likely(small_pso != nullptr)) {
+			const bool can_use_bulk = (bulk_pso != nullptr && bulk_pso->maxTotalThreadsPerThreadgroup() >= 64u);
+
+			struct ScatterClearDesc {
+				uint64_t dst_addr;
+				uint32_t size_bytes;
+				uint32_t align16;
+			};
+			static_assert(sizeof(ScatterClearDesc) == 16, "ScatterClearDesc must match MSL struct size");
+
+			static constexpr uint64_t SMALL_CLEAR_MAX_BYTES = 1024ull;
+			static constexpr uint64_t SMALL_CLEAR_CHUNK_BYTES = 256ull;
+			static constexpr uint64_t BULK_CLEAR_CHUNK_BYTES = 4096ull;
+			static constexpr uint32_t MAX_SMALL_CLEAR_DESCS = 16384u; // 256 KiB scratch (<= MDRingBuffer::DEFAULT_BUFFER_SIZE)
+			static constexpr uint32_t MAX_BULK_CLEAR_DESCS = 16384u; // 256 KiB scratch, up to 64 MiB bulk clear per batch
+			static_assert(MAX_SMALL_CLEAR_DESCS * sizeof(ScatterClearDesc) <= MDRingBuffer::DEFAULT_BUFFER_SIZE,
+					"Small clear descriptor table must fit in a single MDRingBuffer segment");
+			static_assert(MAX_BULK_CLEAR_DESCS * sizeof(ScatterClearDesc) <= MDRingBuffer::DEFAULT_BUFFER_SIZE,
+					"Bulk clear descriptor table must fit in a single MDRingBuffer segment");
+
+			thread_local LocalVector<ScatterClearDesc> tls_small_descs;
+			thread_local LocalVector<ScatterClearDesc> tls_bulk_descs;
+			thread_local LocalVector<MTL::Buffer *> tls_non_heap_writes;
+			thread_local LocalVector<RDD::BufferBatchClear> tls_fallback;
+
+			tls_small_descs.clear();
+			tls_bulk_descs.clear();
+			tls_non_heap_writes.clear();
+			tls_fallback.clear();
+
+			MTL::Buffer *last_non_heap_write = nullptr;
+			auto record_non_heap_write = [&](MTL::Buffer *p_buf) {
+				if (unlikely(p_buf != last_non_heap_write)) {
+					bool seen = false;
+					for (uint32_t ni = 0; ni < tls_non_heap_writes.size(); ++ni) {
+						if (tls_non_heap_writes[ni] == p_buf) {
+							seen = true;
+							break;
+						}
+					}
+					if (!seen) {
+						tls_non_heap_writes.push_back(p_buf);
+					}
+					last_non_heap_write = p_buf;
+				}
+			};
+
+			for (uint32_t i = 0; i < count; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+				if (i + 4u < count) {
+					const RDD::BufferBatchClear &pf = p_clears[i + 4u];
+					if (likely(pf.buffer.id)) {
+						__builtin_prefetch((const void *)pf.buffer.id, 0, 1);
+					}
+				}
+#endif
+				const RDD::BufferBatchClear &c = p_clears[i];
+				if (unlikely(!c.buffer.id || c.size == 0u)) {
+					continue;
+				}
+				const RDM::BufferInfo *buf_info = (const RDM::BufferInfo *)c.buffer.id;
+				MTL::Buffer *dst_mtl = buf_info->buffer.get();
+				if (unlikely(!dst_mtl)) {
+					continue;
+				}
+				const uint64_t base_addr = buf_info->gpu_address;
+				if (unlikely(base_addr == 0ull || ((base_addr | c.offset | c.size) & 3ull) != 0ull)) {
+					tls_fallback.push_back(c);
+					continue;
+				}
+				const uint64_t dst_addr = base_addr + c.offset;
+				if (c.size <= SMALL_CLEAR_MAX_BYTES || !can_use_bulk) {
+					const uint64_t chunks64 = (c.size - 1ull) / SMALL_CLEAR_CHUNK_BYTES + 1ull;
+					if (unlikely(chunks64 > MAX_SMALL_CLEAR_DESCS || tls_small_descs.size() + uint32_t(chunks64) > MAX_SMALL_CLEAR_DESCS)) {
+						tls_fallback.push_back(c);
+						continue;
+					}
+					if (unlikely(!buf_info->allocation.is_valid())) {
+						record_non_heap_write(dst_mtl);
+					}
+					uint64_t rem = c.size;
+					uint64_t cur = dst_addr;
+					while (rem > 0ull) {
+						const uint64_t step = MIN(rem, SMALL_CLEAR_CHUNK_BYTES);
+						const uint32_t align16 = ((cur & 15ull) == 0ull) ? 1u : 0u;
+						tls_small_descs.push_back({ cur, uint32_t(step), align16 });
+						cur += step;
+						rem -= step;
+					}
+				} else {
+					const uint64_t chunks64 = (c.size - 1ull) / BULK_CLEAR_CHUNK_BYTES + 1ull;
+					if (unlikely(chunks64 > MAX_BULK_CLEAR_DESCS || tls_bulk_descs.size() + uint32_t(chunks64) > MAX_BULK_CLEAR_DESCS)) {
+						tls_fallback.push_back(c);
+						continue;
+					}
+					if (unlikely(!buf_info->allocation.is_valid())) {
+						record_non_heap_write(dst_mtl);
+					}
+					uint64_t rem = c.size;
+					uint64_t cur = dst_addr;
+					while (rem > 0ull) {
+						const uint64_t step = MIN(rem, BULK_CLEAR_CHUNK_BYTES);
+						const uint32_t align16 = ((cur & 15ull) == 0ull) ? 1u : 0u;
+						tls_bulk_descs.push_back({ cur, uint32_t(step), align16 });
+						cur += step;
+						rem -= step;
+					}
+				}
+			}
+
+			const uint32_t small_count = tls_small_descs.size();
+			const uint32_t bulk_count = tls_bulk_descs.size();
+			if (small_count == 0u && bulk_count == 0u && tls_fallback.is_empty()) {
+				return;
+			}
+
+			// Allocate scratch descriptor tables before opening/updating compute residency
+			// so any newly created heap from _scratch.allocate() is made resident before dispatch.
+			MDRingBuffer::Allocation small_alloc;
+			MDRingBuffer::Allocation bulk_alloc;
+			bool scratch_ok = true;
+			if (small_count > 0u) {
+				const uint32_t small_bytes = small_count * uint32_t(sizeof(ScatterClearDesc));
+				small_alloc = _scratch.allocate(small_bytes);
+				if (likely(small_alloc.is_valid())) {
+					memcpy(small_alloc.ptr, tls_small_descs.ptr(), small_bytes);
+				} else {
+					scratch_ok = false;
+				}
+			}
+			if (scratch_ok && bulk_count > 0u) {
+				const uint32_t bulk_bytes = bulk_count * uint32_t(sizeof(ScatterClearDesc));
+				bulk_alloc = _scratch.allocate(bulk_bytes);
+				if (likely(bulk_alloc.is_valid())) {
+					memcpy(bulk_alloc.ptr, tls_bulk_descs.ptr(), bulk_bytes);
+				} else {
+					scratch_ok = false;
+				}
+			}
+
+			if (likely(scratch_ok)) {
+				bool dispatched_compute = false;
+				if (small_count > 0u || bulk_count > 0u) {
+					const bool encoder_was_open = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
+					compute_begin_pass();
+					MTL::ComputeCommandEncoder *enc = compute.encoder.get();
+					if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
+						_encode_residency(enc);
+					}
+					if (unlikely(!tls_non_heap_writes.is_empty())) {
+						enc->useResources((const MTL::Resource *const *)tls_non_heap_writes.ptr(), tls_non_heap_writes.size(), MTL::ResourceUsageWrite);
+					}
+					if (encoder_was_open) {
+						enc->memoryBarrier(MTL::BarrierScopeBuffers);
+					}
+
+					if (small_count > 0u) {
+						const uint32_t tg = MIN(64u, uint32_t(small_pso->maxTotalThreadsPerThreadgroup()));
+						enc->setComputePipelineState(small_pso);
+						enc->setBuffer(small_alloc.buffer, small_alloc.offset, 0);
+						enc->setBytes(&small_count, sizeof(uint32_t), 1);
+						enc->dispatchThreadgroups(MTL::Size((small_count + tg - 1u) / tg, 1, 1), MTL::Size(tg, 1, 1));
+					}
+					if (bulk_count > 0u) {
+						// No barrier between scatter_clear_small and scatter_clear_bulk: disjoint targets (and all writes are 0).
+						enc->setComputePipelineState(bulk_pso);
+						enc->setBuffer(bulk_alloc.buffer, bulk_alloc.offset, 0);
+						enc->setBytes(&bulk_count, sizeof(uint32_t), 1);
+						enc->dispatchThreadgroups(MTL::Size(bulk_count, 1, 1), MTL::Size(64, 1, 1));
+					}
+
+					// Ensure all zero-clears are visible to any subsequent copy_buffer_batch or
+					// compute_list reusing this concurrent MTLComputeCommandEncoder.
+					enc->memoryBarrier(MTL::BarrierScopeBuffers);
+
+					compute.pipeline = nullptr;
+					compute.current_pipeline_writes_texture = false;
+					compute.dirty.set_flag(ComputeState::DIRTY_ALL);
+					compute.mark_uniforms_dirty();
+					memset(compute.bound_arg_buffers, 0, sizeof(compute.bound_arg_buffers));
+					memset(compute.bound_arg_offsets, 0, sizeof(compute.bound_arg_offsets));
+					compute.last_push_binding = UINT32_MAX;
+					binding_cache.clear();
+					dispatched_compute = true;
+				}
+
+				if (unlikely(!tls_fallback.is_empty())) {
+					MTL::BlitCommandEncoder *blit_enc = nullptr;
+					for (uint32_t i = 0; i < tls_fallback.size(); ++i) {
+						const RDD::BufferBatchClear &c = tls_fallback[i];
+						const RDM::BufferInfo *buf_info = (const RDM::BufferInfo *)c.buffer.id;
+						if (likely(buf_info && buf_info->buffer.get() && c.size > 0u)) {
+							if (unlikely(blit_enc == nullptr)) {
+								if (dispatched_compute) {
+									_end_compute_dispatch();
+									_fence_wait_current_level = true;
+								}
+								blit_enc = _ensure_blit_encoder();
+							}
+							blit_enc->fillBuffer(buf_info->buffer.get(), NS::Range(c.offset, c.size), 0);
+						}
+					}
+				}
+				return;
+			}
+		}
+	}
+
+	// Batched blit fallback: acquire blit encoder once for all valid clears.
+	MTL::BlitCommandEncoder *blit_enc = nullptr;
+	for (uint32_t i = 0; i < count; ++i) {
+		const RDD::BufferBatchClear &c = p_clears[i];
+		if (unlikely(!c.buffer.id || c.size == 0u)) {
+			continue;
+		}
+		const RDM::BufferInfo *buf_info = (const RDM::BufferInfo *)c.buffer.id;
+		if (unlikely(!buf_info->buffer.get())) {
+			continue;
+		}
+		if (unlikely(blit_enc == nullptr)) {
+			blit_enc = _ensure_blit_encoder();
+		}
+		blit_enc->fillBuffer(buf_info->buffer.get(), NS::Range(c.offset, c.size), 0);
+	}
+}
+
 void MDCommandBuffer::clear_depth_stencil_texture(RDD::TextureID p_texture, RDD::TextureLayout p_texture_layout, float p_depth, uint8_t p_stencil, const RDD::TextureSubresourceRange &p_subresources) {
 	MTL::Texture *src_tex = rid::get<RDM::TextureInfo>(p_texture)->texture.get();
 
@@ -843,8 +1082,11 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 	// Fast path on Metal 3 Barriers mode (Apple Silicon with GPU addresses & heap residency):
 	// Collapse hundreds/thousands of small blit copyFromBuffer() calls into 1 GPU compute
 	// scatter/gather dispatch while preserving exact sequential RAW/WAW/WAR semantics.
+	// Also stay in compute when a compute encoder is already open (e.g. right after clear_buffer_batch)
+	// to avoid an unnecessary Compute -> Blit -> Compute encoder switch.
+	const bool encoder_already_compute = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
 	if (sync_mode == RDM::SyncMode::Barriers &&
-			count >= 16u &&
+			(count >= 16u || encoder_already_compute) &&
 			device_driver->get_device_properties().features.supports_gpu_address) {
 		MTL::ComputePipelineState *pso = device_driver->get_scatter_copy_pipeline();
 		if (likely(pso != nullptr)) {
@@ -852,7 +1094,7 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 				uint64_t src_addr;
 				uint64_t dst_addr;
 				uint32_t size_bytes;
-				uint32_t aligned4;
+				uint32_t align_mode;
 			};
 			static_assert(sizeof(ScatterCopyDesc) == 24, "ScatterCopyDesc must match MSL struct size");
 
@@ -1168,8 +1410,9 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 				uint64_t rem = copy_size;
 				while (rem > 0u) {
 					const uint32_t n = rem > MAX_CHUNK_BYTES ? MAX_CHUNK_BYTES : uint32_t(rem);
-					const uint32_t aligned4 = (((s_addr | d_addr | uint64_t(n)) & 3ull) == 0ull) ? 1u : 0u;
-					tls_descs.push_back({ s_addr, d_addr, n, aligned4 });
+					const uint64_t align_bits = s_addr | d_addr | uint64_t(n);
+					const uint32_t align_mode = ((align_bits & 15ull) == 0ull) ? 2u : (((align_bits & 3ull) == 0ull) ? 1u : 0u);
+					tls_descs.push_back({ s_addr, d_addr, n, align_mode });
 					s_addr += n;
 					d_addr += n;
 					rem -= n;
@@ -1194,7 +1437,7 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 					const bool encoder_was_open = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
 					compute_begin_pass();
 					MTL::ComputeCommandEncoder *enc = compute.encoder.get();
-					if (device_driver->get_allocator()->get_heap_generation() != _resident_heaps_generation) {
+					if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
 						_encode_residency(enc);
 					}
 					if (unlikely(!tls_non_heap_reads.is_empty())) {
@@ -1225,6 +1468,7 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 					compute.pipeline = nullptr;
 					compute.current_pipeline_writes_texture = false;
 					compute.dirty.set_flag(ComputeState::DIRTY_ALL);
+					compute.mark_uniforms_dirty();
 					memset(compute.bound_arg_buffers, 0, sizeof(compute.bound_arg_buffers));
 					memset(compute.bound_arg_offsets, 0, sizeof(compute.bound_arg_offsets));
 					compute.last_push_binding = UINT32_MAX;
@@ -1356,7 +1600,7 @@ bool MDCommandBuffer::wave_status_gather(
 					const bool encoder_was_open = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
 					compute_begin_pass();
 					MTL::ComputeCommandEncoder *enc = compute.encoder.get();
-					if (device_driver->get_allocator()->get_heap_generation() != _resident_heaps_generation) {
+					if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
 						_encode_residency(enc);
 					}
 					if (unlikely(!tls_non_heap_reads.is_empty())) {
