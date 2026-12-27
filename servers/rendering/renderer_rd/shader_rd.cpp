@@ -1278,16 +1278,54 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 	}
 
 	if (!all_valid) {
-		// Clear versions if they exist.
-		for (int i = 0; i < p_version->variants.size(); i++) {
-			if (p_version->variants[i].is_valid()) {
-				RD::get_singleton()->free_rid(p_version->variants[i]);
+		// Wait for any sibling groups still executing on WorkerThreadPool before
+		// freeing and clearing shared variant arrays (prevents concurrent OOB/UAF).
+		for (int other = 0; other < p_version->group_compilation_tasks.size(); other++) {
+			WorkerThreadPool::GroupID other_task = p_version->group_compilation_tasks[other];
+			if (other_task != 0) {
+				WorkerThreadPool::get_singleton()->wait_for_group_task_completion(other_task);
+				p_version->group_compilation_tasks.write[other] = 0;
 			}
 		}
 
-		p_version->variants.clear();
-		p_version->variant_data.clear();
-		p_version->variant_compiled.clear();
+		// Protect natively held variant RIDs (e.g. an already-ready group held via
+		// NativeImmutableHold while an unrelated sibling group failed).
+		RD *rd = RD::get_singleton();
+		bool any_held = false;
+		if (rd) {
+			for (int i = 0; i < p_version->variants.size(); i++) {
+				if (p_version->variants[i].is_valid() && rd->native_immutable_resource_is_held(p_version->variants[i])) {
+					any_held = true;
+					break;
+				}
+			}
+		}
+
+		// Clear unheld versions; never free a held shader RID or clear the variants
+		// vector out from under it (version_native_is_held() scans p_version->variants).
+		for (int i = 0; i < p_version->variants.size(); i++) {
+			if (p_version->variants[i].is_valid()) {
+				if (any_held && rd && rd->native_immutable_resource_is_held(p_version->variants[i])) {
+					continue;
+				}
+				if (rd) {
+					rd->free_rid(p_version->variants[i]);
+				}
+				p_version->variants.write[i] = RID();
+				if (i < p_version->variant_data.size()) {
+					p_version->variant_data.write[i].clear();
+				}
+				if (i < p_version->variant_compiled.size()) {
+					p_version->variant_compiled.write[i] = 0;
+				}
+			}
+		}
+
+		if (!any_held) {
+			p_version->variants.clear();
+			p_version->variant_data.clear();
+			p_version->variant_compiled.clear();
+		}
 		p_version->valid = false;
 		return;
 	}
@@ -1407,16 +1445,22 @@ Error ShaderRD::version_get_native_shader_if_ready(RID p_version, int p_variant,
 		return ERR_INVALID_PARAMETER;
 	}
 	MutexLock lock(*version->mutex);
-	if (!_version_group_enabled(version, variant_to_group[p_variant])) {
+	const int requested_group = variant_to_group[p_variant];
+	if (!_version_group_enabled(version, requested_group)) {
 		return ERR_UNAVAILABLE;
 	}
-	if (version->dirty || !version->valid || version->initialize_needed) {
+	if (version->dirty || version->initialize_needed) {
 		return ERR_BUSY;
 	}
-	for (auto task : version->group_compilation_tasks) {
-		if (task) {
-			return ERR_BUSY;
-		}
+	// Only block on the requested variant's own group so unrelated groups
+	// (e.g. GBUFFER_PASS / SHADOW_PASS queued behind MobileShaderCompileGate)
+	// cannot stall external particle COLOR_PASS readiness.
+	if (requested_group >= 0 && requested_group < version->group_compilation_tasks.size() &&
+			version->group_compilation_tasks[requested_group] != 0) {
+		return ERR_BUSY;
+	}
+	if (!version->valid) {
+		return ERR_UNAVAILABLE;
 	}
 	if (p_variant >= version->variants.size()) {
 		return ERR_UNAVAILABLE;
@@ -1444,15 +1488,23 @@ bool ShaderRD::version_native_shader_is_ready(RID p_version, RID p_shader) {
 		return false;
 	}
 	MutexLock lock(*version->mutex);
-	if (version->dirty || !version->valid) {
+	if (version->dirty || version->initialize_needed || !version->valid) {
 		return false;
 	}
-	for (auto task : version->group_compilation_tasks) {
-		if (task) {
-			return false;
-		}
+	const int64_t variant_idx = version->variants.find(p_shader);
+	if (variant_idx < 0 || variant_idx >= variant_to_group.size() || !variants_enabled[variant_idx]) {
+		return false;
 	}
-	return version->variants.has(p_shader);
+	const int group = int(variant_to_group[variant_idx]);
+	if (group < 0 || !_version_group_enabled(version, group)) {
+		return false;
+	}
+	if (group < version->group_compilation_tasks.size() && version->group_compilation_tasks[group] != 0) {
+		return false;
+	}
+	const bool has_compiled_variant = (variant_idx < version->variant_compiled.size() && version->variant_compiled[variant_idx] != 0) ||
+			(variant_idx < version->variant_data.size() && !version->variant_data[variant_idx].is_empty());
+	return has_compiled_variant;
 }
 
 bool ShaderRD::version_native_is_held(RID p_version) {
@@ -1640,6 +1692,26 @@ bool ShaderRD::version_finish_group_compile(RID p_version, int p_group) {
 	}
 	_compile_version_end(version, p_group);
 	return version->valid;
+}
+
+void ShaderRD::version_poll_finish_completed_groups(RID p_version) {
+	Version *version = version_owner.get_or_null(p_version);
+	if (!version) {
+		return;
+	}
+	MutexLock lock(*version->mutex);
+	if (version->dirty) {
+		return;
+	}
+	for (int g = 0; g < version->group_compilation_tasks.size(); g++) {
+		WorkerThreadPool::GroupID group_task = version->group_compilation_tasks[g];
+		if (group_task != 0 && WorkerThreadPool::get_singleton()->is_group_task_completed(group_task)) {
+			_compile_version_end(version, g);
+			if (version->variants.is_empty()) {
+				break;
+			}
+		}
+	}
 }
 
 bool ShaderRD::version_is_group_enabled(RID p_version, int p_group) {

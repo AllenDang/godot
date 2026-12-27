@@ -78,6 +78,8 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	prev_frame_valid = false;
 	velocity_static_cleared = false;
 	cleared_reactive_mask = RID();
+	half_res_alpha_used_this_frame = false;
+	half_res_alpha_idle_frames = 0;
 	if (sdsm.buffer.is_valid()) {
 		rd->free_rid(sdsm.buffer);
 	}
@@ -294,7 +296,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 
 	const bool coverage_resolve = p_use_flora && !p_flora_desktop_compute && render_buffers->get_flora_coverage_resolve_callback().is_valid();
 	const uint32_t views = render_buffers->get_view_count();
-	const uint32_t fb_idx = (p_use_flora ? 2u : 0u) |
+	const uint32_t fb_idx = (p_output.is_valid() ? 1u : 0u) | (p_use_flora ? 2u : 0u) |
 			(p_flora_desktop_compute ? 4u : 0u) | (p_flora_has_velocity ? 8u : 0u) |
 			(coverage_resolve ? 16u : 0u) | ((curr_depth_ping & 1u) << 5) | (uint32_t(p_water_input) << 6) |
 			((p_fog_subpass_mode & 3u) << 7);
@@ -616,6 +618,79 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_motion_vectors_fb(bool p
 		return FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, render_buffers->get_view_count());
 	}
 	return RID();
+}
+
+RID RenderAngeUnified::RenderBufferDataAngeUnified::ensure_half_res_alpha_fb(RID &r_color_texture, RID &r_depth_texture, RID &r_depth_fb, Size2i &r_half_size) {
+	r_color_texture = RID();
+	r_depth_texture = RID();
+	r_depth_fb = RID();
+	r_half_size = Size2i();
+	ERR_FAIL_NULL_V(render_buffers, RID());
+
+	const Size2i internal_size = render_buffers->get_internal_size();
+	if (internal_size.x < 2 || internal_size.y < 2) {
+		return RID();
+	}
+	r_half_size = Size2i(MAX(1, internal_size.x / 2), MAX(1, internal_size.y / 2));
+
+	static const StringName kHalfColorName("half_res_alpha_color");
+	static const StringName kHalfDepthName("half_res_alpha_depth");
+
+	RID color_tex;
+	if (render_buffers->has_texture(RB_SCOPE_ANGE_UNIFIED, kHalfColorName)) {
+		color_tex = render_buffers->get_texture(RB_SCOPE_ANGE_UNIFIED, kHalfColorName);
+	} else {
+		const uint32_t color_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+		color_tex = render_buffers->create_texture(RB_SCOPE_ANGE_UNIFIED, kHalfColorName, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, color_usage, RD::TEXTURE_SAMPLES_1, r_half_size, 1, 1, true, true);
+	}
+
+	RID depth_tex;
+	if (render_buffers->has_texture(RB_SCOPE_ANGE_UNIFIED, kHalfDepthName)) {
+		depth_tex = render_buffers->get_texture(RB_SCOPE_ANGE_UNIFIED, kHalfDepthName);
+	} else {
+		const uint32_t depth_usage = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+		// Half-res alpha explicitly excludes stencil-enabled shaders; prefer 4 B/px D32_SFLOAT
+		// to avoid Metal's silent 8 B/px Depth32Float_Stencil8 promotion from D24_UNORM_S8_UINT.
+		const RD::DataFormat depth_fmt = RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT, depth_usage)
+				? RD::DATA_FORMAT_D32_SFLOAT
+				: RenderSceneBuffersRD::get_depth_format(false, false, false);
+		depth_tex = render_buffers->create_texture(RB_SCOPE_ANGE_UNIFIED, kHalfDepthName, depth_fmt, depth_usage, RD::TEXTURE_SAMPLES_1, r_half_size, 1, 1, true, true);
+	}
+
+	if (color_tex.is_null() || depth_tex.is_null()) {
+		return RID();
+	}
+
+	r_color_texture = color_tex;
+	r_depth_texture = depth_tex;
+	r_depth_fb = FramebufferCacheRD::get_singleton()->get_cache(depth_tex);
+	half_res_alpha_used_this_frame = true;
+	half_res_alpha_idle_frames = 0;
+	return FramebufferCacheRD::get_singleton()->get_cache(color_tex, depth_tex);
+}
+
+void RenderAngeUnified::RenderBufferDataAngeUnified::tick_half_res_alpha_idle() {
+	if (half_res_alpha_used_this_frame) {
+		half_res_alpha_used_this_frame = false;
+		half_res_alpha_idle_frames = 0;
+		return;
+	}
+	if (!render_buffers) {
+		return;
+	}
+	static const StringName kHalfColorName("half_res_alpha_color");
+	static const StringName kHalfDepthName("half_res_alpha_depth");
+	if (!render_buffers->has_texture(RB_SCOPE_ANGE_UNIFIED, kHalfColorName) &&
+			!render_buffers->has_texture(RB_SCOPE_ANGE_UNIFIED, kHalfDepthName)) {
+		half_res_alpha_idle_frames = 0;
+		return;
+	}
+	constexpr uint32_t kHalfResAlphaIdleReleaseFrames = 120u;
+	if (++half_res_alpha_idle_frames >= kHalfResAlphaIdleReleaseFrames) {
+		render_buffers->clear_texture(RB_SCOPE_ANGE_UNIFIED, kHalfColorName);
+		render_buffers->clear_texture(RB_SCOPE_ANGE_UNIFIED, kHalfDepthName);
+		half_res_alpha_idle_frames = 0;
+	}
 }
 
 RID RenderAngeUnified::reflection_probe_create_framebuffer(RID p_color, RID p_depth) {

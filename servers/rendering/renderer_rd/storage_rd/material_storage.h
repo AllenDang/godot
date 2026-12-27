@@ -287,6 +287,9 @@ public:
 		bool update_retained_env_uniform_buffer(const HashMap<StringName, Variant> &p_parameters, const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, uint32_t p_ubo_size, bool p_use_linear_color);
 		void free_parameters_uniform_set(RID p_uniform_set);
 
+	protected:
+		void mark_update_retry_pending() { update_retry_pending = true; }
+
 	private:
 		friend class MaterialStorage;
 #ifdef TESTS_ENABLED

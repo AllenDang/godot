@@ -19674,7 +19674,8 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 				retry_busy = true;
 				finish();
 				return;
-			} else if (merge_status == RDD::PIPELINE_CACHE_SERIALIZE_OVERSIZED) {
+			} else if (merge_status == RDD::PIPELINE_CACHE_SERIALIZE_OVERSIZED ||
+					merge_status == RDD::PIPELINE_CACHE_SERIALIZE_INVALID_EXISTING) {
 				replace_oversized_disk = true;
 			}
 		}

@@ -269,6 +269,7 @@ public:
 	void version_start_group_compile(RID p_version, int p_group);
 	bool version_is_group_compile_done(RID p_version, int p_group);
 	bool version_finish_group_compile(RID p_version, int p_group);
+	void version_poll_finish_completed_groups(RID p_version);
 	bool version_is_group_enabled(RID p_version, int p_group);
 	bool is_group_enabled(int p_group) const;
 	int64_t get_group_count() const;

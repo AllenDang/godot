@@ -582,6 +582,7 @@ public:
 		Error get_native_recipe_shader_variant_if_ready(RID &r_shader, uint64_t &r_input_mask) const;
 		RID warm_native_recipe_shader_variant() const;
 		void kick_shader_variant(ShaderVersion p_shader_version, bool p_ubershader, bool p_indexed144 = false, bool p_instance192 = false) const;
+		void poll_completed_shader_groups() const;
 		RID get_shader_variant(ShaderVersion p_shader_version, bool p_ubershader, bool p_indexed144 = false, bool p_instance192 = false) const;
 		uint64_t get_vertex_input_mask(ShaderVersion p_shader_version, bool p_ubershader, bool p_indexed144 = false, bool p_instance192 = false);
 		bool is_valid() const;

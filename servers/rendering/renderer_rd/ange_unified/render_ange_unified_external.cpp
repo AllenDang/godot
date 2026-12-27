@@ -28,8 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "render_ange_unified.h"
-
+#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
 #include "servers/rendering/renderer_rd/effects/copy_effects.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -157,14 +156,15 @@ RendererRD::ExternalPacketPipelineRequest RenderAngeUnified::_external_pipeline_
 	external_request.framebuffer_format = p_selection.base_key.framebuffer_format_id;
 	external_request.version = p_selection.base_key.version;
 	external_request.color_flags = SceneShaderAngeUnified::EXTERNAL_COLOR_FLAG_UBERSHADER;
+	if (p_params.half_res_alpha && p_surface.shader &&
+			p_surface.shader->blend_mode == SceneShaderAngeUnified::ShaderData::BLEND_MODE_ADD) {
+		external_request.color_flags |= SceneShaderAngeUnified::EXTERNAL_COLOR_FLAG_HALF_RES_ADD_ZERO_ALPHA;
+	}
 	external_request.subpass = p_selection.base_key.render_pass;
 	external_request.view_count = p_params.view_count;
 	external_request.wireframe = p_params.force_wireframe;
 	external_request.reverse_cull = p_params.reverse_cull;
 	external_request.double_sided_shadow = (p_surface.flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS) != 0;
-	external_request.specialization[0] = 0;
-	external_request.specialization[1] = 0;
-	external_request.specialization[2] = 0;
 	switch (p_params.native_pass.pass_mode) {
 		case PASS_MODE_COLOR:
 			external_request.pass = RendererRD::ExternalPacketPass::OPAQUE;
@@ -183,6 +183,9 @@ RendererRD::ExternalPacketPipelineRequest RenderAngeUnified::_external_pipeline_
 		default:
 			external_request.pass = RendererRD::ExternalPacketPass::DEPTH;
 	}
+	external_request.specialization[0] = 0;
+	external_request.specialization[1] = 0;
+	external_request.specialization[2] = 0;
 	return external_request;
 }
 
@@ -230,21 +233,17 @@ void RenderAngeUnified::_prepare_external_color(const RenderListParameters &p_pa
 		bool shader_ready = true;
 		if (indexed144 || (instance192 && selected.shader->instance192_shader_supported())) {
 			const auto version = selected.base_key.version;
+			selected.shader->poll_completed_shader_groups();
 			RID native_shader;
 			uint64_t input_mask = 0;
-			Error ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
+			const Error ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
 			if (ready == ERR_UNAVAILABLE || ready == ERR_BUSY) {
 				RendererRD::ExternalPacketViewLease view;
 				if (particles_storage->particles_external_view_acquire(surface, p_params.external_prepared_render_data, view) == OK) {
 					if (particles_storage->particles_external_view_can_prepare_shader(view)) {
-						const RID variant = selected.shader->get_shader_variant(version, use_ubershader, indexed144, instance192);
-						if (variant.is_valid()) {
-							ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
-							if (ready == ERR_BUSY) {
-								selected.shader->is_valid();
-								ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
-							}
-						}
+						// Kick async WorkerThreadPool compilation without stalling RenderThread;
+						// leave shader_ready = false so the surface draws cleanly once ready.
+						selected.shader->kick_shader_variant(version, use_ubershader, indexed144, instance192);
 					}
 					ERR_FAIL_COND(view.release_checked() != OK);
 				}
@@ -305,7 +304,7 @@ RenderAngeUnified::GeometryInstanceSurfaceDataCache *RenderAngeUnified::_collect
 		const Error observed = materials->material_get_native_preparation_data(selected.material_selection, selected.material_generation, data);
 		auto *material = static_cast<SceneShaderAngeUnified::MaterialData *>(data);
 		if (observed != OK || !data || data->get_native_recipe_backend() != 3 || !material->shader_data ||
-				!material->shader_data->is_valid() || !selected.geometry_source || !selected.geometry_source->get_retained_surface()) {
+				!material->shader_data->version.is_valid() || !selected.geometry_source || !selected.geometry_source->get_retained_surface()) {
 			const Error returned = particles->particles_external_surface_release(selected);
 			CRASH_COND(returned != OK);
 			continue;
@@ -421,10 +420,13 @@ void RenderAngeUnified::_append_late_generated_alpha_surfaces(const RenderDataRD
 				continue;
 			}
 			const uint64_t run_priority = first->sort.priority;
+			const bool run_half_res = _is_half_res_alpha_surface(first);
 			uint32_t run_end = run_start + 1u;
 			while (run_end < alpha_count) {
 				const GeometryInstanceSurfaceDataCache *cand = alpha_list.elements[run_end];
-				if (!is_commutative_additive_external(cand) || cand->sort.priority != run_priority) {
+				if (!is_commutative_additive_external(cand) ||
+						cand->sort.priority != run_priority ||
+						_is_half_res_alpha_surface(cand) != run_half_res) {
 					break;
 				}
 				++run_end;
@@ -875,15 +877,22 @@ Error RenderAngeUnified::warm_native_material_instance192_shader(RID p_material,
 	if (classified != OK || !features.zero_displacement || (features.material_recipe_rejections & ~p_allowed_rejections) != 0 || material->shader_data->depth_test == SceneShaderAngeUnified::ShaderData::DEPTH_TEST_ENABLED_INVERTED) {
 		return classified == OK ? ERR_UNAVAILABLE : classified;
 	}
+	material->shader_data->poll_completed_shader_groups();
 	RID native_shader;
 	uint64_t input_mask = 0;
-	Error ready = material->shader_data->get_native_recipe_shader_variant_if_ready(native_shader, input_mask);
+	const Error ready = material->shader_data->get_native_recipe_shader_variant_if_ready(native_shader, input_mask);
 	if (ready == ERR_UNAVAILABLE || ready == ERR_BUSY) {
-		const RID variant = material->shader_data->warm_native_recipe_shader_variant();
-		if (variant.is_valid() && material->shader_data->get_native_recipe_shader_variant_if_ready(native_shader, input_mask) == ERR_BUSY) {
-			material->shader_data->is_valid();
+		const int recipe_group = scene_shader.native_recipe_shader_groups[scene_shader.use_fp16 ? 1u : 0u];
+		if (recipe_group < 0 || !material->shader_data->version.is_valid()) {
+			return ERR_UNAVAILABLE;
 		}
-		ready = material->shader_data->get_native_recipe_shader_variant_if_ready(native_shader, input_mask);
+		// If the recipe group already finished compiling yet the variant is still
+		// unavailable, compilation failed; return ERR_UNAVAILABLE rather than spinning.
+		if (ready == ERR_UNAVAILABLE && scene_shader.shader.version_is_group_compile_done(material->shader_data->version, recipe_group)) {
+			return ERR_UNAVAILABLE;
+		}
+		scene_shader.shader.version_start_group_compile(material->shader_data->version, recipe_group);
+		return ERR_BUSY;
 	}
 	if (ready == OK) {
 		const Error settled = storage->material_settle_native_uploads(p_material);
@@ -952,22 +961,44 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 	}
 
 	const bool transparent = shader_data->uses_alpha_pass();
-	auto warm_single_pass = [&](SceneShaderAngeUnified::ShaderVersion p_version, RendererRD::ExternalPacketPass p_pass, RD::FramebufferFormatID p_fb_format, uint32_t p_subpass, bool p_reverse_cull) -> Error {
+	const bool use_ubershader = true;
+	auto is_variant_compile_terminal = [&](SceneShaderAngeUnified::ShaderVersion p_version) -> bool {
+		if (!shader_data->version.is_valid()) {
+			return true;
+		}
+		int group = -1;
+		const uint32_t shader_index = uint32_t(p_version) + (scene_shader.use_fp16 ? SceneShaderAngeUnified::SHADER_VERSION_MAX * 2 : 0) + (use_ubershader ? SceneShaderAngeUnified::SHADER_VERSION_MAX : 0);
+		if (instance192) {
+			if (int64_t(shader_index) < scene_shader.instance192_shader_groups.size()) {
+				group = scene_shader.instance192_shader_groups[shader_index];
+			}
+		} else if (indexed144) {
+			if (int64_t(shader_index) < scene_shader.indexed144_shader_groups.size()) {
+				group = scene_shader.indexed144_shader_groups[shader_index];
+			}
+		} else {
+			group = scene_shader.shader.get_variant_to_group(int(shader_index));
+		}
+		return group < 0 || scene_shader.shader.version_is_group_compile_done(shader_data->version, group);
+	};
+	auto warm_single_pass = [&](SceneShaderAngeUnified::ShaderVersion p_version, RendererRD::ExternalPacketPass p_pass, RD::FramebufferFormatID p_fb_format, uint32_t p_subpass, bool p_reverse_cull, bool p_half_res_add_zero_alpha = false) -> Error {
 		if (p_fb_format == RD::INVALID_FORMAT_ID) {
 			return ERR_UNAVAILABLE;
 		}
+		// Finalize any WorkerThreadPool group tasks that have already completed
+		// without blocking RenderThread before checking native shader readiness.
+		shader_data->poll_completed_shader_groups();
 		RID native_shader;
 		uint64_t input_mask = 0;
-		Error ready = shader_data->get_native_shader_if_ready(p_version, true, indexed144, instance192, native_shader, input_mask);
+		const Error ready = shader_data->get_native_shader_if_ready(p_version, use_ubershader, indexed144, instance192, native_shader, input_mask);
+		if (ready == ERR_UNAVAILABLE && is_variant_compile_terminal(p_version)) {
+			return ERR_UNAVAILABLE;
+		}
 		if (ready == ERR_UNAVAILABLE || ready == ERR_BUSY) {
-			const RID variant = shader_data->get_shader_variant(p_version, true, indexed144, instance192);
-			if (variant.is_valid()) {
-				ready = shader_data->get_native_shader_if_ready(p_version, true, indexed144, instance192, native_shader, input_mask);
-				if (ready == ERR_BUSY) {
-					shader_data->is_valid();
-					ready = shader_data->get_native_shader_if_ready(p_version, true, indexed144, instance192, native_shader, input_mask);
-				}
-			}
+			// Idempotent kick: ensures dirty versions initialize and start
+			// WorkerThreadPool compilation instead of staying stuck on ERR_BUSY.
+			shader_data->kick_shader_variant(p_version, use_ubershader, indexed144, instance192);
+			return ERR_BUSY;
 		}
 		if (ready != OK || native_shader.is_null()) {
 			return ready == OK ? ERR_UNAVAILABLE : ready;
@@ -990,6 +1021,9 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 		request.subpass = p_subpass;
 		request.version = uint32_t(p_version);
 		request.color_flags = SceneShaderAngeUnified::EXTERNAL_COLOR_FLAG_UBERSHADER;
+		if (p_half_res_add_zero_alpha && shader_data->blend_mode == SceneShaderAngeUnified::ShaderData::BLEND_MODE_ADD) {
+			request.color_flags |= SceneShaderAngeUnified::EXTERNAL_COLOR_FLAG_HALF_RES_ADD_ZERO_ALPHA;
+		}
 		request.view_count = 1;
 		request.wireframe = false;
 		request.reverse_cull = p_reverse_cull;
@@ -1065,12 +1099,10 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 		}
 		external_depth_copy_pso_warmed = true;
 	}
-	if (shader_data->uses_screen_texture) {
-		global_surface_data.screen_texture_used = true;
-	}
-	if (shader_data->uses_depth_texture) {
-		global_surface_data.depth_texture_used = true;
-	}
+	// Do NOT permanently latch global_surface_data.{screen,depth}_texture_used during
+	// prewarm: render_ange_unified_geometry.cpp and render_ange_unified.cpp enable
+	// per-frame scene_state screen/depth copies when visible external particles read
+	// them, avoiding permanent latch overhead on prewarm-only / zero-VFX worlds.
 
 	const uint32_t effective_pass_mask = transparent
 			? (p_pass_mask & ~uint32_t(RendererRD::ExternalOutputConfig::PASS_OPAQUE))
@@ -1079,9 +1111,24 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 			? uint32_t(RendererRD::ExternalOutputConfig::PASS_TRANSPARENT)
 			: uint32_t(RendererRD::ExternalOutputConfig::PASS_OPAQUE);
 	Error first_error = OK;
+	bool any_busy = false;
+	auto record_pass_err = [&](Error p_err) {
+		if (p_err == ERR_BUSY) {
+			any_busy = true;
+		} else if (first_error == OK && p_err != OK) {
+			first_error = p_err;
+		}
+	};
 	if (effective_pass_mask & color_pass_bit) {
-		RD::FramebufferFormatID color_fb_format = transparent ? last_external_transparent_fb_format : last_external_opaque_fb_format;
-		uint32_t color_subpass = transparent ? last_external_transparent_subpass : last_external_opaque_subpass;
+		const bool requires_separate_transparent = transparent &&
+				(shader_data->uses_depth_texture || shader_data->uses_screen_texture) &&
+				last_external_separate_transparent_fb_format != RD::INVALID_FORMAT_ID;
+		RD::FramebufferFormatID color_fb_format = requires_separate_transparent
+				? last_external_separate_transparent_fb_format
+				: (transparent ? last_external_transparent_fb_format : last_external_opaque_fb_format);
+		uint32_t color_subpass = requires_separate_transparent
+				? 0u
+				: (transparent ? last_external_transparent_subpass : last_external_opaque_subpass);
 		SceneShaderAngeUnified::ShaderVersion color_version = SceneShaderAngeUnified::SHADER_VERSION_COLOR_PASS;
 		if (!transparent && color_fb_format != RD::INVALID_FORMAT_ID && last_external_opaque_defer_fog) {
 			color_version = SceneShaderAngeUnified::SHADER_VERSION_COLOR_FOG_MASK;
@@ -1090,18 +1137,101 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 				? RendererRD::ExternalPacketPass::TRANSPARENT
 				: RendererRD::ExternalPacketPass::OPAQUE;
 		if (color_fb_format != RD::INVALID_FORMAT_ID) {
-			first_error = warm_single_pass(color_version, color_pass, color_fb_format, color_subpass, false);
+			record_pass_err(warm_single_pass(color_version, color_pass, color_fb_format, color_subpass, false));
 		} else {
-			// Viewport has not rendered a frame yet: still compile the shader variant eagerly.
+			// Viewport has not rendered a frame yet: poll finished groups and kick
+			// async shader compilation without blocking RenderThread.
+			shader_data->poll_completed_shader_groups();
 			RID native_shader;
 			uint64_t input_mask = 0;
-			Error ready = shader_data->get_native_shader_if_ready(color_version, true, indexed144, instance192, native_shader, input_mask);
-			if (ready == ERR_UNAVAILABLE || ready == ERR_BUSY) {
-				(void)shader_data->get_shader_variant(color_version, true, indexed144, instance192);
+			const Error ready = shader_data->get_native_shader_if_ready(color_version, use_ubershader, indexed144, instance192, native_shader, input_mask);
+			if (ready == ERR_UNAVAILABLE && is_variant_compile_terminal(color_version)) {
+				record_pass_err(ERR_UNAVAILABLE);
+			} else if (ready == ERR_UNAVAILABLE || ready == ERR_BUSY) {
+				shader_data->kick_shader_variant(color_version, use_ubershader, indexed144, instance192);
+				record_pass_err(ERR_BUSY);
 			}
 		}
+		if (transparent && !requires_separate_transparent && last_external_separate_transparent_fb_format != RD::INVALID_FORMAT_ID &&
+				last_external_separate_transparent_fb_format != color_fb_format) {
+			// On mobile 0->N VFX transitions (e.g. W0 zero-VFX -> W1 hotfix with screen/depth-reading VFX),
+			// the live pass flips from tile_output main_fb (subpass 2/3) to separate_transparents single_forward_fb
+			// (subpass 0). Warm both framebuffer formats for non-depth/screen transparent shaders so the
+			// first live frame hits VkPipelineCache cleanly; depth/screen-reading shaders above warm only
+			// separate_transparents (subpass 0) because tile_output is unreachable for them.
+			record_pass_err(warm_single_pass(color_version, color_pass, last_external_separate_transparent_fb_format, 0u, false));
+		}
+		if (!transparent && last_external_non_tile_opaque_fb_format != RD::INVALID_FORMAT_ID &&
+				last_external_non_tile_opaque_fb_format != color_fb_format) {
+			record_pass_err(warm_single_pass(color_version, color_pass, last_external_non_tile_opaque_fb_format, last_external_non_tile_opaque_subpass, false));
+		}
 		if (transparent && last_external_reactive_fb_format != RD::INVALID_FORMAT_ID) {
-			(void)warm_single_pass(SceneShaderAngeUnified::SHADER_VERSION_REACTIVE, color_pass, last_external_reactive_fb_format, 0u, false);
+			record_pass_err(warm_single_pass(SceneShaderAngeUnified::SHADER_VERSION_REACTIVE, color_pass, last_external_reactive_fb_format, 0u, false));
+		}
+		if (transparent) {
+			// Warm the 1-sample RGBA16F + depth half-res alpha framebuffer format & CopyEffects
+			// pipelines for eligible volumetric transparent shaders so first half-res offload
+			// never triggers a mid-run PSO compile hitch.
+			const int bm = shader_data->blend_mode;
+			const bool half_res_eligible = !shader_data->uses_screen_texture &&
+					shader_data->depth_draw != SceneShaderAngeUnified::ShaderData::DEPTH_DRAW_ALWAYS &&
+					!shader_data->stencil_enabled &&
+					(bm == SceneShaderAngeUnified::ShaderData::BLEND_MODE_MIX ||
+							bm == SceneShaderAngeUnified::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA ||
+							bm == SceneShaderAngeUnified::ShaderData::BLEND_MODE_ADD);
+			if (half_res_eligible) {
+				const uint32_t half_depth_usage = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+				const RD::DataFormat half_depth_fmt = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT, half_depth_usage)
+						? RD::DATA_FORMAT_D32_SFLOAT
+						: RenderSceneBuffersRD::get_depth_format(false, false, false);
+				if (RendererRD::CopyEffects *copy_fx = RendererRD::CopyEffects::get_singleton()) {
+					// Never pass multi-attachment framebuffers (such as main_fb subpass 0 or
+					// 2-attachment reactive FB) to CopyEffects half-res composite warmup.
+					const RD::FramebufferFormatID composite_target_fb =
+							(last_external_separate_transparent_fb_format != RD::INVALID_FORMAT_ID)
+							? last_external_separate_transparent_fb_format
+							: ((color_subpass == 0u) ? color_fb_format : RD::INVALID_FORMAT_ID);
+					copy_fx->warm_half_res_alpha_pipelines(composite_target_fb, half_depth_fmt);
+					const uint32_t color_only_usage = RenderSceneBuffersRD::get_color_usage_bits(false, false, _render_buffers_can_be_storage());
+					auto warm_color_only_composite = [&](RD::DataFormat p_color_fmt) {
+						Vector<RD::AttachmentFormat> color_only_attachments;
+						RD::AttachmentFormat color_only_att;
+						color_only_att.format = p_color_fmt;
+						color_only_att.samples = RD::TEXTURE_SAMPLES_1;
+						color_only_att.usage_flags = color_only_usage;
+						color_only_attachments.push_back(color_only_att);
+						const RD::FramebufferFormatID color_only_fb_format = rd->framebuffer_format_create(color_only_attachments);
+						if (color_only_fb_format != RD::INVALID_FORMAT_ID && color_only_fb_format != composite_target_fb) {
+							copy_fx->warm_half_res_alpha_pipelines(color_only_fb_format, RD::DATA_FORMAT_MAX);
+						}
+					};
+					const RD::DataFormat preferred_color_fmt = _render_buffers_get_preferred_color_format();
+					warm_color_only_composite(preferred_color_fmt);
+					if (preferred_color_fmt != RD::DATA_FORMAT_R16G16B16A16_SFLOAT &&
+							rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, color_only_usage)) {
+						warm_color_only_composite(RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+					}
+					if (preferred_color_fmt != RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+							rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, color_only_usage)) {
+						warm_color_only_composite(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32);
+					}
+				}
+				Vector<RD::AttachmentFormat> half_attachments;
+				RD::AttachmentFormat half_color;
+				half_color.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+				half_color.samples = RD::TEXTURE_SAMPLES_1;
+				half_color.usage_flags = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+				half_attachments.push_back(half_color);
+				RD::AttachmentFormat half_depth;
+				half_depth.format = half_depth_fmt;
+				half_depth.samples = RD::TEXTURE_SAMPLES_1;
+				half_depth.usage_flags = half_depth_usage;
+				half_attachments.push_back(half_depth);
+				const RD::FramebufferFormatID half_res_fb_format = rd->framebuffer_format_create(half_attachments);
+				if (half_res_fb_format != RD::INVALID_FORMAT_ID) {
+					record_pass_err(warm_single_pass(SceneShaderAngeUnified::SHADER_VERSION_COLOR_PASS, color_pass, half_res_fb_format, 0u, false, true));
+				}
+			}
 		}
 	}
 
@@ -1119,19 +1249,16 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 			}
 		}
 		if (shadow_fb_format != RD::INVALID_FORMAT_ID) {
-			const Error shadow_err = warm_single_pass(
+			record_pass_err(warm_single_pass(
 					SceneShaderAngeUnified::SHADER_VERSION_SHADOW_PASS,
 					RendererRD::ExternalPacketPass::SHADOW,
 					shadow_fb_format,
 					0u,
-					true);
-			if (first_error == OK && shadow_err != OK) {
-				first_error = shadow_err;
-			}
+					true));
 		}
 	}
 
-	return first_error;
+	return any_busy ? ERR_BUSY : first_error;
 }
 
 Error RenderAngeUnified::kick_external_particle_render_pipeline_shaders(RID p_material, RID p_mesh, uint32_t p_surface, RendererRD::ExternalOutputConfig::Profile p_profile, uint32_t p_pass_mask) {
@@ -1178,12 +1305,13 @@ Error RenderAngeUnified::kick_external_particle_render_pipeline_shaders(RID p_ma
 	const uint32_t color_pass_bit = transparent
 			? uint32_t(RendererRD::ExternalOutputConfig::PASS_TRANSPARENT)
 			: uint32_t(RendererRD::ExternalOutputConfig::PASS_OPAQUE);
+	const bool use_ubershader = true;
 	auto kick_version = [&](SceneShaderAngeUnified::ShaderVersion p_version) {
 		RID native_shader;
 		uint64_t input_mask = 0;
-		const Error ready = shader_data->get_native_shader_if_ready(p_version, true, indexed144, instance192, native_shader, input_mask);
+		const Error ready = shader_data->get_native_shader_if_ready(p_version, use_ubershader, indexed144, instance192, native_shader, input_mask);
 		if (ready == ERR_UNAVAILABLE || ready == ERR_BUSY) {
-			shader_data->kick_shader_variant(p_version, true, indexed144, instance192);
+			shader_data->kick_shader_variant(p_version, use_ubershader, indexed144, instance192);
 		}
 	};
 	if (effective_pass_mask & color_pass_bit) {
@@ -1211,6 +1339,81 @@ RendererRD::ParticlesMeshLightSortRD *RenderAngeUnified::get_particles_mesh_ligh
 RendererRD::ParticlesCollisionSceneRD *RenderAngeUnified::get_particles_collision_scene_rd() const {
 	RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton();
 	return ps ? ps->get_collision_scene_rd() : nullptr;
+}
+
+bool RenderAngeUnified::_is_half_res_alpha_surface(const GeometryInstanceSurfaceDataCache *p_el) {
+	if (!p_el || p_el->external_surface_index == UINT32_MAX || !p_el->owner || p_el->owner->force_alpha > 0.55f) {
+		return false;
+	}
+	if (!p_el->shader || p_el->shader->uses_screen_texture) {
+		return false;
+	}
+	if (p_el->shader->depth_draw == SceneShaderAngeUnified::ShaderData::DEPTH_DRAW_ALWAYS || p_el->shader->stencil_enabled) {
+		return false;
+	}
+	const int bm = p_el->shader->blend_mode;
+	return bm == SceneShaderAngeUnified::ShaderData::BLEND_MODE_MIX ||
+			bm == SceneShaderAngeUnified::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA ||
+			bm == SceneShaderAngeUnified::ShaderData::BLEND_MODE_ADD;
+}
+
+void RenderAngeUnified::plan_order_preserving_alpha_runs(const uint8_t *p_half_flags, uint32_t p_count, uint32_t p_max_half_res_passes, LocalVector<AlphaDrawRun> &r_runs) {
+	r_runs.clear();
+	if (!p_half_flags || p_count == 0) {
+		return;
+	}
+
+	// Step 1: Coalesce contiguous runs strictly preserving the sorted element order.
+	for (uint32_t i = 0; i < p_count; ++i) {
+		const bool want_half = (p_max_half_res_passes > 0u) && (p_half_flags[i] != 0u);
+		if (!r_runs.is_empty() && r_runs[r_runs.size() - 1].use_half_res == want_half) {
+			r_runs[r_runs.size() - 1].count += 1u;
+		} else {
+			AlphaDrawRun run;
+			run.start = i;
+			run.count = 1u;
+			run.use_half_res = want_half;
+			r_runs.push_back(run);
+		}
+	}
+
+	// Step 2: Enforce bounded half-res pass count by demoting the smallest half-res runs to
+	// full-res and coalescing adjacent full-res runs (zero element reordering).
+	auto count_half_runs = [&]() -> uint32_t {
+		uint32_t c = 0u;
+		for (uint32_t r = 0; r < r_runs.size(); ++r) {
+			if (r_runs[r].use_half_res) {
+				++c;
+			}
+		}
+		return c;
+	};
+
+	while (count_half_runs() > p_max_half_res_passes) {
+		uint32_t victim = UINT32_MAX;
+		for (uint32_t r = 0; r < r_runs.size(); ++r) {
+			if (!r_runs[r].use_half_res) {
+				continue;
+			}
+			if (victim == UINT32_MAX || r_runs[r].count < r_runs[victim].count) {
+				victim = r;
+			}
+		}
+		if (victim == UINT32_MAX) {
+			break;
+		}
+		r_runs[victim].use_half_res = false;
+
+		uint32_t write = 0u;
+		for (uint32_t r = 0; r < r_runs.size(); ++r) {
+			if (write > 0u && r_runs[write - 1u].use_half_res == r_runs[r].use_half_res) {
+				r_runs[write - 1u].count += r_runs[r].count;
+			} else {
+				r_runs[write++] = r_runs[r];
+			}
+		}
+		r_runs.resize(write);
+	}
 }
 
 bool RenderAngeUnified::_is_auxiliary_warmup_viewport_size(const Size2i &p_internal_size) {

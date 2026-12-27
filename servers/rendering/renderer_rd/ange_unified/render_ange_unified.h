@@ -411,6 +411,11 @@ private:
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd, uint32_t p_pass_slot = 0u);
 		RID get_fog_compose_input_uniform_set(RID p_tile_shader_rd, RID p_scene_color_in);
 		RID get_motion_vectors_fb(bool p_depth = true);
+		RID ensure_half_res_alpha_fb(RID &r_color_texture, RID &r_depth_texture, RID &r_depth_fb, Size2i &r_half_size);
+		void tick_half_res_alpha_idle();
+
+		bool half_res_alpha_used_this_frame = false;
+		uint32_t half_res_alpha_idle_frames = 0;
 
 		virtual void free_data() override;
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override;
@@ -500,6 +505,7 @@ private:
 		int fused_subpass = -1;
 		bool defer_opaque_fog = false;
 		bool write_reactive = false;
+		bool half_res_alpha = false;
 		bool incomplete_shadow = false;
 		NativePassSelection native_pass;
 		const RenderDataRD *external_prepared_render_data = nullptr;
@@ -707,6 +713,9 @@ private:
 	uint32_t last_external_opaque_subpass = 0;
 	uint32_t last_external_transparent_subpass = 0;
 	bool last_external_opaque_defer_fog = false;
+	RD::FramebufferFormatID last_external_separate_transparent_fb_format = RD::INVALID_FORMAT_ID;
+	RD::FramebufferFormatID last_external_non_tile_opaque_fb_format = RD::INVALID_FORMAT_ID;
+	uint32_t last_external_non_tile_opaque_subpass = 0;
 	bool external_depth_copy_pso_warmed = false;
 	static bool _is_auxiliary_warmup_viewport_size(const Size2i &p_internal_size);
 	static RID _resolve_scene_viewport(const RenderDataRD *p_render_data);
@@ -1420,6 +1429,14 @@ public:
 
 	RendererRD::ParticlesMeshLightSortRD *get_particles_mesh_light_sort_rd() const;
 	RendererRD::ParticlesCollisionSceneRD *get_particles_collision_scene_rd() const;
+
+	struct AlphaDrawRun {
+		uint32_t start = 0;
+		uint32_t count = 0;
+		bool use_half_res = false;
+	};
+	static bool _is_half_res_alpha_surface(const GeometryInstanceSurfaceDataCache *p_el);
+	static void plan_order_preserving_alpha_runs(const uint8_t *p_half_flags, uint32_t p_count, uint32_t p_max_half_res_passes, LocalVector<AlphaDrawRun> &r_runs);
 
 	RenderAngeUnified();
 	~RenderAngeUnified();

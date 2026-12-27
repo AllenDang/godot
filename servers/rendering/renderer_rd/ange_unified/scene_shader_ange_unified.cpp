@@ -1139,7 +1139,24 @@ void SceneShaderAngeUnified::ShaderData::kick_shader_variant(ShaderVersion p_sha
 		}
 	}
 	if (group >= 0) {
-		s->shader.version_enable_group(version, group);
+		// Use version_start_group_compile (not version_enable_group) so dirty
+		// newly-created shader versions initialize and launch WorkerThreadPool
+		// compilation immediately without blocking RenderThread.
+		s->shader.version_start_group_compile(version, group);
+	}
+}
+
+void SceneShaderAngeUnified::ShaderData::poll_completed_shader_groups() const {
+	if (!version.is_valid()) {
+		return;
+	}
+	SceneShaderAngeUnified *s = nullptr;
+	{
+		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
+		s = SceneShaderAngeUnified::singleton;
+	}
+	if (s) {
+		s->shader.version_poll_finish_completed_groups(version);
 	}
 }
 
@@ -1294,7 +1311,21 @@ bool SceneShaderAngeUnified::MaterialData::update_parameters(const HashMap<Strin
 		param_version++;
 	}
 	if (shader_data->version.is_valid()) {
-		RID base_shader = SceneShaderAngeUnified::singleton->shader.version_get_shader(shader_data->version, (SceneShaderAngeUnified::singleton->use_fp16 ? SHADER_VERSION_MAX * 2 : 0));
+		SceneShaderAngeUnified *s = SceneShaderAngeUnified::singleton;
+		const int base_variant = s->use_fp16 ? SHADER_VERSION_MAX * 2 : 0;
+		shader_data->poll_completed_shader_groups();
+		RID base_shader;
+		uint64_t dummy_mask = 0;
+		const Error ready = s->shader.version_get_native_shader_if_ready(shader_data->version, base_variant, base_shader, dummy_mask);
+		if (ready == ERR_BUSY) {
+			const int base_group = s->shader.get_variant_to_group(base_variant);
+			s->shader.version_start_group_compile(shader_data->version, base_group);
+			mark_update_retry_pending();
+			return false;
+		}
+		if (ready != OK) {
+			base_shader = s->shader.version_get_shader(shader_data->version, base_variant);
+		}
 		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
 		return update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, uniform_set, base_shader, RenderAngeUnified::MATERIAL_UNIFORM_SET, true, true);
 	}
