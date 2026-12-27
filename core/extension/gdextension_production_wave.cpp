@@ -32,6 +32,7 @@
 
 #include "core/extension/gdextension_qualification_internal.h"
 #include "core/extension/gdextension_scene_late_depth.h"
+#include "core/os/os.h"
 #include "core/os/thread.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_device.h"
@@ -87,16 +88,15 @@ bool usage_is_write(RDG::ResourceUsage p_usage) {
 	}
 }
 
-void push_unique_tracker(LocalVector<RDG::ResourceTracker *> &r_trackers, RDG::ResourceTracker *p_tracker) {
+void push_unique_tracker(LocalVector<RDG::ResourceTracker *> &r_trackers, HashSet<RDG::ResourceTracker *> &r_seen, RDG::ResourceTracker *p_tracker) {
 	if (unlikely(!p_tracker)) {
 		return;
 	}
-	for (uint32_t i = 0; i < r_trackers.size(); ++i) {
-		if (r_trackers[i] == p_tracker) {
-			return;
-		}
+	const uint32_t prev_size = r_seen.size();
+	r_seen.insert(p_tracker);
+	if (r_seen.size() != prev_size) {
+		r_trackers.push_back(p_tracker);
 	}
-	r_trackers.push_back(p_tracker);
 }
 
 struct WaveCompletionTicket {
@@ -327,14 +327,16 @@ static void prune_unreferenced_shared_depth_leases_locked(
 
 } // namespace
 
-void Registry::production_waves_close_attachment_locked(ProductionAttachment &p_attachment, RenderingDevice *p_rd) {
+void Registry::production_waves_close_attachment_locked(ProductionAttachment &p_attachment, ProductionWaveCloseDeferred &r_deferred) {
 	ResidentWavePool *pool = p_attachment.resident_waves;
 	if (!pool) {
 		return;
 	}
-	LocalVector<RDD::BufferID> buffers_to_dispose;
-	LocalVector<Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> leases_to_release;
-	buffers_to_dispose.reserve(pool->waves.size() * 2u);
+	if (r_deferred.device_index == UINT32_MAX && p_attachment.device < RECORD_CAPACITY && device_records.is_allocated(p_attachment.device)) {
+		r_deferred.device_index = p_attachment.device;
+		r_deferred.device_epoch = device_records[p_attachment.device].epoch;
+	}
+	r_deferred.buffers_to_dispose.reserve(r_deferred.buffers_to_dispose.size() + pool->waves.size() * 2u);
 	for (KeyValue<uint64_t, CompiledProductionWave *> &kv : pool->waves) {
 		CompiledProductionWave *wave = kv.value;
 		if (!wave) {
@@ -350,17 +352,17 @@ void Registry::production_waves_close_attachment_locked(ProductionAttachment &p_
 		wave->pinned_set_serials.clear();
 		for (uint32_t li = 0; li < wave->scene_depth_leases.size(); ++li) {
 			if (wave->scene_depth_leases[li].is_valid()) {
-				leases_to_release.push_back(wave->scene_depth_leases[li]);
+				r_deferred.leases_to_release.push_back(wave->scene_depth_leases[li]);
 			}
 		}
 		wave->scene_depth_leases.clear();
 		if (wave->param_ring_buf.id) {
-			buffers_to_dispose.push_back(wave->param_ring_buf);
+			r_deferred.buffers_to_dispose.push_back(wave->param_ring_buf);
 			wave->param_ring_buf = RDD::BufferID();
 			wave->param_ring_mapped = nullptr;
 		}
 		if (wave->status_ring_buf.id) {
-			buffers_to_dispose.push_back(wave->status_ring_buf);
+			r_deferred.buffers_to_dispose.push_back(wave->status_ring_buf);
 			wave->status_ring_buf = RDD::BufferID();
 			wave->status_ring_mapped = nullptr;
 		}
@@ -368,50 +370,146 @@ void Registry::production_waves_close_attachment_locked(ProductionAttachment &p_
 	}
 	for (KeyValue<uint64_t, Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> &lkv : pool->shared_depth_leases) {
 		if (lkv.value.is_valid()) {
-			leases_to_release.push_back(lkv.value);
+			r_deferred.leases_to_release.push_back(lkv.value);
 		}
 	}
 	pool->shared_depth_leases.clear();
 	pool->waves.clear();
 	memdelete(pool);
 	p_attachment.resident_waves = nullptr;
+}
 
-	if (p_rd && !leases_to_release.is_empty()) {
-		if (auto *cs = RendererRD::ParticlesCollisionSceneRD::get_for_device(p_rd)) {
-			unlock_mutex_for_call();
-			for (uint32_t li = 0; li < leases_to_release.size(); ++li) {
-				(void)cs->release_depth_snapshot_read_lease(leases_to_release[li]);
+void Registry::production_waves_flush_deferred_unlocked(ProductionWaveCloseDeferred &r_deferred) {
+	if (!r_deferred.leases_to_release.is_empty()) {
+		for (uint32_t li = 0; li < r_deferred.leases_to_release.size(); ++li) {
+			if (r_deferred.leases_to_release[li].is_valid()) {
+				(void)r_deferred.leases_to_release[li]->return_after_reads();
+				r_deferred.leases_to_release[li].unref();
 			}
-			relock_mutex_after_call();
 		}
-		leases_to_release.clear();
+		r_deferred.leases_to_release.clear();
 	}
 
-	if (buffers_to_dispose.is_empty() || !p_rd || !p_rd->driver) {
+	if (r_deferred.buffers_to_dispose.is_empty() || r_deferred.device_index >= RECORD_CAPACITY || r_deferred.device_epoch == 0ull) {
+		r_deferred.buffers_to_dispose.clear();
 		return;
 	}
-	auto enqueue_on_rd = [&]() {
-		if (!p_rd->frames.is_empty()) {
-			for (uint32_t i = 0; i < buffers_to_dispose.size(); ++i) {
-				RenderingDevice::Buffer dispose_buf;
-				dispose_buf.driver_id = buffers_to_dispose[i];
-				dispose_buf.size = 0;
-				p_rd->frames[p_rd->frame].buffers_to_dispose_of.push_back(dispose_buf);
-			}
-			p_rd->frames_pending_resources_for_processing = uint32_t(p_rd->frames.size());
-		}
-	};
-	if (p_rd->_thread_safe_.try_lock()) {
-		enqueue_on_rd();
-		p_rd->_thread_safe_.unlock();
-	} else {
-		// Deadlock-free fallback: RD lock precedes Registry lock in canonical lock order.
-		unlock_mutex_for_call();
-		p_rd->_thread_safe_.lock();
-		enqueue_on_rd();
-		p_rd->_thread_safe_.unlock();
-		relock_mutex_after_call();
+
+	Lock lock(*this);
+	if (!device_records.is_allocated(r_deferred.device_index)) {
+		r_deferred.buffers_to_dispose.clear();
+		return;
 	}
+	DeviceRecord &dev = device_records[r_deferred.device_index];
+	RenderingDevice *rd = (dev.live && dev.epoch == r_deferred.device_epoch) ? Object::cast_to<RenderingDevice>(dev.object) : nullptr;
+	if (!rd || !rd->driver) {
+		r_deferred.buffers_to_dispose.clear();
+		return;
+	}
+	if (rd->_thread_safe_.try_lock()) {
+		if (rd->driver && !rd->frames.is_empty()) {
+			for (uint32_t i = 0; i < r_deferred.buffers_to_dispose.size(); ++i) {
+				RenderingDevice::Buffer dispose_buf;
+				dispose_buf.driver_id = r_deferred.buffers_to_dispose[i];
+				dispose_buf.size = 0;
+				rd->frames[rd->frame].buffers_to_dispose_of.push_back(dispose_buf);
+			}
+			rd->frames_pending_resources_for_processing = uint32_t(rd->frames.size());
+		}
+		rd->_thread_safe_.unlock();
+		r_deferred.buffers_to_dispose.clear();
+		return;
+	}
+	// Contention: another thread currently holds rd->_thread_safe_. Queue driver BufferIDs
+	// under Registry::mutex without inverting lock order or touching raw rd after unlock;
+	// the render thread drains them on the next reap/observe/finalize pass.
+	for (uint32_t i = 0; i < r_deferred.buffers_to_dispose.size(); ++i) {
+		if (r_deferred.buffers_to_dispose[i].id) {
+			dev.pending_wave_buffers_to_dispose.push_back(r_deferred.buffers_to_dispose[i].id);
+		}
+	}
+	r_deferred.buffers_to_dispose.clear();
+}
+
+void Registry::production_waves_drain_pending_buffers_rt(RenderingDevice &p_rd) {
+	LocalVector<RDD::BufferID> pending_buffers;
+	{
+		Lock lock(*this);
+		for (uint32_t dev_slot = 0; dev_slot < RECORD_CAPACITY; ++dev_slot) {
+			if (!device_records.is_allocated(dev_slot)) {
+				continue;
+			}
+			DeviceRecord &dev = device_records[dev_slot];
+			if (dev.object == &p_rd && !dev.pending_wave_buffers_to_dispose.is_empty()) {
+				pending_buffers.reserve(pending_buffers.size() + dev.pending_wave_buffers_to_dispose.size());
+				for (uint32_t bi = 0; bi < dev.pending_wave_buffers_to_dispose.size(); ++bi) {
+					RDD::BufferID buf_id;
+					buf_id.id = dev.pending_wave_buffers_to_dispose[bi];
+					if (buf_id.id) {
+						pending_buffers.push_back(buf_id);
+					}
+				}
+				dev.pending_wave_buffers_to_dispose.clear();
+			}
+		}
+	}
+	if (pending_buffers.is_empty()) {
+		return;
+	}
+	MutexLock rd_lock(p_rd._thread_safe_);
+	if (p_rd.driver && !p_rd.frames.is_empty()) {
+		for (uint32_t i = 0; i < pending_buffers.size(); ++i) {
+			RenderingDevice::Buffer dispose_buf;
+			dispose_buf.driver_id = pending_buffers[i];
+			dispose_buf.size = 0;
+			p_rd.frames[p_rd.frame].buffers_to_dispose_of.push_back(dispose_buf);
+		}
+		p_rd.frames_pending_resources_for_processing = uint32_t(p_rd.frames.size());
+	}
+}
+
+bool Registry::production_wave_revalidate_physical_locked(ProductionAttachment &p_attachment, RenderingDevice &p_rd, CompiledProductionWave &p_wave) {
+	const uint64_t reval_epoch = retained_physical_epoch.load(std::memory_order_acquire);
+	for (uint32_t pi = 0; pi < p_wave.pinned_set_serials.size(); ++pi) {
+		PersistentSetEntry **found = p_attachment.persistent_sets_by_serial.getptr(p_wave.pinned_set_serials[pi]);
+		if (!found || !*found || (*found)->evicted ||
+				(*found)->physical.use_closed.load(std::memory_order_acquire) ||
+				(*found)->physical.enqueued || (*found)->physical.free_event) {
+			return false;
+		}
+		const RenderingDevice::UniformSet *us = p_rd.uniform_set_owner.get_or_null((*found)->rid);
+		if (!us || !us->driver_id || us->qualification_return != &(*found)->physical ||
+				!us->shared_textures_to_update.is_empty() || !us->pending_clear_textures.is_empty()) {
+			return false;
+		}
+	}
+	for (uint32_t qi = 0; qi < p_wave.qual_pipeline_rids.size(); ++qi) {
+		const RenderingDevice::ComputePipeline *pipe = p_rd.compute_pipeline_owner.get_or_null(p_wave.qual_pipeline_rids[qi]);
+		if (!pipe || !pipe->driver_id || !pipe->qualification_return ||
+				pipe->qualification_return->use_closed.load(std::memory_order_acquire) ||
+				pipe->qualification_return->enqueued || pipe->qualification_return->free_event) {
+			return false;
+		}
+		const RenderingDevice::Shader *sh = p_rd.shader_owner.get_or_null(pipe->shader);
+		if (!sh || !sh->driver_id || pipe->shader_driver_id != sh->driver_id ||
+				!sh->qualification_return ||
+				sh->qualification_return->use_closed.load(std::memory_order_acquire) ||
+				sh->qualification_return->enqueued || sh->qualification_return->free_event) {
+			return false;
+		}
+	}
+	for (uint32_t si = 0; si < p_wave.qual_storage_rids.size(); ++si) {
+		const RenderingDevice::Buffer *qbuf = p_rd.storage_buffer_owner.get_or_null(p_wave.qual_storage_rids[si]);
+		if (!qbuf || !qbuf->driver_id || !qbuf->draw_tracker ||
+				qbuf->native_immutable_retire_requested || qbuf->transfer_worker_index >= 0 ||
+				!qbuf->qualification_return ||
+				qbuf->qualification_return->use_closed.load(std::memory_order_acquire) ||
+				qbuf->qualification_return->enqueued || qbuf->qualification_return->free_event) {
+			return false;
+		}
+	}
+	p_wave.compiled_retained_physical_epoch = reval_epoch;
+	return true;
 }
 
 GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
@@ -1448,6 +1546,17 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 	const uint32_t bank_count = wave->dual_parity ? 2u : 1u;
 
 	// Stage 4: Pre-build FrameParamRing scatter copies per parity bank.
+	HashSet<RDG::ResourceTracker *> upload_dst_seen[2];
+	if (p_input->scatter_copy_count > 0u) {
+		const uint32_t est_upload_trackers = MIN(p_input->scatter_copy_count, uint32_t(resolved_slots.size()));
+		for (uint32_t b = 0; b < bank_count; ++b) {
+			wave->banks[b].scatter_copies.reserve(p_input->scatter_copy_count);
+			if (est_upload_trackers > 0u) {
+				wave->banks[b].upload_dst_trackers.reserve(est_upload_trackers);
+				upload_dst_seen[b].reserve(est_upload_trackers + (est_upload_trackers >> 1));
+			}
+		}
+	}
 	for (uint32_t i = 0; i < p_input->scatter_copy_count; ++i) {
 		const AngeProductionWaveScatterCopyItemV1 &sc = p_input->scatter_copies[i];
 		if (sc.byte_size == 0u) {
@@ -1472,7 +1581,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			}
 			CompiledProductionWave::BankPlan &bank = wave->banks[b];
 			bank.scatter_copies.push_back({ sc.src_slab_offset, sc.byte_size, sc.dst_byte_offset, dst_rs.buffer->driver_id });
-			push_unique_tracker(bank.upload_dst_trackers, dst_rs.buffer->draw_tracker);
+			push_unique_tracker(bank.upload_dst_trackers, upload_dst_seen[b], dst_rs.buffer->draw_tracker);
 		}
 	}
 	// Sort scatter copies by (dst_driver_id, dst_byte_offset) ascending at compile time so
@@ -1545,6 +1654,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 	RDG::ResourceTracker *const ring_stats_tracker = resolve_storage_tracker(attachment->cached_ring_stats_rid);
 	RDG::ResourceTracker *const ring_payload_tracker = resolve_storage_tracker(attachment->cached_ring_payload_rid);
 
+	const uint32_t est_trackers = MIN(p_input->storage_count, uint32_t(resolved_slots.size()));
+	const uint32_t est_sets = MIN(p_input->set_count, uint32_t(resolved_slots.size()));
 	for (uint32_t b = 0; b < bank_count; ++b) {
 		CompiledProductionWave::BankPlan &bank = wave->banks[b];
 		bank.dispatch_push_locs.resize(p_input->dispatch_count);
@@ -1653,6 +1764,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 
 			HashMap<RDG::ResourceTracker *, uint32_t> last_write_level;
 			HashMap<RDG::ResourceTracker *, uint32_t> last_read_level;
+			if (est_trackers > 0u) {
+				const uint32_t level_map_cap = est_trackers + (est_trackers >> 1) + 4u;
+				last_write_level.reserve(level_map_cap);
+				last_read_level.reserve(level_map_cap);
+			}
 			for (uint32_t k = 0; k < bank_disps.size(); ++k) {
 				const AngeProductionWaveDispatchItemV1 &d = p_input->dispatches[bank_disps[k].orig_index];
 				uint32_t lvl = 0u;
@@ -1723,6 +1839,16 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		});
 
 		bank.compute_list.instructions.reserve(bank_disps.size() * 192u);
+		HashMap<RDG::ResourceTracker *, uint32_t> compute_tracker_indices;
+		if (est_trackers > 0u) {
+			bank.compute_list.trackers.reserve(est_trackers + 4u);
+			bank.compute_list.usages.reserve(est_trackers + 4u);
+			compute_tracker_indices.reserve(est_trackers + (est_trackers >> 1) + 4u);
+		}
+		if (est_sets > 0u) {
+			bank.set_patch_offsets.reserve(est_sets + (est_sets >> 1));
+		}
+		LocalVector<RDD::UniformSetID> run_ids;
 		uint32_t prev_level = UINT32_MAX;
 		RDD::PipelineID last_pipeline;
 		for (uint32_t k = 0; k < bank_disps.size(); ++k) {
@@ -1767,7 +1893,6 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 						resolved_slots[d.first_set_slot + si + run_len].shader_set == run_first_shader_set + run_len) {
 					++run_len;
 				}
-				LocalVector<RDD::UniformSetID> run_ids;
 				run_ids.resize(run_len);
 				for (uint32_t r = 0; r < run_len; ++r) {
 					const ResolvedSlot &set_rs = resolved_slots[run_first_slot + r];
@@ -1778,7 +1903,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					const CompiledProductionWave::DynamicSetTemplate *dyn_tmpl = wave->dynamic_set_templates.getptr(run_first_slot + r);
 					if (!dyn_tmpl || !dyn_tmpl->has_scene_depth) {
 						for (int ti = 0; ti < set_rs.uniform_set->draw_trackers.size(); ++ti) {
-							bank.compute_list.add_usage(set_rs.uniform_set->draw_trackers[ti], set_rs.uniform_set->draw_trackers_usage[ti]);
+							bank.compute_list.add_usage_indexed(set_rs.uniform_set->draw_trackers[ti], set_rs.uniform_set->draw_trackers_usage[ti], compute_tracker_indices);
 						}
 					}
 				}
@@ -1805,7 +1930,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 
 			if ((d.flags & ANGE_WAVE_DISPATCH_INDIRECT_V1) != 0u) {
 				const ResolvedSlot &ind_rs = resolved_slots[d.groups_x];
-				bank.compute_list.add_usage(ind_rs.buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ);
+				bank.compute_list.add_usage_indexed(ind_rs.buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ, compute_tracker_indices);
 				bank.compute_list.emit_dispatch_indirect(ind_rs.buffer->driver_id, d.groups_y);
 			} else {
 				bank.compute_list.emit_dispatch(d.groups_x, d.groups_y, d.groups_z);
@@ -1816,6 +1941,17 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 
 	// Stage 6: Pre-build coalesced StatusRing gathers per parity bank.
 	if (wave->status_ring_enabled) {
+		HashSet<RDG::ResourceTracker *> status_src_seen[2];
+		if (p_input->status_gather_count > 0u) {
+			const uint32_t est_status_trackers = MIN(p_input->status_gather_count, uint32_t(resolved_slots.size()));
+			for (uint32_t b = 0; b < bank_count; ++b) {
+				wave->banks[b].status_gathers.reserve(p_input->status_gather_count);
+				if (est_status_trackers > 0u) {
+					wave->banks[b].status_src_trackers.reserve(est_status_trackers);
+					status_src_seen[b].reserve(est_status_trackers + (est_status_trackers >> 1));
+				}
+			}
+		}
 		for (uint32_t i = 0; i < p_input->status_gather_count; ++i) {
 			const AngeProductionWaveStatusGatherItemV1 &g = p_input->status_gathers[i];
 			if (g.src_resource_slot >= resolved_slots.size() ||
@@ -1849,7 +1985,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				desc.byte_size = g.byte_size;
 				desc.or_fault = or_fault ? 1u : 0u;
 				bank.status_gathers.push_back(desc);
-				push_unique_tracker(bank.status_src_trackers, src_rs.buffer->draw_tracker);
+				push_unique_tracker(bank.status_src_trackers, status_src_seen[b], src_rs.buffer->draw_tracker);
 				if (or_fault) {
 					wave->shared_state->or_fault_ranges[b].push_back({ g.dst_status_offset, g.byte_size });
 					// Note: v1 StatusGatherFlags only defines ANGE_WAVE_STATUS_OR_FAULT_V1 for both
@@ -2141,61 +2277,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 	}
 
 	if (unlikely(need_phys_revalidate)) {
-		const uint64_t reval_epoch = retained_physical_epoch.load(std::memory_order_acquire);
-		bool still_live = true;
-		for (uint32_t pi = 0; pi < wave->pinned_set_serials.size(); ++pi) {
-			PersistentSetEntry **found = attachment->persistent_sets_by_serial.getptr(wave->pinned_set_serials[pi]);
-			if (!found || !*found || (*found)->evicted ||
-					(*found)->physical.use_closed.load(std::memory_order_acquire) ||
-					(*found)->physical.enqueued || (*found)->physical.free_event) {
-				still_live = false;
-				break;
-			}
-			const RenderingDevice::UniformSet *us = rd->uniform_set_owner.get_or_null((*found)->rid);
-			if (!us || !us->driver_id || us->qualification_return != &(*found)->physical ||
-					!us->shared_textures_to_update.is_empty() || !us->pending_clear_textures.is_empty()) {
-				still_live = false;
-				break;
-			}
-		}
-		if (still_live) {
-			for (uint32_t qi = 0; qi < wave->qual_pipeline_rids.size(); ++qi) {
-				const RenderingDevice::ComputePipeline *pipe = rd->compute_pipeline_owner.get_or_null(wave->qual_pipeline_rids[qi]);
-				if (!pipe || !pipe->driver_id || !pipe->qualification_return ||
-						pipe->qualification_return->use_closed.load(std::memory_order_acquire) ||
-						pipe->qualification_return->enqueued || pipe->qualification_return->free_event) {
-					still_live = false;
-					break;
-				}
-				const RenderingDevice::Shader *sh = rd->shader_owner.get_or_null(pipe->shader);
-				if (!sh || !sh->driver_id || pipe->shader_driver_id != sh->driver_id ||
-						!sh->qualification_return ||
-						sh->qualification_return->use_closed.load(std::memory_order_acquire) ||
-						sh->qualification_return->enqueued || sh->qualification_return->free_event) {
-					still_live = false;
-					break;
-				}
-			}
-		}
-		if (still_live) {
-			for (uint32_t si = 0; si < wave->qual_storage_rids.size(); ++si) {
-				const RenderingDevice::Buffer *qbuf = rd->storage_buffer_owner.get_or_null(wave->qual_storage_rids[si]);
-				if (!qbuf || !qbuf->driver_id || !qbuf->draw_tracker ||
-						qbuf->native_immutable_retire_requested || qbuf->transfer_worker_index >= 0 ||
-						!qbuf->qualification_return ||
-						qbuf->qualification_return->use_closed.load(std::memory_order_acquire) ||
-						qbuf->qualification_return->enqueued || qbuf->qualification_return->free_event) {
-					still_live = false;
-					break;
-				}
-			}
-		}
-		if (!still_live) {
+		if (!production_wave_revalidate_physical_locked(*attachment, *rd, *wave)) {
 			r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
 			r_result->status = wave_result(OK);
 			return r_result->status;
 		}
-		wave->compiled_retained_physical_epoch = reval_epoch;
 	}
 
 	if (!rd->driver || rd->frames.is_empty() ||
@@ -2284,6 +2370,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 				r_result->exec_state = ANGE_WAVE_EXEC_FALLBACK_REQUIRED_V1;
 				r_result->status = wave_result(OK);
 				return false;
+			}
+			if (unlikely(retained_physical_epoch.load(std::memory_order_acquire) != wave->compiled_retained_physical_epoch)) {
+				if (!production_wave_revalidate_physical_locked(*attachment, *rd, *wave)) {
+					r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+					r_result->status = wave_result(OK);
+					return false;
+				}
 			}
 			for (uint32_t ei = 0; ei < wave->external_storage_rids.size(); ++ei) {
 				const RenderingDevice::Buffer *ebuf = rd->storage_buffer_owner.get_or_null(wave->external_storage_rids[ei]);
@@ -2462,10 +2555,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 					production_persistent_set_index_deps_locked(*rechecked_att, *new_entry);
 					rechecked_att->persistent_set_mark_evicted(new_entry);
 				} else {
+					new_entry->physical.use_closed.store(true, std::memory_order_release);
 					if (target_rd != nullptr) {
-						if (new_entry->physical.event_capacity_reserved) {
-							target_rd->_qualification_release_free_event(&new_entry->physical);
-						}
 						unlock_mutex_for_call();
 						bool should_free = false;
 						{
@@ -2475,6 +2566,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 									us->qualification_return = nullptr;
 								}
 								should_free = true;
+							}
+							if (new_entry->physical.event_capacity_reserved) {
+								target_rd->_qualification_release_free_event(&new_entry->physical);
 							}
 						}
 						if (should_free) {
@@ -2543,6 +2637,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 
 	struct PendingWaveBufferClear {
 		RenderingDevice::Buffer *buffer = nullptr;
+		RID rid;
 		uint32_t byte_size = 0u;
 	};
 	thread_local LocalVector<PendingWaveBufferClear> tls_buffer_clears;
@@ -2560,15 +2655,22 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 				if (ov.primary_rid == 0ull || ov.compiled_set_slot == 0u) {
 					continue;
 				}
-				RenderingDevice::Buffer *cbuf = rd->storage_buffer_owner.get_or_null(RID::from_uint64(ov.primary_rid));
-				if (unlikely(!cbuf || !cbuf->driver_id || !cbuf->draw_tracker ||
+				const RID clear_rid = RID::from_uint64(ov.primary_rid);
+				RenderingDevice::Buffer *cbuf = rd->storage_buffer_owner.get_or_null(clear_rid);
+				const bool qual_closed = cbuf && cbuf->qualification_return &&
+						(cbuf->qualification_return->use_closed.load(std::memory_order_acquire) ||
+								cbuf->qualification_return->enqueued ||
+								cbuf->qualification_return->free_event);
+				const bool immut_blocked = rd->native_immutable_resource_is_retiring(clear_rid) ||
+						(rd->native_immutable_resource_is_held(clear_rid) && !rd->_production_output_fast_refresh_buffer_permitted(clear_rid));
+				if (unlikely(!cbuf || !cbuf->driver_id || qual_closed || immut_blocked ||
 							cbuf->native_immutable_retire_requested || cbuf->transfer_worker_index >= 0 ||
 							uint64_t(ov.compiled_set_slot) > cbuf->size || (ov.compiled_set_slot & 3u) != 0u)) {
 					r_result->exec_state = ANGE_WAVE_EXEC_FALLBACK_REQUIRED_V1;
 					r_result->status = wave_result(OK);
 					return r_result->status;
 				}
-				tls_buffer_clears.push_back({ cbuf, ov.compiled_set_slot });
+				tls_buffer_clears.push_back({ cbuf, clear_rid, ov.compiled_set_slot });
 				continue;
 			}
 			const LocalVector<uint32_t> *patch_offsets = bank.set_patch_offsets.getptr(ov.compiled_set_slot);
@@ -2767,7 +2869,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 				static uint32_t s_t2_ts_seq = 0u;
 				t2_ts_id = 32u + ((s_t2_ts_seq++) & 31u);
 				emit_t2_ts = true;
-				if (remaining_ts >= 3u) {
+				if (remaining_ts >= 4u) {
 					rd->_insert_recorded_timestamp("ange_vfx_xfer_b_" + itos(t2_ts_id));
 				}
 			}
@@ -2787,8 +2889,12 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 		tls_clear_index_by_buf.clear();
 		tls_clear_descs.reserve(tls_buffer_clears.size());
 		tls_clear_trackers.reserve(tls_buffer_clears.size());
+		bool any_became_mutable = false;
 		for (uint32_t i = 0; i < tls_buffer_clears.size(); ++i) {
 			const PendingWaveBufferClear &bc = tls_buffer_clears[i];
+			if (rd->_buffer_make_mutable(bc.buffer, bc.rid)) {
+				any_became_mutable = true;
+			}
 			const uint64_t buf_key = bc.buffer->driver_id.id;
 			if (uint32_t *existing_idx = tls_clear_index_by_buf.getptr(buf_key)) {
 				RDG::RecordedBufferBatchClear &existing = tls_clear_descs[*existing_idx];
@@ -2801,6 +2907,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 			tls_clear_index_by_buf.insert(buf_key, idx);
 			tls_clear_descs.push_back({ bc.buffer->driver_id, 0u, uint64_t(bc.byte_size) });
 			tls_clear_trackers.push_back(bc.buffer->draw_tracker);
+		}
+		if (any_became_mutable) {
+			rd->draw_graph.add_synchronization();
 		}
 		if (!tls_clear_descs.is_empty()) {
 			rd->draw_graph.add_buffer_clear_batch(
@@ -2835,6 +2944,12 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 		rd->gpu_copy_count += sc_cnt;
 		scatter_recorded = sc_cnt;
 	}
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	if (emit_t2_ts && uint32_t(rd->frame) < rd->frames.size() &&
+			rd->frames[rd->frame].timestamp_count < rd->max_timestamp_query_elements) {
+		rd->_insert_recorded_timestamp("ange_vfx_xfer_e_" + itos(t2_ts_id));
+	}
+#endif
 
 	// Cmd 2: Single precompiled compute list with in-place patches + merged trackers.
 	if (bank.dispatch_count > 0u) {
@@ -2909,6 +3024,1262 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 	return r_result->status;
 }
 
+GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
+		const AngeProductionWaveExecuteBatchInputV1 *p_input,
+		AngeProductionWaveExecuteResultV1 *r_results) {
+	if (!wave_aligned(p_input) || !wave_abi_valid(p_input->abi, uint32_t(sizeof(AngeProductionWaveExecuteBatchInputV1))) ||
+			p_input->flags != 0u) {
+		return wave_result(ERR_INVALID_PARAMETER, 2u);
+	}
+	if (p_input->count == 0u) {
+		return wave_result(OK);
+	}
+	if (!wave_aligned(p_input->inputs) || !wave_aligned(r_results)) {
+		return wave_result(ERR_INVALID_PARAMETER, 2u);
+	}
+	for (uint32_t i = 0; i < p_input->count; ++i) {
+		std::memset(&r_results[i], 0, sizeof(r_results[i]));
+		r_results[i].abi = { ANGE_PRODUCTION_WAVE_ABI_VERSION_V1, uint32_t(sizeof(AngeProductionWaveExecuteResultV1)), 0 };
+	}
+
+	DeferredDepthLeaseReleaser deferred_depth_releases;
+	Lock lock(*this);
+
+	RenderingDevice *locked_rd = nullptr;
+	struct RdLockGuard {
+		RenderingDevice *&rd_ref;
+		~RdLockGuard() {
+			if (rd_ref) {
+				rd_ref->_thread_safe_.unlock();
+				rd_ref = nullptr;
+			}
+		}
+	} rd_guard{ locked_rd };
+
+	struct PendingWaveBufferClear {
+		RenderingDevice::Buffer *buffer = nullptr;
+		RID rid;
+		uint32_t byte_size = 0u;
+	};
+	struct PendingWaveExec {
+		uint32_t input_index = 0u;
+		CompiledProductionWave *wave = nullptr;
+		uint32_t parity_bank = 0u;
+		uint32_t ring_slot = 0u;
+		bool uses_ring = false;
+		uint64_t next_internal_seq = 0ull;
+		uint32_t patches_begin = 0u;
+		uint32_t patches_count = 0u;
+		uint32_t extra_begin = 0u;
+		uint32_t extra_count = 0u;
+	};
+
+	thread_local LocalVector<PendingWaveExec> tls_pending_waves;
+	thread_local HashSet<CompiledProductionWave *> tls_pending_wave_set;
+	thread_local HashSet<RDG::ResourceTracker *> tls_pending_touched_trackers;
+	thread_local LocalVector<RDG::PrecompiledComputeListPatch> tls_batch_patches;
+	thread_local LocalVector<uint32_t> tls_batch_patch_override_idx;
+	thread_local LocalVector<RDD::UniformSetID> tls_batch_override_ids;
+	thread_local LocalVector<RDG::ResourceTracker *> tls_batch_extra_trackers;
+	thread_local LocalVector<RDG::ResourceUsage> tls_batch_extra_usages;
+	thread_local LocalVector<PendingWaveBufferClear> tls_batch_clears;
+	tls_pending_waves.clear();
+	tls_pending_wave_set.clear();
+	tls_pending_touched_trackers.clear();
+	tls_batch_patches.clear();
+	tls_batch_patch_override_idx.clear();
+	tls_batch_override_ids.clear();
+	tls_batch_extra_trackers.clear();
+	tls_batch_extra_usages.clear();
+	tls_batch_clears.clear();
+
+	auto flush_pending_group = [&]() {
+		if (tls_pending_waves.is_empty() || !locked_rd) {
+			tls_pending_waves.clear();
+			tls_pending_wave_set.clear();
+			tls_pending_touched_trackers.clear();
+			tls_batch_patches.clear();
+			tls_batch_patch_override_idx.clear();
+			tls_batch_override_ids.clear();
+			tls_batch_extra_trackers.clear();
+			tls_batch_extra_usages.clear();
+			tls_batch_clears.clear();
+			return;
+		}
+		RenderingDevice *rd = locked_rd;
+
+		// Resolve override patch pointers now that tls_batch_override_ids will not grow.
+		for (uint32_t p = 0; p < tls_batch_patches.size(); ++p) {
+			const uint32_t ov_idx = tls_batch_patch_override_idx[p];
+			if (ov_idx != UINT32_MAX) {
+				tls_batch_patches[p].data = &tls_batch_override_ids[ov_idx];
+			}
+		}
+
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		bool any_dispatches = false;
+		for (uint32_t i = 0; i < tls_pending_waves.size(); ++i) {
+			if (tls_pending_waves[i].wave->banks[tls_pending_waves[i].parity_bank].dispatch_count > 0u) {
+				any_dispatches = true;
+				break;
+			}
+		}
+		bool emit_t2_ts = false;
+		uint32_t t2_ts_id = 0u;
+		if (any_dispatches && uint32_t(rd->frame) < rd->frames.size()) {
+			const auto &gpu_frame = rd->frames[rd->frame];
+			const uint64_t target_frame = RSG::rasterizer
+					? (RSG::rasterizer->get_frame_number() +
+							  ((RSG::viewport && RSG::viewport->is_camera_invocation_active()) ? 0ull : 1ull))
+					: gpu_frame.index;
+			if ((target_frame & 3ull) == 0ull && gpu_frame.timestamp_pool &&
+					gpu_frame.timestamp_count < rd->max_timestamp_query_elements) {
+				const uint32_t remaining_ts = rd->max_timestamp_query_elements - gpu_frame.timestamp_count;
+				if (remaining_ts >= 2u) {
+					static uint32_t s_t2_batch_ts_seq = 0u;
+					t2_ts_id = 32u + ((s_t2_batch_ts_seq++) & 31u);
+					emit_t2_ts = true;
+					if (remaining_ts >= 4u) {
+						rd->_insert_recorded_timestamp("ange_vfx_xfer_b_" + itos(t2_ts_id));
+					}
+				}
+			}
+		}
+#endif
+
+		// Cmd 0: Coalesced pre-wave RDG buffer zero-clears across all pending waves.
+		if (!tls_batch_clears.is_empty()) {
+			thread_local LocalVector<RDG::RecordedBufferBatchClear> tls_clear_descs;
+			thread_local LocalVector<RDG::ResourceTracker *> tls_clear_trackers;
+			thread_local HashMap<uint64_t, uint32_t> tls_clear_index_by_buf;
+			tls_clear_descs.clear();
+			tls_clear_trackers.clear();
+			tls_clear_index_by_buf.clear();
+			tls_clear_descs.reserve(tls_batch_clears.size());
+			tls_clear_trackers.reserve(tls_batch_clears.size());
+			bool any_became_mutable = false;
+			for (uint32_t i = 0; i < tls_batch_clears.size(); ++i) {
+				const PendingWaveBufferClear &bc = tls_batch_clears[i];
+				if (rd->_buffer_make_mutable(bc.buffer, bc.rid)) {
+					any_became_mutable = true;
+				}
+				const uint64_t buf_key = bc.buffer->driver_id.id;
+				if (uint32_t *existing_idx = tls_clear_index_by_buf.getptr(buf_key)) {
+					RDG::RecordedBufferBatchClear &existing = tls_clear_descs[*existing_idx];
+					if (uint64_t(bc.byte_size) > existing.size) {
+						existing.size = uint64_t(bc.byte_size);
+					}
+					continue;
+				}
+				const uint32_t cidx = tls_clear_descs.size();
+				tls_clear_index_by_buf.insert(buf_key, cidx);
+				tls_clear_descs.push_back({ bc.buffer->driver_id, 0u, uint64_t(bc.byte_size) });
+				tls_clear_trackers.push_back(bc.buffer->draw_tracker);
+			}
+			if (any_became_mutable) {
+				rd->draw_graph.add_synchronization();
+			}
+			if (!tls_clear_descs.is_empty()) {
+				rd->draw_graph.add_buffer_clear_batch(
+						VectorView(tls_clear_descs.ptr(), tls_clear_descs.size()),
+						VectorView(tls_clear_trackers.ptr(), tls_clear_trackers.size()));
+			}
+		}
+
+		// Cmd 1: Coalesced FrameParamRing memcpys + SINGLE RDG scatter upload batch across all pending waves.
+		thread_local LocalVector<RDG::RecordedBufferBatchCopy> tls_copies;
+		thread_local LocalVector<RDG::ResourceTracker *> tls_upload_trackers;
+		thread_local HashSet<RDG::ResourceTracker *> tls_upload_tracker_set;
+		thread_local LocalVector<uint32_t> tls_scatter_counts;
+		tls_copies.clear();
+		tls_upload_trackers.clear();
+		tls_upload_tracker_set.clear();
+		tls_scatter_counts.resize(tls_pending_waves.size());
+
+		uint64_t total_copy_bytes = 0u;
+		for (uint32_t wi = 0; wi < tls_pending_waves.size(); ++wi) {
+			const PendingWaveExec &pw = tls_pending_waves[wi];
+			const AngeProductionWaveExecuteInputV1 &in = p_input->inputs[pw.input_index];
+			CompiledProductionWave *wave = pw.wave;
+			const CompiledProductionWave::BankPlan &bank = wave->banks[pw.parity_bank];
+			uint32_t wave_sc = 0u;
+			if (!bank.scatter_copies.is_empty() && wave->param_ring_buf.id && wave->param_ring_mapped && in.param_slab_bytes > 0u) {
+				const uint64_t slot_base_off = uint64_t(pw.ring_slot) * uint64_t(wave->param_slot_stride);
+				std::memcpy(wave->param_ring_mapped + slot_base_off, in.param_slab, in.param_slab_bytes);
+				const CompiledProductionWave::ScatterCopyTemplate *sc_ptr = bank.scatter_copies.ptr();
+				const uint32_t sc_cnt = bank.scatter_copies.size();
+				const uint32_t copy_base = tls_copies.size();
+				tls_copies.resize_uninitialized(copy_base + sc_cnt);
+				for (uint32_t i = 0; i < sc_cnt; ++i) {
+					RDG::RecordedBufferBatchCopy &dst = tls_copies[copy_base + i];
+					dst.source = wave->param_ring_buf;
+					dst.destination = sc_ptr[i].dst_driver_id;
+					dst.region.src_offset = slot_base_off + uint64_t(sc_ptr[i].src_slab_offset);
+					dst.region.dst_offset = sc_ptr[i].dst_byte_offset;
+					dst.region.size = sc_ptr[i].byte_size;
+					total_copy_bytes += sc_ptr[i].byte_size;
+				}
+				for (uint32_t ti = 0; ti < bank.upload_dst_trackers.size(); ++ti) {
+					RDG::ResourceTracker *tr = bank.upload_dst_trackers[ti];
+					if (tr && !tls_upload_tracker_set.has(tr)) {
+						tls_upload_tracker_set.insert(tr);
+						tls_upload_trackers.push_back(tr);
+					}
+				}
+				wave_sc = sc_cnt;
+			}
+			tls_scatter_counts[wi] = wave_sc;
+		}
+		if (!tls_copies.is_empty()) {
+			rd->draw_graph.add_buffer_update_batch(
+					VectorView(tls_copies.ptr(), tls_copies.size()),
+					VectorView(tls_upload_trackers.ptr(), tls_upload_trackers.size()));
+			rd->copy_bytes_count += total_copy_bytes;
+			rd->gpu_copy_count += tls_copies.size();
+		}
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		if (emit_t2_ts && uint32_t(rd->frame) < rd->frames.size() &&
+				rd->frames[rd->frame].timestamp_count < rd->max_timestamp_query_elements) {
+			rd->_insert_recorded_timestamp("ange_vfx_xfer_e_" + itos(t2_ts_id));
+		}
+		if (emit_t2_ts && any_dispatches && uint32_t(rd->frame) < rd->frames.size() &&
+				rd->frames[rd->frame].timestamp_count < rd->max_timestamp_query_elements) {
+			rd->_insert_recorded_timestamp("ange_vfx_sim_b_" + itos(t2_ts_id));
+		}
+#endif
+
+		// Cmd 2 & Cmd 3: Emit each wave's precompiled compute list and StatusRing gather in exact order.
+		// When compute batch transfers are supported (and not disabled via kill-switch), defer
+		// hazard-free StatusRing gathers across waves in this group and emit ONE batched gather.
+		static const bool disable_batch_status_gather =
+				(OS::get_singleton() != nullptr && OS::get_singleton()->get_environment("ANGE_VFX_DISABLE_METAL_BATCH_STATUS_GATHER") == "1");
+		const bool allow_batch_status_gather = !disable_batch_status_gather &&
+				tls_pending_waves.size() > 1u &&
+				rd->driver != nullptr &&
+				rd->driver->supports_compute_batch_transfers();
+
+		thread_local LocalVector<RDD::WaveStatusGatherBatchItem> tls_deferred_gather_items;
+		thread_local LocalVector<RDD::WaveStatusGatherDesc> tls_deferred_gather_descs;
+		thread_local LocalVector<RDG::ResourceTracker *> tls_deferred_src_trackers;
+		thread_local HashSet<RDG::ResourceTracker *> tls_deferred_src_tracker_set;
+		thread_local HashSet<uint64_t> tls_deferred_dst_bufs;
+		tls_deferred_gather_items.clear();
+		tls_deferred_gather_descs.clear();
+		tls_deferred_src_trackers.clear();
+		tls_deferred_src_tracker_set.clear();
+		tls_deferred_dst_bufs.clear();
+
+		auto flush_deferred_gathers = [&]() {
+			const uint32_t n = tls_deferred_gather_items.size();
+			if (n == 0u) {
+				return;
+			}
+			if (n == 1u) {
+				const RDD::WaveStatusGatherBatchItem &it = tls_deferred_gather_items[0];
+				const RDD::WaveStatusGatherDesc *desc_ptr = (it.desc_count > 0u) ? (tls_deferred_gather_descs.ptr() + it.desc_offset) : nullptr;
+				rd->draw_graph.add_wave_status_gather(
+						it.dst_status_buffer,
+						it.dst_slot_byte_offset,
+						it.wave_exec_seq,
+						it.fault_count,
+						it.gate_count,
+						it.count_count,
+						VectorView<RDD::WaveStatusGatherDesc>(desc_ptr, it.desc_count),
+						VectorView<RDG::ResourceTracker *>(tls_deferred_src_trackers.ptr(), tls_deferred_src_trackers.size()),
+						it.completion_callback,
+						it.completion_userdata);
+			} else {
+				rd->draw_graph.add_wave_status_gather_batch(
+						VectorView<RDD::WaveStatusGatherBatchItem>(tls_deferred_gather_items.ptr(), n),
+						VectorView<RDD::WaveStatusGatherDesc>(tls_deferred_gather_descs.ptr(), tls_deferred_gather_descs.size()),
+						VectorView<RDG::ResourceTracker *>(tls_deferred_src_trackers.ptr(), tls_deferred_src_trackers.size()));
+			}
+			tls_deferred_gather_items.clear();
+			tls_deferred_gather_descs.clear();
+			tls_deferred_src_trackers.clear();
+			tls_deferred_src_tracker_set.clear();
+			tls_deferred_dst_bufs.clear();
+		};
+
+		for (uint32_t wi = 0; wi < tls_pending_waves.size(); ++wi) {
+			const PendingWaveExec &pw = tls_pending_waves[wi];
+			const AngeProductionWaveExecuteInputV1 &in = p_input->inputs[pw.input_index];
+			AngeProductionWaveExecuteResultV1 *res = &r_results[pw.input_index];
+			CompiledProductionWave *wave = pw.wave;
+			const CompiledProductionWave::BankPlan &bank = wave->banks[pw.parity_bank];
+
+			if (bank.dispatch_count > 0u) {
+				// Hazard check: if this wave writes any buffer currently awaited by a deferred
+				// StatusRing gather from an earlier wave, flush deferred gathers before this wave runs.
+				if (!tls_deferred_src_tracker_set.is_empty()) {
+					bool write_hazard = false;
+					const uint32_t cl_tr_count = bank.compute_list.trackers.size();
+					for (uint32_t ti = 0; ti < cl_tr_count; ++ti) {
+						RDG::ResourceTracker *tr = bank.compute_list.trackers[ti];
+						if (tr && RDG::is_write_usage(bank.compute_list.usages[ti]) && tls_deferred_src_tracker_set.has(tr)) {
+							write_hazard = true;
+							break;
+						}
+					}
+					if (!write_hazard && pw.extra_count > 0u) {
+						for (uint32_t ti = 0; ti < pw.extra_count; ++ti) {
+							RDG::ResourceTracker *tr = tls_batch_extra_trackers[pw.extra_begin + ti];
+							if (tr && RDG::is_write_usage(tls_batch_extra_usages[pw.extra_begin + ti]) && tls_deferred_src_tracker_set.has(tr)) {
+								write_hazard = true;
+								break;
+							}
+						}
+					}
+					if (write_hazard) {
+						flush_deferred_gathers();
+					}
+				}
+
+				const RDG::PrecompiledComputeListPatch *patch_ptr = pw.patches_count > 0u ? (tls_batch_patches.ptr() + pw.patches_begin) : nullptr;
+				RDG::ResourceTracker *const *extra_tr_ptr = pw.extra_count > 0u ? (tls_batch_extra_trackers.ptr() + pw.extra_begin) : nullptr;
+				const RDG::ResourceUsage *extra_us_ptr = pw.extra_count > 0u ? (tls_batch_extra_usages.ptr() + pw.extra_begin) : nullptr;
+				rd->draw_graph.add_precompiled_compute_list(
+						bank.compute_list,
+						VectorView(patch_ptr, pw.patches_count),
+						VectorView(extra_tr_ptr, pw.extra_count),
+						VectorView(extra_us_ptr, pw.extra_count));
+			}
+
+			if (pw.uses_ring) {
+				WaveCompletionTicket *ticket = memnew(WaveCompletionTicket);
+				ticket->state = wave->shared_state;
+				ticket->internal_seq = pw.next_internal_seq;
+				ticket->caller_exec_seq = in.wave_exec_seq;
+				ticket->ring_slot = pw.ring_slot;
+				ticket->parity_bank = pw.parity_bank;
+				ticket->has_status_ring = wave->status_ring_enabled;
+
+				const bool untrackable_status_src = wave->status_ring_enabled &&
+						!bank.status_gathers.is_empty() &&
+						bank.status_src_trackers.is_empty();
+				if (allow_batch_status_gather && !untrackable_status_src) {
+					if (wave->status_ring_enabled && wave->status_ring_buf.id != 0 &&
+							tls_deferred_dst_bufs.has(wave->status_ring_buf.id)) {
+						flush_deferred_gathers();
+					}
+					RDD::WaveStatusGatherBatchItem item;
+					item.wave_exec_seq = in.wave_exec_seq;
+					item.completion_callback = &wave_completion_callback;
+					item.completion_userdata = ticket;
+					if (wave->status_ring_enabled) {
+						item.dst_status_buffer = wave->status_ring_buf;
+						item.dst_slot_byte_offset = uint64_t(pw.ring_slot) * uint64_t(wave->status_slot_stride);
+						item.fault_count = wave->shared_state->bank_fault_count[pw.parity_bank];
+						item.gate_count = wave->shared_state->bank_gate_count[pw.parity_bank];
+						item.count_count = wave->shared_state->bank_count_count[pw.parity_bank];
+						item.desc_offset = tls_deferred_gather_descs.size();
+						item.desc_count = bank.status_gathers.size();
+						if (item.desc_count > 0u) {
+							tls_deferred_gather_descs.reserve(tls_deferred_gather_descs.size() + item.desc_count);
+							for (uint32_t di = 0; di < item.desc_count; ++di) {
+								tls_deferred_gather_descs.push_back(bank.status_gathers[di]);
+							}
+						}
+						if (wave->status_ring_buf.id != 0) {
+							tls_deferred_dst_bufs.insert(wave->status_ring_buf.id);
+						}
+						for (uint32_t ti = 0; ti < bank.status_src_trackers.size(); ++ti) {
+							RDG::ResourceTracker *tr = bank.status_src_trackers[ti];
+							if (tr && !tls_deferred_src_tracker_set.has(tr)) {
+								tls_deferred_src_tracker_set.insert(tr);
+								tls_deferred_src_trackers.push_back(tr);
+							}
+						}
+					}
+					tls_deferred_gather_items.push_back(item);
+				} else {
+					flush_deferred_gathers();
+					if (wave->status_ring_enabled) {
+						const uint64_t status_slot_off = uint64_t(pw.ring_slot) * uint64_t(wave->status_slot_stride);
+						rd->draw_graph.add_wave_status_gather(
+								wave->status_ring_buf,
+								status_slot_off,
+								in.wave_exec_seq,
+								wave->shared_state->bank_fault_count[pw.parity_bank],
+								wave->shared_state->bank_gate_count[pw.parity_bank],
+								wave->shared_state->bank_count_count[pw.parity_bank],
+								VectorView(bank.status_gathers.ptr(), bank.status_gathers.size()),
+								VectorView(bank.status_src_trackers.ptr(), bank.status_src_trackers.size()),
+								&wave_completion_callback,
+								ticket);
+					} else {
+						rd->draw_graph.add_wave_status_gather(
+								RDD::BufferID(),
+								0u,
+								in.wave_exec_seq,
+								0u,
+								0u,
+								0u,
+								VectorView<RDD::WaveStatusGatherDesc>(),
+								VectorView<RDG::ResourceTracker *>(),
+								&wave_completion_callback,
+								ticket);
+					}
+				}
+			}
+
+			wave->internal_submit_seq = pw.next_internal_seq;
+			if (pw.uses_ring) {
+				wave->slot_submitted_internal_seq[pw.ring_slot] = pw.next_internal_seq;
+			}
+
+			res->submitted_exec_seq = in.wave_exec_seq;
+			res->exec_state = ANGE_WAVE_EXEC_OK_V1;
+			res->status_ring_slot = pw.ring_slot;
+			res->dispatches_recorded = bank.dispatch_count;
+			res->scatter_copies_recorded = tls_scatter_counts[wi];
+			res->status = wave_result(OK);
+		}
+		flush_deferred_gathers();
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		if (emit_t2_ts && any_dispatches && uint32_t(rd->frame) < rd->frames.size() &&
+				rd->frames[rd->frame].timestamp_count < rd->max_timestamp_query_elements) {
+			rd->_insert_recorded_timestamp("ange_vfx_sim_e_" + itos(t2_ts_id));
+		}
+#endif
+
+		tls_pending_waves.clear();
+		tls_pending_wave_set.clear();
+		tls_pending_touched_trackers.clear();
+		tls_batch_patches.clear();
+		tls_batch_patch_override_idx.clear();
+		tls_batch_override_ids.clear();
+		tls_batch_extra_trackers.clear();
+		tls_batch_extra_usages.clear();
+		tls_batch_clears.clear();
+	};
+
+	ProductionAttachment *cached_attachment = nullptr;
+	uint64_t cached_attachment_serial = 0ull;
+
+	thread_local LocalVector<RDG::PrecompiledComputeListPatch> tls_w_patches;
+	thread_local LocalVector<uint32_t> tls_w_patch_ov_idx;
+	thread_local LocalVector<RDD::UniformSetID> tls_w_override_ids;
+	thread_local LocalVector<RDG::ResourceTracker *> tls_w_extra_trackers;
+	thread_local LocalVector<RDG::ResourceUsage> tls_w_extra_usages;
+	thread_local LocalVector<uint32_t> tls_w_overridden_slots;
+	thread_local LocalVector<PendingWaveBufferClear> tls_w_clears;
+
+	for (uint32_t widx = 0; widx < p_input->count; ++widx) {
+		const AngeProductionWaveExecuteInputV1 &in = p_input->inputs[widx];
+		AngeProductionWaveExecuteResultV1 *r_result = &r_results[widx];
+
+		if (!wave_abi_valid(in.abi, uint32_t(sizeof(AngeProductionWaveExecuteInputV1))) ||
+				(in.flags & ANGE_WAVE_EXEC_INTERNAL_RUN_AUX_V1) != 0u ||
+				in.pad0 || in.pad1 || in.pad2 ||
+				(in.push_patch_count && !wave_aligned(in.push_patches)) ||
+				(in.set_override_count && !wave_aligned(in.set_overrides)) ||
+				(in.param_slab_bytes && !in.param_slab)) {
+			r_result->status = wave_result(ERR_INVALID_PARAMETER, 2u);
+			continue;
+		}
+		if (in.wave.registry_instance != instance || in.wave.wave_serial == 0ull) {
+			r_result->status = wave_result(ERR_DOES_NOT_EXIST, 16u);
+			continue;
+		}
+
+		ProductionAttachment *attachment = nullptr;
+		CompiledProductionWave *wave = nullptr;
+		if (cached_attachment && cached_attachment->serial == cached_attachment_serial && cached_attachment->resident_waves) {
+			if (CompiledProductionWave **found = cached_attachment->resident_waves->waves.getptr(in.wave.wave_serial)) {
+				attachment = cached_attachment;
+				wave = *found;
+			}
+		}
+		if (!wave) {
+			if (const LocalVector<uint32_t> *active_slots = production_active_attachment_slots(*this)) {
+				for (uint32_t slot : *active_slots) {
+					ProductionAttachment *cand = production_attachments[slot];
+					if (!cand || !cand->resident_waves) {
+						continue;
+					}
+					if (CompiledProductionWave **found = cand->resident_waves->waves.getptr(in.wave.wave_serial)) {
+						attachment = cand;
+						wave = *found;
+						cached_attachment = cand;
+						cached_attachment_serial = cand->serial;
+						break;
+					}
+				}
+			}
+		}
+		if (!attachment || !wave) {
+			r_result->status = wave_result(ERR_DOES_NOT_EXIST, 16u);
+			continue;
+		}
+
+		RenderingDevice *rd = nullptr;
+		if (production_attachment_locked({ instance, attachment->serial }, true, attachment, rd) != OK || !rd) {
+			r_result->exec_state = ANGE_WAVE_EXEC_STALE_DEVICE_EPOCH_V1;
+			r_result->status = wave_result(OK);
+			continue;
+		}
+		if (rd->render_thread_id != Thread::get_caller_id()) {
+			r_result->exec_state = ANGE_WAVE_EXEC_FALLBACK_REQUIRED_V1;
+			r_result->status = wave_result(OK);
+			continue;
+		}
+
+		const uint64_t cur_phys_epoch = retained_physical_epoch.load(std::memory_order_acquire);
+		bool need_phys_revalidate = (cur_phys_epoch != wave->compiled_retained_physical_epoch);
+		if (device_records[attachment->device].epoch != wave->compiled_device_epoch ||
+				attachment->library_generation != wave->compiled_library_generation ||
+				production_attachment_is_closing_locked(*attachment, rd)) {
+			r_result->exec_state = ANGE_WAVE_EXEC_STALE_DEVICE_EPOCH_V1;
+			r_result->status = wave_result(OK);
+			continue;
+		}
+		if (in.static_storage_rebind_epoch != wave->compiled_static_storage_rebind_epoch) {
+			r_result->exec_state = ANGE_WAVE_EXEC_STALE_REBIND_EPOCH_V1;
+			r_result->status = wave_result(OK);
+			continue;
+		}
+
+		if (locked_rd != rd) {
+			flush_pending_group();
+			if (locked_rd) {
+				locked_rd->_thread_safe_.unlock();
+				locked_rd = nullptr;
+			}
+			if (rd->_thread_safe_.try_lock()) {
+				locked_rd = rd;
+			} else {
+				RenderingDevice *target_rd = rd;
+				const uint64_t target_att_serial = attachment->serial;
+				const uint64_t target_wave_serial = wave->wave_serial;
+				cached_attachment = nullptr;
+				cached_attachment_serial = 0ull;
+				unlock_mutex_for_call();
+				target_rd->_thread_safe_.lock();
+				relock_mutex_after_call();
+				locked_rd = target_rd;
+				attachment = nullptr;
+				wave = nullptr;
+				if (production_attachment_locked({ instance, target_att_serial }, true, attachment, rd) == OK &&
+						rd == target_rd && attachment && attachment->resident_waves) {
+					if (CompiledProductionWave **found = attachment->resident_waves->waves.getptr(target_wave_serial)) {
+						wave = *found;
+						cached_attachment = attachment;
+						cached_attachment_serial = attachment->serial;
+					}
+				}
+				if (!attachment || !wave) {
+					r_result->status = wave_result(ERR_DOES_NOT_EXIST, 16u);
+					continue;
+				}
+				if (device_records[attachment->device].epoch != wave->compiled_device_epoch ||
+						attachment->library_generation != wave->compiled_library_generation ||
+						production_attachment_is_closing_locked(*attachment, rd)) {
+					r_result->exec_state = ANGE_WAVE_EXEC_STALE_DEVICE_EPOCH_V1;
+					r_result->status = wave_result(OK);
+					continue;
+				}
+				need_phys_revalidate = need_phys_revalidate ||
+						(retained_physical_epoch.load(std::memory_order_acquire) != wave->compiled_retained_physical_epoch);
+			}
+		}
+
+		if (unlikely(rd->_recording_error() == ERR_BUSY &&
+					rd->driver && !rd->frames.is_empty() &&
+					!rd->production_finalization_started.load(std::memory_order_acquire) &&
+					rd->_recording_fatal_error() == OK &&
+					!rd->frame_wait_native_code_valid.load(std::memory_order_acquire) &&
+					!rd->frame_wait_draining.load(std::memory_order_acquire) &&
+					!rd->draw_list.active && !rd->compute_list.active && !rd->raytracing_list.active &&
+					!rd->production_recording_request)) {
+			flush_pending_group();
+			RenderingDevice *target_rd = rd;
+			const uint64_t target_att_serial = attachment->serial;
+			const uint64_t target_wave_serial = wave->wave_serial;
+			cached_attachment = nullptr;
+			cached_attachment_serial = 0ull;
+			unlock_mutex_for_call();
+			(void)target_rd->_ensure_recording_ready();
+			relock_mutex_after_call();
+			attachment = nullptr;
+			wave = nullptr;
+			if (production_attachment_locked({ instance, target_att_serial }, true, attachment, rd) == OK &&
+					rd == target_rd && attachment && attachment->resident_waves) {
+				if (CompiledProductionWave **found = attachment->resident_waves->waves.getptr(target_wave_serial)) {
+					wave = *found;
+					cached_attachment = attachment;
+					cached_attachment_serial = attachment->serial;
+				}
+			}
+			if (!attachment || !wave) {
+				r_result->status = wave_result(ERR_DOES_NOT_EXIST, 16u);
+				continue;
+			}
+			if (device_records[attachment->device].epoch != wave->compiled_device_epoch ||
+					attachment->library_generation != wave->compiled_library_generation ||
+					production_attachment_is_closing_locked(*attachment, rd)) {
+				r_result->exec_state = ANGE_WAVE_EXEC_STALE_DEVICE_EPOCH_V1;
+				r_result->status = wave_result(OK);
+				continue;
+			}
+			need_phys_revalidate = need_phys_revalidate ||
+					(retained_physical_epoch.load(std::memory_order_acquire) != wave->compiled_retained_physical_epoch);
+		}
+
+		if (unlikely(need_phys_revalidate)) {
+			if (!production_wave_revalidate_physical_locked(*attachment, *rd, *wave)) {
+				r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+				r_result->status = wave_result(OK);
+				continue;
+			}
+		}
+
+		if (!rd->driver || rd->frames.is_empty() ||
+				rd->production_finalization_started.load(std::memory_order_acquire) ||
+				rd->_recording_error() != OK ||
+				rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
+			r_result->exec_state = ANGE_WAVE_EXEC_FALLBACK_REQUIRED_V1;
+			r_result->status = wave_result(OK);
+			continue;
+		}
+
+		bool ext_live = true;
+		for (uint32_t i = 0; i < wave->external_storage_rids.size(); ++i) {
+			const RenderingDevice::Buffer *buf = rd->storage_buffer_owner.get_or_null(wave->external_storage_rids[i]);
+			if (unlikely(!buf || !buf->driver_id || !buf->draw_tracker ||
+						buf->native_immutable_retire_requested || buf->transfer_worker_index >= 0)) {
+				ext_live = false;
+				break;
+			}
+		}
+		if (!ext_live) {
+			r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+			r_result->status = wave_result(OK);
+			continue;
+		}
+
+		const uint32_t parity_bank = wave->dual_parity ? (in.parity_bank & 1u) : 0u;
+		if (in.param_slab_bytes > wave->param_slab_bytes) {
+			r_result->status = wave_result(ERR_INVALID_PARAMETER, 2u);
+			continue;
+		}
+
+		// Flush if this exact wave handle is already queued in the pending group so its internal_submit_seq is current.
+		if (tls_pending_wave_set.has(wave)) {
+			flush_pending_group();
+		}
+
+		const bool uses_ring = wave->status_ring_enabled || (wave->param_ring_buf.id != 0);
+		const uint64_t next_internal_seq = wave->internal_submit_seq + 1u;
+		const uint32_t ring_slot = uses_ring ? uint32_t((next_internal_seq - 1u) % wave->ring_depth) : 0u;
+		if (uses_ring) {
+			const uint64_t prev_slot_seq = wave->slot_submitted_internal_seq[ring_slot];
+			if (prev_slot_seq != 0u && wave->shared_state->completed_internal_seq.load(std::memory_order_acquire) < prev_slot_seq) {
+				rd->driver->poll_wave_completions();
+				if (wave->shared_state->completed_internal_seq.load(std::memory_order_acquire) < prev_slot_seq) {
+					r_result->exec_state = ANGE_WAVE_EXEC_RING_FULL_BUSY_V1;
+					r_result->status = wave_result(OK);
+					continue;
+				}
+			}
+		}
+
+		// Phase 1 (slow-path SceneDepth Set-1 pre-pass, zero unlocks on steady-state hit).
+		bool prepass_aborted = false;
+		if (in.set_override_count > 0u) {
+			const uint64_t target_att_serial = attachment->serial;
+			const uint64_t target_wave_serial = wave->wave_serial;
+			RenderingDevice *target_rd = rd;
+			auto reverify_after_unlock = [&]() -> bool {
+				attachment = nullptr;
+				wave = nullptr;
+				cached_attachment = nullptr;
+				cached_attachment_serial = 0ull;
+				if (production_attachment_locked({ instance, target_att_serial }, true, attachment, rd) == OK &&
+						rd == target_rd && attachment && attachment->resident_waves) {
+					if (CompiledProductionWave **found = attachment->resident_waves->waves.getptr(target_wave_serial)) {
+						wave = *found;
+						cached_attachment = attachment;
+						cached_attachment_serial = attachment->serial;
+					}
+				}
+				if (!attachment || !wave) {
+					r_result->status = wave_result(ERR_DOES_NOT_EXIST, 16u);
+					return false;
+				}
+				if (device_records[attachment->device].epoch != wave->compiled_device_epoch ||
+						attachment->library_generation != wave->compiled_library_generation ||
+						production_attachment_is_closing_locked(*attachment, rd)) {
+					r_result->exec_state = ANGE_WAVE_EXEC_STALE_DEVICE_EPOCH_V1;
+					r_result->status = wave_result(OK);
+					return false;
+				}
+				if (!rd->driver || rd->frames.is_empty() ||
+						rd->production_finalization_started.load(std::memory_order_acquire) ||
+						rd->_recording_error() != OK ||
+						rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
+					r_result->exec_state = ANGE_WAVE_EXEC_FALLBACK_REQUIRED_V1;
+					r_result->status = wave_result(OK);
+					return false;
+				}
+				if (unlikely(retained_physical_epoch.load(std::memory_order_acquire) != wave->compiled_retained_physical_epoch)) {
+					if (!production_wave_revalidate_physical_locked(*attachment, *rd, *wave)) {
+						r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+						r_result->status = wave_result(OK);
+						return false;
+					}
+				}
+				for (uint32_t ei = 0; ei < wave->external_storage_rids.size(); ++ei) {
+					const RenderingDevice::Buffer *ebuf = rd->storage_buffer_owner.get_or_null(wave->external_storage_rids[ei]);
+					if (unlikely(!ebuf || !ebuf->driver_id || !ebuf->draw_tracker ||
+								ebuf->native_immutable_retire_requested || ebuf->transfer_worker_index >= 0)) {
+						r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+						r_result->status = wave_result(OK);
+						return false;
+					}
+				}
+				return true;
+			};
+
+			for (uint32_t i = 0; i < in.set_override_count; ++i) {
+				const AngeProductionWaveDynamicSetOverrideV1 &ov = in.set_overrides[i];
+				if (ov.override_kind != ANGE_WAVE_OVERRIDE_SCENE_DEPTH_PAIR_V1 &&
+						ov.override_kind != ANGE_WAVE_OVERRIDE_SCENE_DEPTH_TRIPLE_V1) {
+					continue;
+				}
+				const LocalVector<uint32_t> *pre_patch_offsets = wave->banks[parity_bank].set_patch_offsets.getptr(ov.compiled_set_slot);
+				if (!pre_patch_offsets || pre_patch_offsets->is_empty()) {
+					continue;
+				}
+				CompiledProductionWave::DynamicSetTemplate *tmpl = wave->dynamic_set_templates.getptr(ov.compiled_set_slot);
+				if (!tmpl || !tmpl->has_scene_depth || ov.primary_rid == 0ull || ov.secondary_rid == 0ull) {
+					continue;
+				}
+				const bool want_triple = (ov.override_kind == ANGE_WAVE_OVERRIDE_SCENE_DEPTH_TRIPLE_V1) || tmpl->want_normal;
+				const uint32_t req_bindings = want_triple ? 3u : 2u;
+				if (tmpl->base_key.size() < req_bindings || tmpl->scene_depth_binding_count != req_bindings) {
+					continue;
+				}
+				const RID meta_rid = RID::from_uint64(ov.primary_rid);
+				const RID depth_rid = RID::from_uint64(ov.secondary_rid);
+				const RenderingDevice::Buffer *meta_buf = rd->storage_buffer_owner.get_or_null(meta_rid);
+				if (!meta_buf || !meta_buf->driver_id || !rd->texture_is_valid(depth_rid)) {
+					continue;
+				}
+
+				uint64_t normal_rid_u64 = 0ull;
+				if (want_triple) {
+					normal_rid_u64 = lookup_cached_normal_rid(*tmpl, ov.secondary_rid, rd);
+					if (normal_rid_u64 == 0ull) {
+						flush_pending_group();
+						const RID vp_rid = RID::from_uint64(tmpl->viewport_rid);
+						unlock_mutex_for_call();
+						target_rd->_thread_safe_.unlock();
+						locked_rd = nullptr;
+						RID resolved_normal;
+						if (auto *cs = RendererRD::ParticlesCollisionSceneRD::get_for_device(target_rd)) {
+							if (cs->is_initialized()) {
+								resolved_normal = cs->get_depth_snapshot_normal_texture(vp_rid);
+							}
+						}
+						target_rd->_thread_safe_.lock();
+						locked_rd = target_rd;
+						relock_mutex_after_call();
+						if (!reverify_after_unlock()) {
+							prepass_aborted = true;
+							break;
+						}
+						tmpl = wave->dynamic_set_templates.getptr(ov.compiled_set_slot);
+						if (!tmpl || !resolved_normal.is_valid() || !rd->texture_is_valid(resolved_normal)) {
+							continue;
+						}
+						normal_rid_u64 = resolved_normal.get_id();
+						store_cached_normal_rid(*tmpl, ov.secondary_rid, normal_rid_u64);
+					}
+				}
+
+				thread_local PersistentSetKey tls_pre_key;
+				tls_pre_key = tmpl->base_key;
+				PersistentSetBindingKey *pkb = tls_pre_key.data();
+				pkb[0].rid = ov.primary_rid;
+				pkb[0].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+				pkb[1].rid = ov.secondary_rid;
+				pkb[1].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+				if (want_triple) {
+					pkb[2].rid = normal_rid_u64;
+					pkb[2].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+				}
+				tls_pre_key.cached_hash64 = 0ull;
+
+				bool hit_live = false;
+				if (PersistentSetEntry **found = attachment->persistent_set_lookup.getptr(tls_pre_key)) {
+					PersistentSetEntry *fe = *found;
+					if (fe && !fe->evicted && !fe->physical.use_closed.load(std::memory_order_relaxed)) {
+						const RenderingDevice::UniformSet *fus = rd->uniform_set_owner.get_or_null(fe->rid);
+						if (fus && fus->driver_id && fus->shared_textures_to_update.is_empty() && fus->pending_clear_textures.is_empty()) {
+							hit_live = true;
+						}
+					}
+				}
+				if (hit_live) {
+					continue;
+				}
+
+				const RID shader_rid = RID::from_uint64(tmpl->shader_rid);
+				const RenderingDevice::Shader *sh = rd->shader_owner.get_or_null(shader_rid);
+				if (!sh || !sh->driver_id || !sh->qualification_return ||
+						sh->qualification_return->use_closed.load(std::memory_order_acquire) ||
+						tmpl->shader_set >= uint32_t(sh->uniform_sets.size()) ||
+						req_bindings + tmpl->tail_uniforms.size() != uint32_t(sh->uniform_sets[tmpl->shader_set].size()) ||
+						production_serials.exhausted || production_serials.next > UINT64_MAX - 2u) {
+					continue;
+				}
+				LocalVector<RenderingDevice::Uniform> ov_uniforms;
+				ov_uniforms.reserve(req_bindings + tmpl->tail_uniforms.size());
+				ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 0, meta_rid));
+				ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_TEXTURE, 1, depth_rid));
+				if (want_triple) {
+					ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_TEXTURE, 2, RID::from_uint64(normal_rid_u64)));
+				}
+				LocalVector<QualificationPhysicalReturn *> ov_deps;
+				ov_deps.push_back(sh->qualification_return);
+				for (uint32_t ti = 0; ti < tmpl->tail_uniforms.size(); ++ti) {
+					const RenderingDevice::Uniform &tu = tmpl->tail_uniforms[ti];
+					ov_uniforms.push_back(tu);
+					if (tu.uniform_type == RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER && tu.get_id_count() == 1u) {
+						const RenderingDevice::Buffer *tb = rd->storage_buffer_owner.get_or_null(tu.get_id(0u));
+						if (tb && tb->qualification_return && !ov_deps.has(tb->qualification_return)) {
+							ov_deps.push_back(tb->qualification_return);
+						}
+					}
+				}
+				LocalVector<uint64_t> ov_ext_rids;
+				ov_ext_rids.reserve(req_bindings + tmpl->tail_external_rids.size());
+				ov_ext_rids.push_back(ov.primary_rid);
+				ov_ext_rids.push_back(ov.secondary_rid);
+				if (want_triple) {
+					ov_ext_rids.push_back(normal_rid_u64);
+				}
+				for (uint32_t ei = 0; ei < tmpl->tail_external_rids.size(); ++ei) {
+					ov_ext_rids.push_back(tmpl->tail_external_rids[ei]);
+				}
+
+				PersistentSetEntry *new_entry = memnew(PersistentSetEntry);
+				production_serials.take(new_entry->serial);
+				production_serials.take(new_entry->physical.serial);
+				new_entry->physical.bridge = attachment->serial;
+				new_entry->physical.child = new_entry->serial;
+				new_entry->key = tls_pre_key;
+				new_entry->dependencies = ov_deps;
+				new_entry->external_rids = ov_ext_rids;
+				if (!rd->_qualification_reserve_free_event(&new_entry->physical)) {
+					memdelete(new_entry);
+					continue;
+				}
+				flush_pending_group();
+				const uint32_t create_shader_set = tmpl->shader_set;
+				unlock_mutex_for_call();
+				const RID created_rid = target_rd->_uniform_set_create_qualification(
+						VectorView(ov_uniforms.ptr(), ov_uniforms.size()),
+						shader_rid,
+						create_shader_set,
+						false,
+						&new_entry->physical,
+						&ov_deps,
+						nullptr,
+						nullptr);
+				relock_mutex_after_call();
+
+				ProductionAttachment *rechecked_att = nullptr;
+				RenderingDevice *rechecked_rd = nullptr;
+				const bool att_ok = (production_attachment_locked({ instance, target_att_serial }, true, rechecked_att, rechecked_rd) == OK &&
+						rechecked_att != nullptr && rechecked_rd == target_rd && rechecked_att->serial == target_att_serial);
+				if (created_rid.is_null()) {
+					target_rd->_qualification_release_free_event(&new_entry->physical);
+					memdelete(new_entry);
+					if (!reverify_after_unlock()) {
+						prepass_aborted = true;
+						break;
+					}
+					continue;
+				}
+				new_entry->rid = created_rid;
+				new_entry->physical.rid = created_rid.get_id();
+				if (!att_ok || production_attachment_is_closing_locked(*rechecked_att, target_rd)) {
+					if (att_ok) {
+						rechecked_att->persistent_set_push_live(new_entry);
+						production_persistent_set_index_deps_locked(*rechecked_att, *new_entry);
+						rechecked_att->persistent_set_mark_evicted(new_entry);
+					} else {
+						cached_attachment = nullptr;
+						cached_attachment_serial = 0ull;
+						new_entry->physical.use_closed.store(true, std::memory_order_release);
+						if (RenderingDevice::UniformSet *us = target_rd->uniform_set_owner.get_or_null(created_rid)) {
+							if (us->qualification_return == &new_entry->physical) {
+								us->qualification_return = nullptr;
+							}
+						}
+						if (new_entry->physical.event_capacity_reserved) {
+							target_rd->_qualification_release_free_event(&new_entry->physical);
+						}
+						memdelete(new_entry);
+						unlock_mutex_for_call();
+						target_rd->free_rid(created_rid);
+						relock_mutex_after_call();
+					}
+					r_result->exec_state = ANGE_WAVE_EXEC_STALE_DEVICE_EPOCH_V1;
+					r_result->status = wave_result(OK);
+					prepass_aborted = true;
+					break;
+				}
+				fill_persistent_set_meta(new_entry, target_rd->uniform_set_owner.get_or_null(created_rid));
+				new_entry->last_used_tick = ++rechecked_att->persistent_set_tick;
+				rechecked_att->persistent_set_push_live(new_entry);
+				production_persistent_set_index_deps_locked(*rechecked_att, *new_entry);
+				if (!rechecked_att->persistent_set_lookup.has(new_entry->key)) {
+					rechecked_att->persistent_set_lookup.insert(new_entry->key, new_entry);
+					rechecked_att->persistent_set_lru_touch(new_entry);
+					production_persistent_sets_evict_lru_locked(*rechecked_att);
+				} else {
+					rechecked_att->persistent_set_mark_evicted(new_entry);
+				}
+				if (!reverify_after_unlock()) {
+					prepass_aborted = true;
+					break;
+				}
+			}
+		}
+		if (prepass_aborted) {
+			continue;
+		}
+
+		const CompiledProductionWave::BankPlan &bank = wave->banks[parity_bank];
+
+		tls_w_patches.clear();
+		tls_w_patch_ov_idx.clear();
+		tls_w_override_ids.clear();
+		tls_w_extra_trackers.clear();
+		tls_w_extra_usages.clear();
+		tls_w_overridden_slots.clear();
+		tls_w_clears.clear();
+
+		bool wave_valid = true;
+		if (in.push_patch_count > 0u) {
+			tls_w_patches.reserve(in.push_patch_count + in.set_override_count * 2u);
+			tls_w_patch_ov_idx.reserve(in.push_patch_count + in.set_override_count * 2u);
+			for (uint32_t i = 0; i < in.push_patch_count; ++i) {
+				const AngeProductionWavePushPatchV1 &pp = in.push_patches[i];
+				if (unlikely(pp.reserved || pp.byte_size == 0u || pp.byte_size > 16u ||
+							pp.dispatch_index >= bank.dispatch_push_locs.size())) {
+					r_result->exec_state = ANGE_WAVE_EXEC_FALLBACK_REQUIRED_V1;
+					r_result->status = wave_result(OK);
+					wave_valid = false;
+					break;
+				}
+				const CompiledProductionWave::PushPatchLoc &loc = bank.dispatch_push_locs[pp.dispatch_index];
+				if (unlikely(loc.instruction_byte_offset == UINT32_MAX ||
+							pp.push_byte_offset > loc.push_bytes ||
+							pp.byte_size > loc.push_bytes - pp.push_byte_offset)) {
+					r_result->exec_state = ANGE_WAVE_EXEC_FALLBACK_REQUIRED_V1;
+					r_result->status = wave_result(OK);
+					wave_valid = false;
+					break;
+				}
+				tls_w_patches.push_back({ loc.instruction_byte_offset + pp.push_byte_offset, pp.byte_size, pp.data });
+				tls_w_patch_ov_idx.push_back(UINT32_MAX);
+			}
+		}
+		if (!wave_valid) {
+			continue;
+		}
+
+		if (in.set_override_count > 0u) {
+			tls_w_override_ids.reserve(in.set_override_count);
+			for (uint32_t i = 0; i < in.set_override_count; ++i) {
+				const AngeProductionWaveDynamicSetOverrideV1 &ov = in.set_overrides[i];
+				if (ov.override_kind == ANGE_WAVE_OVERRIDE_NONE_V1) {
+					continue;
+				}
+				if (ov.override_kind == ANGE_WAVE_OVERRIDE_BUFFER_CLEAR_RID_V1) {
+					if (ov.primary_rid == 0ull || ov.compiled_set_slot == 0u) {
+						continue;
+					}
+					const RID clear_rid = RID::from_uint64(ov.primary_rid);
+					RenderingDevice::Buffer *cbuf = rd->storage_buffer_owner.get_or_null(clear_rid);
+					const bool qual_closed = cbuf && cbuf->qualification_return &&
+							(cbuf->qualification_return->use_closed.load(std::memory_order_acquire) ||
+									cbuf->qualification_return->enqueued ||
+									cbuf->qualification_return->free_event);
+					const bool immut_blocked = rd->native_immutable_resource_is_retiring(clear_rid) ||
+							(rd->native_immutable_resource_is_held(clear_rid) && !rd->_production_output_fast_refresh_buffer_permitted(clear_rid));
+					if (unlikely(!cbuf || !cbuf->driver_id || qual_closed || immut_blocked ||
+								cbuf->native_immutable_retire_requested || cbuf->transfer_worker_index >= 0 ||
+								uint64_t(ov.compiled_set_slot) > cbuf->size || (ov.compiled_set_slot & 3u) != 0u)) {
+						r_result->exec_state = ANGE_WAVE_EXEC_FALLBACK_REQUIRED_V1;
+						r_result->status = wave_result(OK);
+						wave_valid = false;
+						break;
+					}
+					tls_w_clears.push_back({ cbuf, clear_rid, ov.compiled_set_slot });
+					continue;
+				}
+				const LocalVector<uint32_t> *patch_offsets = bank.set_patch_offsets.getptr(ov.compiled_set_slot);
+				if (!patch_offsets || patch_offsets->is_empty()) {
+					continue;
+				}
+				const RenderingDevice::UniformSet *ov_us = nullptr;
+				PersistentSetEntry *ov_entry = nullptr;
+				CompiledProductionWave::DynamicSetTemplate *sd_tmpl = nullptr;
+				if (ov.override_kind == ANGE_WAVE_OVERRIDE_EXTERNAL_SET_RID_V1) {
+					ov_us = rd->uniform_set_owner.get_or_null(RID::from_uint64(ov.primary_rid));
+				} else if (ov.override_kind == ANGE_WAVE_OVERRIDE_SCENE_DEPTH_PAIR_V1 ||
+						ov.override_kind == ANGE_WAVE_OVERRIDE_SCENE_DEPTH_TRIPLE_V1) {
+					sd_tmpl = wave->dynamic_set_templates.getptr(ov.compiled_set_slot);
+					if (sd_tmpl && sd_tmpl->has_scene_depth) {
+						const bool want_triple = (ov.override_kind == ANGE_WAVE_OVERRIDE_SCENE_DEPTH_TRIPLE_V1) || sd_tmpl->want_normal;
+						const uint32_t req_bindings = want_triple ? 3u : 2u;
+						if (sd_tmpl->base_key.size() >= req_bindings && sd_tmpl->scene_depth_binding_count == req_bindings) {
+							const uint64_t normal_rid_u64 = want_triple ? lookup_cached_normal_rid(*sd_tmpl, ov.secondary_rid, rd) : 0ull;
+							if (!want_triple || normal_rid_u64 != 0ull) {
+								thread_local PersistentSetKey tls_ov_key;
+								tls_ov_key = sd_tmpl->base_key;
+								PersistentSetBindingKey *kb = tls_ov_key.data();
+								kb[0].rid = ov.primary_rid;
+								kb[0].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+								kb[1].rid = ov.secondary_rid;
+								kb[1].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+								if (want_triple) {
+									kb[2].rid = normal_rid_u64;
+									kb[2].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+								}
+								tls_ov_key.cached_hash64 = 0ull;
+								if (PersistentSetEntry **found = attachment->persistent_set_lookup.getptr(tls_ov_key)) {
+									PersistentSetEntry *entry = *found;
+									if (entry && !entry->evicted && !entry->physical.use_closed.load(std::memory_order_relaxed)) {
+										ov_entry = entry;
+										ov_us = rd->uniform_set_owner.get_or_null(entry->rid);
+										attachment->persistent_set_lru_touch(entry);
+									}
+								}
+							}
+						}
+					}
+				}
+				if (!ov_us || !ov_us->driver_id || !ov_us->shared_textures_to_update.is_empty() || !ov_us->pending_clear_textures.is_empty()) {
+					r_result->exec_state = ANGE_WAVE_EXEC_FALLBACK_REQUIRED_V1;
+					r_result->status = wave_result(OK);
+					wave_valid = false;
+					break;
+				}
+				tls_w_overridden_slots.push_back(ov.compiled_set_slot);
+
+				if (sd_tmpl && ov_entry && sd_tmpl->default_set_serial != 0ull && sd_tmpl->default_set_serial != ov_entry->serial) {
+					if (PersistentSetEntry **def_found = attachment->persistent_sets_by_serial.getptr(sd_tmpl->default_set_serial)) {
+						if (*def_found && (*def_found)->pin_count > 0u) {
+							--(*def_found)->pin_count;
+						}
+					}
+					(void)wave->pinned_set_serials.erase(sd_tmpl->default_set_serial);
+					sd_tmpl->default_set_serial = 0ull;
+
+					if (!wave->scene_depth_leases.is_empty()) {
+						uint32_t keep = 0u;
+						for (uint32_t li = 0; li < wave->scene_depth_leases.size(); ++li) {
+							Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> &l = wave->scene_depth_leases[li];
+							const Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration> g = l.is_valid() ? l->get_generation() : Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration>();
+							const bool matches_live = g.is_valid() && g->meta_buffer.get_id() == ov.primary_rid && g->depth_texture.get_id() == ov.secondary_rid;
+							if (!matches_live && l.is_valid()) {
+								deferred_depth_releases.rd = rd;
+								deferred_depth_releases.leases.push_back(l);
+								l.unref();
+							} else if (l.is_valid()) {
+								if (keep != li) {
+									wave->scene_depth_leases[keep] = l;
+								}
+								++keep;
+							}
+						}
+						wave->scene_depth_leases.resize(keep);
+					}
+
+					if (attachment->resident_waves) {
+						const uint64_t lease_key = (sd_tmpl->viewport_rid << 1) | (sd_tmpl->want_normal ? 1ull : 0ull);
+						bool wave_still_uses_key = false;
+						for (const KeyValue<uint32_t, CompiledProductionWave::DynamicSetTemplate> &tkv : wave->dynamic_set_templates) {
+							if (tkv.value.has_scene_depth && tkv.value.default_set_serial != 0ull) {
+								if (tkv.value.viewport_rid == 0ull ||
+										((tkv.value.viewport_rid << 1) | (tkv.value.want_normal ? 1ull : 0ull)) == lease_key) {
+									wave_still_uses_key = true;
+									break;
+								}
+							}
+						}
+						if (!wave_still_uses_key) {
+							wave->shared_depth_lease_keys.erase_unordered(lease_key);
+						}
+						if (Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> *shared_lease =
+										attachment->resident_waves->shared_depth_leases.getptr(lease_key)) {
+							const Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration> sg =
+									shared_lease->is_valid() ? (*shared_lease)->get_generation() : Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration>();
+							const bool shared_is_stale = sg.is_null() ||
+									(sg->meta.flags & RendererRD::SceneDepthSnapshotMeta256::FLAG_PRESENT) == 0u ||
+									sg->meta_buffer.get_id() != ov.primary_rid ||
+									sg->depth_texture.get_id() != ov.secondary_rid;
+							if (shared_is_stale && !resident_pool_uses_shared_depth_key_locked(attachment->resident_waves, lease_key)) {
+								if (shared_lease->is_valid()) {
+									deferred_depth_releases.rd = rd;
+									deferred_depth_releases.leases.push_back(*shared_lease);
+								}
+								attachment->resident_waves->shared_depth_leases.erase(lease_key);
+							}
+						}
+					}
+				}
+
+				const uint32_t local_ov_slot = tls_w_override_ids.size();
+				tls_w_override_ids.push_back(ov_us->driver_id);
+				for (uint32_t po = 0; po < patch_offsets->size(); ++po) {
+					tls_w_patches.push_back({ (*patch_offsets)[po], uint32_t(sizeof(RDD::UniformSetID)), nullptr });
+					tls_w_patch_ov_idx.push_back(local_ov_slot);
+				}
+				for (int ti = 0; ti < ov_us->draw_trackers.size(); ++ti) {
+					tls_w_extra_trackers.push_back(ov_us->draw_trackers[ti]);
+					tls_w_extra_usages.push_back(ov_us->draw_trackers_usage[ti]);
+				}
+			}
+		}
+		if (!wave_valid) {
+			continue;
+		}
+
+		if (!wave->dynamic_set_templates.is_empty()) {
+			for (const KeyValue<uint32_t, CompiledProductionWave::DynamicSetTemplate> &kv : wave->dynamic_set_templates) {
+				if (!kv.value.has_scene_depth) {
+					continue;
+				}
+				const LocalVector<uint32_t> *slot_offsets = bank.set_patch_offsets.getptr(kv.key);
+				if (!slot_offsets || slot_offsets->is_empty()) {
+					continue;
+				}
+				if (tls_w_overridden_slots.has(kv.key)) {
+					continue;
+				}
+				if (kv.value.default_set_serial == 0ull) {
+					r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+					r_result->status = wave_result(OK);
+					wave_valid = false;
+					break;
+				}
+				PersistentSetEntry **def_found = attachment->persistent_sets_by_serial.getptr(kv.value.default_set_serial);
+				if (!def_found || !*def_found || (*def_found)->evicted ||
+						(*def_found)->physical.use_closed.load(std::memory_order_acquire)) {
+					r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+					r_result->status = wave_result(OK);
+					wave_valid = false;
+					break;
+				}
+				const RenderingDevice::UniformSet *def_us = rd->uniform_set_owner.get_or_null((*def_found)->rid);
+				if (!def_us || !def_us->driver_id || !def_us->shared_textures_to_update.is_empty() || !def_us->pending_clear_textures.is_empty()) {
+					r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+					r_result->status = wave_result(OK);
+					wave_valid = false;
+					break;
+				}
+				for (int ti = 0; ti < def_us->draw_trackers.size(); ++ti) {
+					tls_w_extra_trackers.push_back(def_us->draw_trackers[ti]);
+					tls_w_extra_usages.push_back(def_us->draw_trackers_usage[ti]);
+				}
+			}
+		}
+		if (!wave_valid) {
+			continue;
+		}
+
+		// Hazard check: only hoist this wave's clears/scatter copies ahead of earlier pending waves
+		// if every destination tracker of this wave's clears & scatters is disjoint from all trackers
+		// already touched by earlier pending waves.
+		if (!tls_pending_waves.is_empty()) {
+			bool has_hazard = false;
+			for (uint32_t ci = 0; ci < tls_w_clears.size() && !has_hazard; ++ci) {
+				if (!tls_w_clears[ci].buffer->draw_tracker || tls_pending_touched_trackers.has(tls_w_clears[ci].buffer->draw_tracker)) {
+					has_hazard = true;
+				}
+			}
+			if (!has_hazard && !bank.scatter_copies.is_empty() && wave->param_ring_buf.id && wave->param_ring_mapped && in.param_slab_bytes > 0u) {
+				for (uint32_t ui = 0; ui < bank.upload_dst_trackers.size(); ++ui) {
+					if (tls_pending_touched_trackers.has(bank.upload_dst_trackers[ui])) {
+						has_hazard = true;
+						break;
+					}
+				}
+			}
+			if (has_hazard) {
+				flush_pending_group();
+			}
+		}
+
+		// Enqueue into pending group.
+		const uint32_t ov_base = tls_batch_override_ids.size();
+		for (uint32_t i = 0; i < tls_w_override_ids.size(); ++i) {
+			tls_batch_override_ids.push_back(tls_w_override_ids[i]);
+		}
+		const uint32_t patches_begin = tls_batch_patches.size();
+		for (uint32_t i = 0; i < tls_w_patches.size(); ++i) {
+			tls_batch_patches.push_back(tls_w_patches[i]);
+			const uint32_t local_ov = tls_w_patch_ov_idx[i];
+			tls_batch_patch_override_idx.push_back(local_ov == UINT32_MAX ? UINT32_MAX : (ov_base + local_ov));
+		}
+		const uint32_t extra_begin = tls_batch_extra_trackers.size();
+		for (uint32_t i = 0; i < tls_w_extra_trackers.size(); ++i) {
+			tls_batch_extra_trackers.push_back(tls_w_extra_trackers[i]);
+			tls_batch_extra_usages.push_back(tls_w_extra_usages[i]);
+		}
+		for (uint32_t i = 0; i < tls_w_clears.size(); ++i) {
+			tls_batch_clears.push_back(tls_w_clears[i]);
+			if (tls_w_clears[i].buffer->draw_tracker) {
+				tls_pending_touched_trackers.insert(tls_w_clears[i].buffer->draw_tracker);
+			}
+		}
+		for (uint32_t i = 0; i < bank.upload_dst_trackers.size(); ++i) {
+			if (bank.upload_dst_trackers[i]) {
+				tls_pending_touched_trackers.insert(bank.upload_dst_trackers[i]);
+			}
+		}
+		for (uint32_t i = 0; i < bank.compute_list.trackers.size(); ++i) {
+			if (bank.compute_list.trackers[i]) {
+				tls_pending_touched_trackers.insert(bank.compute_list.trackers[i]);
+			}
+		}
+		for (uint32_t i = 0; i < tls_w_extra_trackers.size(); ++i) {
+			if (tls_w_extra_trackers[i]) {
+				tls_pending_touched_trackers.insert(tls_w_extra_trackers[i]);
+			}
+		}
+		for (uint32_t i = 0; i < bank.status_src_trackers.size(); ++i) {
+			if (bank.status_src_trackers[i]) {
+				tls_pending_touched_trackers.insert(bank.status_src_trackers[i]);
+			}
+		}
+
+		PendingWaveExec pw;
+		pw.input_index = widx;
+		pw.wave = wave;
+		pw.parity_bank = parity_bank;
+		pw.ring_slot = ring_slot;
+		pw.uses_ring = uses_ring;
+		pw.next_internal_seq = next_internal_seq;
+		pw.patches_begin = patches_begin;
+		pw.patches_count = tls_w_patches.size();
+		pw.extra_begin = extra_begin;
+		pw.extra_count = tls_w_extra_trackers.size();
+		tls_pending_waves.push_back(pw);
+		tls_pending_wave_set.insert(wave);
+	}
+
+	flush_pending_group();
+	return wave_result(OK);
+}
+
 GDExtensionDeviceSessionResultV1 Registry::production_wave_poll_status_v1(
 		const AngeProductionWaveHandleV1 &p_wave,
 		AngeProductionWavePollStatusResultV1 *r_result) {
@@ -2957,7 +4328,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_poll_status_v1(
 		}
 	}
 
-	const WaveStatusSharedState &st = *wave->shared_state;
+	WaveStatusSharedState &st = *wave->shared_state;
+	MutexLock st_lock(st.mutex);
 	const uint64_t completed_internal = st.completed_internal_seq.load(std::memory_order_acquire);
 	if (completed_internal == 0ull || st.completed_has_status.load(std::memory_order_relaxed) == 0u) {
 		r_result->ready = 0u;
@@ -2990,113 +4362,209 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_poll_status_v1(
 	return r_result->status;
 }
 
+GDExtensionDeviceSessionResultV1 Registry::production_wave_poll_status_batch_v1(
+		const AngeProductionWavePollStatusBatchInputV1 *p_input,
+		AngeProductionWavePollStatusResultV1 *r_results) {
+	if (!wave_aligned(p_input) || !wave_abi_valid(p_input->abi, uint32_t(sizeof(AngeProductionWavePollStatusBatchInputV1))) ||
+			p_input->flags != 0u) {
+		return wave_result(ERR_INVALID_PARAMETER, 2u);
+	}
+	if (p_input->count == 0u) {
+		return wave_result(OK);
+	}
+	if (!wave_aligned(p_input->waves) || !wave_aligned(r_results)) {
+		return wave_result(ERR_INVALID_PARAMETER, 2u);
+	}
+	for (uint32_t i = 0; i < p_input->count; ++i) {
+		std::memset(&r_results[i], 0, sizeof(r_results[i]));
+		r_results[i].abi = { ANGE_PRODUCTION_WAVE_ABI_VERSION_V1, uint32_t(sizeof(AngeProductionWavePollStatusResultV1)), 0 };
+	}
+
+	Lock lock(*this);
+	ProductionAttachment *cached_attachment = nullptr;
+	uint64_t cached_attachment_serial = 0ull;
+	RenderingDevice *polled_rds[4] = {};
+	uint32_t polled_rd_count = 0u;
+	LocalVector<RenderingDevice *> polled_rds_overflow;
+	auto rd_already_polled = [&](RenderingDevice *p_rd) -> bool {
+		for (uint32_t k = 0; k < polled_rd_count; ++k) {
+			if (polled_rds[k] == p_rd) {
+				return true;
+			}
+		}
+		for (uint32_t k = 0; k < polled_rds_overflow.size(); ++k) {
+			if (polled_rds_overflow[k] == p_rd) {
+				return true;
+			}
+		}
+		return false;
+	};
+	auto mark_rd_polled = [&](RenderingDevice *p_rd) {
+		if (polled_rd_count < 4u) {
+			polled_rds[polled_rd_count++] = p_rd;
+		} else {
+			polled_rds_overflow.push_back(p_rd);
+		}
+	};
+
+	for (uint32_t i = 0; i < p_input->count; ++i) {
+		const AngeProductionWaveHandleV1 &w = p_input->waves[i];
+		AngeProductionWavePollStatusResultV1 *r_result = &r_results[i];
+		if (w.registry_instance != instance || w.wave_serial == 0ull) {
+			r_result->status = wave_result(ERR_DOES_NOT_EXIST, 16u);
+			continue;
+		}
+
+		ProductionAttachment *owner_attachment = nullptr;
+		CompiledProductionWave *wave = nullptr;
+		if (cached_attachment && cached_attachment->serial == cached_attachment_serial && cached_attachment->resident_waves) {
+			if (CompiledProductionWave **found = cached_attachment->resident_waves->waves.getptr(w.wave_serial)) {
+				owner_attachment = cached_attachment;
+				wave = *found;
+			}
+		}
+		if (!wave) {
+			if (const LocalVector<uint32_t> *active_slots = production_active_attachment_slots(*this)) {
+				for (uint32_t slot : *active_slots) {
+					ProductionAttachment *cand = production_attachments[slot];
+					if (!cand || !cand->resident_waves) {
+						continue;
+					}
+					if (CompiledProductionWave **found = cand->resident_waves->waves.getptr(w.wave_serial)) {
+						owner_attachment = cand;
+						wave = *found;
+						cached_attachment = cand;
+						cached_attachment_serial = cand->serial;
+						break;
+					}
+				}
+			}
+		}
+		if (!wave) {
+			r_result->status = wave_result(ERR_DOES_NOT_EXIST, 16u);
+			continue;
+		}
+		if (!wave->status_ring_enabled || !wave->status_ring_mapped || !wave->shared_state) {
+			r_result->ready = 0u;
+			r_result->status = wave_result(OK);
+			continue;
+		}
+
+		if (owner_attachment) {
+			ProductionAttachment *live_att = nullptr;
+			RenderingDevice *rd = nullptr;
+			if (production_attachment_locked({ instance, owner_attachment->serial }, true, live_att, rd) == OK &&
+					rd && rd->driver && !production_attachment_is_closing_locked(*owner_attachment, rd)) {
+				if (!rd_already_polled(rd)) {
+					rd->driver->poll_wave_completions();
+					mark_rd_polled(rd);
+				}
+			}
+		}
+
+		WaveStatusSharedState &st = *wave->shared_state;
+		MutexLock st_lock(st.mutex);
+		const uint64_t completed_internal = st.completed_internal_seq.load(std::memory_order_acquire);
+		if (completed_internal == 0ull || st.completed_has_status.load(std::memory_order_relaxed) == 0u) {
+			r_result->ready = 0u;
+			r_result->status = wave_result(OK);
+			continue;
+		}
+
+		const uint32_t slot = st.completed_ring_slot.load(std::memory_order_relaxed);
+		const uint64_t caller_seq = st.completed_caller_exec_seq.load(std::memory_order_relaxed);
+		if (slot >= wave->ring_depth) {
+			r_result->ready = 0u;
+			r_result->status = wave_result(OK);
+			continue;
+		}
+
+		const uint8_t *slot_ptr = wave->status_ring_mapped + size_t(slot) * size_t(wave->status_slot_stride);
+		const AngeWaveStatusHeaderV1 *hdr = reinterpret_cast<const AngeWaveStatusHeaderV1 *>(slot_ptr);
+		if (hdr->magic != ANGE_WAVE_STATUS_HEADER_MAGIC_V1 || hdr->wave_exec_seq != caller_seq) {
+			r_result->ready = 0u;
+			r_result->status = wave_result(OK);
+			continue;
+		}
+
+		r_result->completed_exec_seq = caller_seq;
+		r_result->mapped_status_ptr = slot_ptr;
+		r_result->mapped_status_bytes = wave->status_slot_logical_bytes;
+		r_result->fault_or_accumulator = hdr->fault_or_accumulator;
+		r_result->ready = 1u;
+		r_result->status = wave_result(OK);
+	}
+	return wave_result(OK);
+}
+
 GDExtensionDeviceSessionResultV1 Registry::production_wave_destroy_v1(const AngeProductionWaveHandleV1 &p_wave) {
 	if (p_wave.registry_instance != instance || p_wave.wave_serial == 0ull) {
 		return wave_result(ERR_DOES_NOT_EXIST, 16u);
 	}
-	Lock lock(*this);
-	ProductionAttachment *attachment = nullptr;
-	CompiledProductionWave *wave = nullptr;
-	if (const LocalVector<uint32_t> *active_slots = production_active_attachment_slots(*this)) {
-		for (uint32_t slot : *active_slots) {
-			ProductionAttachment *cand = production_attachments[slot];
-			if (!cand || !cand->resident_waves) {
-				continue;
-			}
-			if (CompiledProductionWave **found = cand->resident_waves->waves.getptr(p_wave.wave_serial)) {
-				attachment = cand;
-				wave = *found;
-				break;
-			}
-		}
-	}
-	if (!attachment || !wave) {
-		return wave_result(ERR_DOES_NOT_EXIST, 16u);
-	}
-
-	attachment->resident_waves->waves.erase(p_wave.wave_serial);
-	detach_wave_shared_state(*wave);
-	for (uint32_t pi = 0; pi < wave->pinned_set_serials.size(); ++pi) {
-		PersistentSetEntry **found = attachment->persistent_sets_by_serial.getptr(wave->pinned_set_serials[pi]);
-		if (found && *found && (*found)->pin_count > 0u) {
-			--(*found)->pin_count;
-		}
-	}
-	wave->pinned_set_serials.clear();
-
-	RenderingDevice *rd = attachment->held_device;
-	LocalVector<Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> rel_leases = std::move(wave->scene_depth_leases);
-	RDD::BufferID param_buf = wave->param_ring_buf;
-	RDD::BufferID status_buf = wave->status_ring_buf;
-	wave->param_ring_buf = RDD::BufferID();
-	wave->param_ring_mapped = nullptr;
-	wave->status_ring_buf = RDD::BufferID();
-	wave->status_ring_mapped = nullptr;
-	memdelete(wave);
-
-	if (attachment->resident_waves->waves.is_empty() && attachment->resident_waves->compiling_waves.is_empty()) {
-		for (KeyValue<uint64_t, Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> &lkv : attachment->resident_waves->shared_depth_leases) {
-			if (lkv.value.is_valid()) {
-				rel_leases.push_back(lkv.value);
-			}
-		}
-		attachment->resident_waves->shared_depth_leases.clear();
-		memdelete(attachment->resident_waves);
-		attachment->resident_waves = nullptr;
-	} else {
-		prune_unreferenced_shared_depth_leases_locked(attachment->resident_waves, rel_leases);
-	}
-
-	if (!rel_leases.is_empty()) {
-		auto *cs = rd ? RendererRD::ParticlesCollisionSceneRD::get_for_device(rd) : nullptr;
-		unlock_mutex_for_call();
-		for (uint32_t li = 0; li < rel_leases.size(); ++li) {
-			if (rel_leases[li].is_valid()) {
-				if (cs) {
-					(void)cs->release_depth_snapshot_read_lease(rel_leases[li]);
-				} else {
-					rel_leases[li].unref();
+	ProductionWaveCloseDeferred deferred;
+	{
+		Lock lock(*this);
+		ProductionAttachment *attachment = nullptr;
+		CompiledProductionWave *wave = nullptr;
+		if (const LocalVector<uint32_t> *active_slots = production_active_attachment_slots(*this)) {
+			for (uint32_t slot : *active_slots) {
+				ProductionAttachment *cand = production_attachments[slot];
+				if (!cand || !cand->resident_waves) {
+					continue;
+				}
+				if (CompiledProductionWave **found = cand->resident_waves->waves.getptr(p_wave.wave_serial)) {
+					attachment = cand;
+					wave = *found;
+					break;
 				}
 			}
 		}
-		rel_leases.clear();
-		relock_mutex_after_call();
-	}
+		if (!attachment || !wave) {
+			return wave_result(ERR_DOES_NOT_EXIST, 16u);
+		}
 
-	if (rd && rd->driver && (param_buf.id || status_buf.id)) {
-		auto enqueue_on_rd = [&]() {
-			if (!rd->frames.is_empty()) {
-				bool enqueued = false;
-				if (param_buf.id) {
-					RenderingDevice::Buffer dispose_buf;
-					dispose_buf.driver_id = param_buf;
-					dispose_buf.size = 0;
-					rd->frames[rd->frame].buffers_to_dispose_of.push_back(dispose_buf);
-					enqueued = true;
-				}
-				if (status_buf.id) {
-					RenderingDevice::Buffer dispose_buf;
-					dispose_buf.driver_id = status_buf;
-					dispose_buf.size = 0;
-					rd->frames[rd->frame].buffers_to_dispose_of.push_back(dispose_buf);
-					enqueued = true;
-				}
-				if (enqueued) {
-					rd->frames_pending_resources_for_processing = uint32_t(rd->frames.size());
+		attachment->resident_waves->waves.erase(p_wave.wave_serial);
+		detach_wave_shared_state(*wave);
+		for (uint32_t pi = 0; pi < wave->pinned_set_serials.size(); ++pi) {
+			PersistentSetEntry **found = attachment->persistent_sets_by_serial.getptr(wave->pinned_set_serials[pi]);
+			if (found && *found && (*found)->pin_count > 0u) {
+				--(*found)->pin_count;
+			}
+		}
+		wave->pinned_set_serials.clear();
+
+		deferred.device_index = attachment->device;
+		deferred.device_epoch = (attachment->device < RECORD_CAPACITY && device_records.is_allocated(attachment->device))
+				? device_records[attachment->device].epoch
+				: 0ull;
+		deferred.leases_to_release = std::move(wave->scene_depth_leases);
+		if (wave->param_ring_buf.id) {
+			deferred.buffers_to_dispose.push_back(wave->param_ring_buf);
+			wave->param_ring_buf = RDD::BufferID();
+			wave->param_ring_mapped = nullptr;
+		}
+		if (wave->status_ring_buf.id) {
+			deferred.buffers_to_dispose.push_back(wave->status_ring_buf);
+			wave->status_ring_buf = RDD::BufferID();
+			wave->status_ring_mapped = nullptr;
+		}
+		memdelete(wave);
+
+		if (attachment->resident_waves->waves.is_empty() && attachment->resident_waves->compiling_waves.is_empty()) {
+			for (KeyValue<uint64_t, Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> &lkv : attachment->resident_waves->shared_depth_leases) {
+				if (lkv.value.is_valid()) {
+					deferred.leases_to_release.push_back(lkv.value);
 				}
 			}
-		};
-		if (rd->_thread_safe_.try_lock()) {
-			enqueue_on_rd();
-			rd->_thread_safe_.unlock();
+			attachment->resident_waves->shared_depth_leases.clear();
+			memdelete(attachment->resident_waves);
+			attachment->resident_waves = nullptr;
 		} else {
-			unlock_mutex_for_call();
-			rd->_thread_safe_.lock();
-			enqueue_on_rd();
-			rd->_thread_safe_.unlock();
-			relock_mutex_after_call();
+			prune_unreferenced_shared_depth_leases_locked(attachment->resident_waves, deferred.leases_to_release);
 		}
 	}
+
+	production_waves_flush_deferred_unlocked(deferred);
 	return wave_result(OK);
 }
 

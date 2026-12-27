@@ -2345,118 +2345,155 @@ void main() {
 #endif // !AMBIENT_LIGHT_DISABLED && USE_RADIANCE_OCTMAP_ARRAY
 	if (premul_alpha > half(0.001)) {
 #endif
-	vec3 world_pos_fwd = vec3(0.0);
-	if (ange_fwd_feature(FWD_CAPSULE_AO) || ange_world_gi_enabled() || ange_screen_gi_enabled() || ange_voxel_lobe_c0_enabled() || ange_fwd_feature(FWD_PROBE_VOXEL_FALLBACK) || ange_fwd_feature(FWD_WORLD_REFLECTIONS) || ange_fwd_feature(FWD_WATER_RECEIVER)) {
-		world_pos_fwd = ange_inv_view_point(vertex);
-	}
-	vec3 world_n_fwd = normalize(ange_inv_view_dir(vec3(normal)));
+		vec3 world_pos_fwd = vec3(0.0);
+		if (ange_fwd_feature(FWD_CAPSULE_AO) || ange_world_gi_enabled() || ange_screen_gi_enabled() || ange_voxel_lobe_c0_enabled() || ange_fwd_feature(FWD_PROBE_VOXEL_FALLBACK) || ange_fwd_feature(FWD_WORLD_REFLECTIONS) || ange_fwd_feature(FWD_WATER_RECEIVER)) {
+			world_pos_fwd = ange_inv_view_point(vertex);
+		}
+		vec3 world_n_fwd = normalize(ange_inv_view_dir(vec3(normal)));
 #ifdef SINGLE_LAYER_WATER
-	// The water column sees a hemisphere about the geometric surface. Keep
-	// the ripple normal for the specular path, including the reflected ray.
-	vec3 geo_view_n = normalize(normal_interp);
-	vec3 ambient_n_fwd = normalize(ange_inv_view_dir(geo_view_n));
+		// The water column sees a hemisphere about the geometric surface. Keep
+		// the ripple normal for the specular path, including the reflected ray.
+		vec3 geo_view_n = normalize(normal_interp);
+		vec3 ambient_n_fwd = normalize(ange_inv_view_dir(geo_view_n));
 #else
 	vec3 ambient_n_fwd = world_n_fwd;
 #endif
-	vec4 rough_surface = vec4(0.0);
-	float material_ao_fwd = float(ao);
-	float capsule_ao_fwd = ange_fwd_feature(FWD_CAPSULE_AO) ? ange_eval_capsule_ambient_ao(world_pos_fwd, ambient_n_fwd) : 1.0;
+		vec4 rough_surface = vec4(0.0);
+		float material_ao_fwd = float(ao);
+		float capsule_ao_fwd = ange_fwd_feature(FWD_CAPSULE_AO) ? ange_eval_capsule_ambient_ao(world_pos_fwd, ambient_n_fwd) : 1.0;
 
 #ifndef AMBIENT_LIGHT_DISABLED
 #ifdef BENT_NORMAL_MAP_USED
-	hvec3 indirect_normal = bent_normal_vector;
+		hvec3 indirect_normal = bent_normal_vector;
 #else
-	hvec3 indirect_normal = normal;
+		hvec3 indirect_normal = normal;
 #endif
 
 #ifndef SINGLE_LAYER_WATER
-	if (sc_scene_use_reflection_cubemap()) {
-		hvec3 ref_vec = reflect(-view, indirect_normal);
-		ref_vec = mix(ref_vec, indirect_normal, roughness * roughness);
-		half horizon = min(half(1.0) + dot(ref_vec, indirect_normal), half(1.0));
-		ref_vec = hvec3(scene_data.radiance_inverse_xform * vec3(ref_vec));
+		if (sc_scene_use_reflection_cubemap()) {
+			hvec3 ref_vec = reflect(-view, indirect_normal);
+			ref_vec = mix(ref_vec, indirect_normal, roughness * roughness);
+			half horizon = min(half(1.0) + dot(ref_vec, indirect_normal), half(1.0));
+			ref_vec = hvec3(scene_data.radiance_inverse_xform * vec3(ref_vec));
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-		float lod;
-		half blend = half(modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod));
+			float lod;
+			half blend = half(modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod));
 #if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
-		float ref_lod = premul_ref_lod;
+			float ref_lod = premul_ref_lod;
 #else
-		float ref_lod = vec3_to_oct_lod(dFdx(vec3(ref_vec)), dFdy(vec3(ref_vec)), scene_data_block.data.radiance_pixel_size);
+			float ref_lod = vec3_to_oct_lod(dFdx(vec3(ref_vec)), dFdy(vec3(ref_vec)), scene_data_block.data.radiance_pixel_size);
 #endif
-		hvec3 indirect_sample_a = hvec3(sample_sky_radiance(vec3(ref_vec), float(lod), ref_lod).rgb);
-		hvec3 indirect_sample_b = hvec3(sample_sky_radiance(vec3(ref_vec), min(float(lod) + 1.0, MAX_ROUGHNESS_LOD), ref_lod).rgb);
-		indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
+			hvec3 indirect_sample_a = hvec3(sample_sky_radiance(vec3(ref_vec), float(lod), ref_lod).rgb);
+			hvec3 indirect_sample_b = hvec3(sample_sky_radiance(vec3(ref_vec), min(float(lod) + 1.0, MAX_ROUGHNESS_LOD), ref_lod).rgb);
+			indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
 #else
-		float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
-		indirect_specular_light = hvec3(sample_sky_radiance(vec3(ref_vec), 0.0, lod).rgb);
+			float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
+			indirect_specular_light = hvec3(sample_sky_radiance(vec3(ref_vec), 0.0, lod).rgb);
 #endif
-		if (scene_data.sky_capture_data.x == 0.0) {
-			indirect_specular_light *= REFLECTION_MULTIPLIER;
+			if (scene_data.sky_capture_data.x == 0.0) {
+				indirect_specular_light *= REFLECTION_MULTIPLIER;
+			}
+			indirect_specular_light *= half(scene_data.IBL_exposure_normalization) * horizon * horizon * half(scene_data.ambient_light_color_energy.a);
+		} else {
+			indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
 		}
-		indirect_specular_light *= half(scene_data.IBL_exposure_normalization) * horizon * horizon * half(scene_data.ambient_light_color_energy.a);
-	} else {
-		indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
-	}
 
 #if defined(CUSTOM_RADIANCE_USED)
-	indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
+		indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
 #endif
 #endif // !SINGLE_LAYER_WATER
 
 #ifndef USE_LIGHTMAP
 #ifdef SINGLE_LAYER_WATER
-	if (ange_world_gi_enabled() || (ange_voxel_lobe_c0_enabled() && !bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE))) {
-		// Lightweight water ambient GI: sample Cascade 0 upward voxel lobe when inside
-		// (preserving indoor/cave sky visibility and bounce), otherwise Cascade 1 L0.
-		vec3 gi_irr_w = vec3(0.0);
-		float gi_sky_vis_w = 1.0;
-		vec4 gi_ap_w = vec4(0.0);
-		bool gi_hit_w = false;
-		if (ange_voxel_lobe_c0_enabled()) {
-			vec4 orig0 = ange_unified.gi_cascade_origin_inv_step[0];
-			vec3 q0 = (world_pos_fwd + ambient_n_fwd * (ange_unified.gi_cascade_scroll_offset[0].w * 0.42) - orig0.xyz) * orig0.w;
-			if (all(greaterThanEqual(q0, vec3(1.0))) && all(lessThan(q0, vec3(31.0, 15.0, 31.0)))) {
-				vec3 ql = clamp((world_pos_fwd + ambient_n_fwd * 0.6 - orig0.xyz) * orig0.w, vec3(0.5), vec3(31.5, 15.5, 31.5));
-				int face_y = 2 + int(ambient_n_fwd.y < 0.0);
-				vec3 uv_y = vec3(ql.xy * vec2(1.0 / 64.0, 1.0 / 16.0), (ql.z + float(face_y * 32)) * (1.0 / 192.0));
-				vec4 surf_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y, 0.0);
-				vec4 env_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y + vec3(0.5, 0.0, 0.0), 0.0);
-				float inv_w = 1.0 / max(surf_y.a, 1.0 / 64.0);
-				gi_irr_w = surf_y.rgb * inv_w * ange_unified.gi_params0.x;
-				if (!ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
-					gi_sky_vis_w = ambient_n_fwd.y >= 0.0 ? clamp(env_y.a * inv_w, 0.0, 1.0) : 0.0;
-					gi_ap_w = vec4(env_y.rgb * inv_w, 1.0);
+		if (ange_world_gi_enabled() || (ange_voxel_lobe_c0_enabled() && !bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE))) {
+			// Lightweight water ambient GI: sample Cascade 0 upward voxel lobe when inside
+			// (preserving indoor/cave sky visibility and bounce), otherwise Cascade 1 L0.
+			vec3 gi_irr_w = vec3(0.0);
+			float gi_sky_vis_w = 1.0;
+			vec4 gi_ap_w = vec4(0.0);
+			bool gi_hit_w = false;
+			if (ange_voxel_lobe_c0_enabled()) {
+				vec4 orig0 = ange_unified.gi_cascade_origin_inv_step[0];
+				vec3 q0 = (world_pos_fwd + ambient_n_fwd * (ange_unified.gi_cascade_scroll_offset[0].w * 0.42) - orig0.xyz) * orig0.w;
+				if (all(greaterThanEqual(q0, vec3(1.0))) && all(lessThan(q0, vec3(31.0, 15.0, 31.0)))) {
+					vec3 ql = clamp((world_pos_fwd + ambient_n_fwd * 0.6 - orig0.xyz) * orig0.w, vec3(0.5), vec3(31.5, 15.5, 31.5));
+					int face_y = 2 + int(ambient_n_fwd.y < 0.0);
+					vec3 uv_y = vec3(ql.xy * vec2(1.0 / 64.0, 1.0 / 16.0), (ql.z + float(face_y * 32)) * (1.0 / 192.0));
+					vec4 surf_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y, 0.0);
+					vec4 env_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y + vec3(0.5, 0.0, 0.0), 0.0);
+					float inv_w = 1.0 / max(surf_y.a, 1.0 / 64.0);
+					gi_irr_w = surf_y.rgb * inv_w * ange_unified.gi_params0.x;
+					if (!ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
+						gi_sky_vis_w = ambient_n_fwd.y >= 0.0 ? clamp(env_y.a * inv_w, 0.0, 1.0) : 0.0;
+						gi_ap_w = vec4(env_y.rgb * inv_w, 1.0);
+					}
+					gi_hit_w = true;
 				}
-				gi_hit_w = true;
 			}
-		}
-		if (!gi_hit_w && ange_world_gi_enabled()) {
-			vec4 orig1 = ange_unified.gi_cascade_origin_inv_step[1];
-			vec3 q1 = (world_pos_fwd + ambient_n_fwd * (ange_unified.gi_cascade_scroll_offset[1].w * 0.42) - orig1.xyz) * orig1.w;
-			if (all(greaterThanEqual(q1, vec3(1.0))) && all(lessThan(q1, vec3(31.0, 15.0, 31.0)))) {
-				vec3 uvw1 = vec3(q1.x * (1.0 / 32.0), q1.y * (1.0 / 16.0), (q1.z + 32.0) * (1.0 / 96.0));
-				vec4 l0 = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw1, 0.0);
-				gi_irr_w = l0.rgb * ange_unified.gi_params0.x;
-				if (!ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
-					gi_sky_vis_w = l0.a;
+			if (!gi_hit_w && ange_world_gi_enabled()) {
+				vec4 orig1 = ange_unified.gi_cascade_origin_inv_step[1];
+				vec3 q1 = (world_pos_fwd + ambient_n_fwd * (ange_unified.gi_cascade_scroll_offset[1].w * 0.42) - orig1.xyz) * orig1.w;
+				if (all(greaterThanEqual(q1, vec3(1.0))) && all(lessThan(q1, vec3(31.0, 15.0, 31.0)))) {
+					vec3 uvw1 = vec3(q1.x * (1.0 / 32.0), q1.y * (1.0 / 16.0), (q1.z + 32.0) * (1.0 / 96.0));
+					vec4 l0 = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw1, 0.0);
+					gi_irr_w = l0.rgb * ange_unified.gi_params0.x;
+					if (!ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
+						gi_sky_vis_w = l0.a;
+					}
+					gi_hit_w = true;
 				}
-				gi_hit_w = true;
 			}
-		}
-		if (!gi_hit_w && ange_world_gi_enabled()) {
-			float hemi = ambient_n_fwd.y * 0.5 + 0.5;
-			gi_irr_w = mix(ange_unified.gi_sky_ambient_ground.rgb, ange_unified.gi_sky_ambient_top.rgb, hemi) * ange_unified.gi_params0.x;
-		}
-		float scalar_ao_w = clamp(float(ao) * capsule_ao_fwd, 0.04, 1.0);
-		gi_irr_w *= scalar_ao_w;
-		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
-			float bent_hemi_fwd = clamp(ambient_n_fwd.y * 0.5 + 0.5, 0.0, 1.0);
-			vec3 flat_amb_fwd = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi_fwd);
-			vec3 base_amb_fwd = flat_amb_fwd;
-			if (scene_data.ambient_color_sky_mix > 0.0001) {
-				vec3 ambient_dir_fwd = scene_data.radiance_inverse_xform * geo_view_n;
+			if (!gi_hit_w && ange_world_gi_enabled()) {
+				float hemi = ambient_n_fwd.y * 0.5 + 0.5;
+				gi_irr_w = mix(ange_unified.gi_sky_ambient_ground.rgb, ange_unified.gi_sky_ambient_top.rgb, hemi) * ange_unified.gi_params0.x;
+			}
+			float scalar_ao_w = clamp(float(ao) * capsule_ao_fwd, 0.04, 1.0);
+			gi_irr_w *= scalar_ao_w;
+			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
+				float bent_hemi_fwd = clamp(ambient_n_fwd.y * 0.5 + 0.5, 0.0, 1.0);
+				vec3 flat_amb_fwd = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi_fwd);
+				vec3 base_amb_fwd = flat_amb_fwd;
+				if (scene_data.ambient_color_sky_mix > 0.0001) {
+					vec3 ambient_dir_fwd = scene_data.radiance_inverse_xform * geo_view_n;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-				vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, MAX_ROUGHNESS_LOD, 0.0).rgb;
+					vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, MAX_ROUGHNESS_LOD, 0.0).rgb;
+#else
+					vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, 0.0, MAX_ROUGHNESS_LOD).rgb;
+#endif
+					if (scene_data.sky_capture_data.x == 0.0) {
+						oct_amb_fwd *= float(REFLECTION_MULTIPLIER);
+					}
+					oct_amb_fwd *= scene_data.IBL_exposure_normalization;
+					base_amb_fwd = mix(flat_amb_fwd, oct_amb_fwd * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
+				}
+				gi_irr_w += ange_sky_irradiance(base_amb_fwd, gi_sky_vis_w, gi_ap_w) * scalar_ao_w;
+			} else if (ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+				gi_irr_w += ange_sky_irradiance(scene_data.ambient_light_color_energy.rgb, gi_sky_vis_w, gi_ap_w) * scalar_ao_w;
+			}
+			ambient_light = hvec3(gi_irr_w);
+			ao = half(scalar_ao_w);
+		} else
+#else
+		if (ange_world_gi_enabled() || ange_screen_gi_enabled() || (ange_voxel_lobe_c0_enabled() && !bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE))) {
+			vec3 gi_irr_fwd;
+			vec3 gi_bn_fwd;
+			float gi_sky_vis_fwd;
+			float gi_scalar_ao_fwd;
+			vec4 aperture;
+			ange_evaluate_hybrid_gi(world_pos_fwd, ambient_n_fwd, float(ao), capsule_ao_fwd, vec3(albedo), gi_irr_fwd, gi_bn_fwd, gi_sky_vis_fwd, gi_scalar_ao_fwd, aperture, rough_surface);
+			vec3 base_amb_fwd = vec3(0.0);
+			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
+				float bent_hemi_fwd = clamp(gi_bn_fwd.y * 0.5 + 0.5, 0.0, 1.0);
+				vec3 flat_amb_fwd = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi_fwd);
+				vec3 bent_v_fwd = normalize(ange_view_dir(gi_bn_fwd));
+				vec3 ambient_dir_fwd = scene_data.radiance_inverse_xform * bent_v_fwd;
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+				float ambient_lod_fwd = 0.0;
+#else
+				float ambient_lod_fwd = vec3_to_oct_lod(dFdx(ambient_dir_fwd), dFdy(ambient_dir_fwd), scene_data_block.data.radiance_pixel_size);
+#endif
+				vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, MAX_ROUGHNESS_LOD, ambient_lod_fwd).rgb;
 #else
 				vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, 0.0, MAX_ROUGHNESS_LOD).rgb;
 #endif
@@ -2465,549 +2502,512 @@ void main() {
 				}
 				oct_amb_fwd *= scene_data.IBL_exposure_normalization;
 				base_amb_fwd = mix(flat_amb_fwd, oct_amb_fwd * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
+				vec3 col_ao_fwd = mix(vec3(gi_scalar_ao_fwd), ange_multi_bounce_ao(gi_scalar_ao_fwd, vec3(albedo)), ange_unified.gi_params0.y);
+				gi_irr_fwd += ange_sky_irradiance(base_amb_fwd, gi_sky_vis_fwd, aperture) * col_ao_fwd;
+			} else if (ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+				vec3 colored_ao = mix(vec3(gi_scalar_ao_fwd), ange_multi_bounce_ao(gi_scalar_ao_fwd, vec3(albedo)), ange_unified.gi_params0.y);
+				gi_irr_fwd += ange_sky_irradiance(scene_data.ambient_light_color_energy.rgb, gi_sky_vis_fwd, aperture) * colored_ao;
 			}
-			gi_irr_w += ange_sky_irradiance(base_amb_fwd, gi_sky_vis_w, gi_ap_w) * scalar_ao_w;
-		} else if (ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
-			gi_irr_w += ange_sky_irradiance(scene_data.ambient_light_color_energy.rgb, gi_sky_vis_w, gi_ap_w) * scalar_ao_w;
-		}
-		ambient_light = hvec3(gi_irr_w);
-		ao = half(scalar_ao_w);
-	} else
-#else
-	if (ange_world_gi_enabled() || ange_screen_gi_enabled() || (ange_voxel_lobe_c0_enabled() && !bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE))) {
-		vec3 gi_irr_fwd;
-		vec3 gi_bn_fwd;
-		float gi_sky_vis_fwd;
-		float gi_scalar_ao_fwd;
-		vec4 aperture;
-		ange_evaluate_hybrid_gi(world_pos_fwd, ambient_n_fwd, float(ao), capsule_ao_fwd, vec3(albedo), gi_irr_fwd, gi_bn_fwd, gi_sky_vis_fwd, gi_scalar_ao_fwd, aperture, rough_surface);
-		vec3 base_amb_fwd = vec3(0.0);
-		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
-			float bent_hemi_fwd = clamp(gi_bn_fwd.y * 0.5 + 0.5, 0.0, 1.0);
-			vec3 flat_amb_fwd = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi_fwd);
-			vec3 bent_v_fwd = normalize(ange_view_dir(gi_bn_fwd));
-			vec3 ambient_dir_fwd = scene_data.radiance_inverse_xform * bent_v_fwd;
-#ifdef USE_RADIANCE_OCTMAP_ARRAY
-#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
-			float ambient_lod_fwd = 0.0;
-#else
-			float ambient_lod_fwd = vec3_to_oct_lod(dFdx(ambient_dir_fwd), dFdy(ambient_dir_fwd), scene_data_block.data.radiance_pixel_size);
-#endif
-			vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, MAX_ROUGHNESS_LOD, ambient_lod_fwd).rgb;
-#else
-			vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, 0.0, MAX_ROUGHNESS_LOD).rgb;
-#endif
-			if (scene_data.sky_capture_data.x == 0.0) {
-				oct_amb_fwd *= float(REFLECTION_MULTIPLIER);
-			}
-			oct_amb_fwd *= scene_data.IBL_exposure_normalization;
-			base_amb_fwd = mix(flat_amb_fwd, oct_amb_fwd * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
-			vec3 col_ao_fwd = mix(vec3(gi_scalar_ao_fwd), ange_multi_bounce_ao(gi_scalar_ao_fwd, vec3(albedo)), ange_unified.gi_params0.y);
-			gi_irr_fwd += ange_sky_irradiance(base_amb_fwd, gi_sky_vis_fwd, aperture) * col_ao_fwd;
-		} else if (ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
-			vec3 colored_ao = mix(vec3(gi_scalar_ao_fwd), ange_multi_bounce_ao(gi_scalar_ao_fwd, vec3(albedo)), ange_unified.gi_params0.y);
-			gi_irr_fwd += ange_sky_irradiance(scene_data.ambient_light_color_energy.rgb, gi_sky_vis_fwd, aperture) * colored_ao;
-		}
-		ambient_light = hvec3(gi_irr_fwd);
-		ao = half(gi_scalar_ao_fwd);
+			ambient_light = hvec3(gi_irr_fwd);
+			ao = half(gi_scalar_ao_fwd);
 #if !defined(SPECULAR_OCCLUSION_DISABLED) && !defined(CUSTOM_RADIANCE_USED)
-		if (!sc_scene_use_reflection_cubemap()) {
-			vec3 wref_fwd = normalize(ange_inv_view_dir(vec3(reflect(-view, indirect_normal))));
-			float ndv_fwd = clamp(float(dot(normal, view)), 0.0, 1.0);
-			indirect_specular_light *= half(ange_compute_specular_occlusion(ndv_fwd, gi_scalar_ao_fwd, float(roughness), wref_fwd, gi_bn_fwd, gi_sky_vis_fwd, ange_unified.gi_params0.w));
-		}
+			if (!sc_scene_use_reflection_cubemap()) {
+				vec3 wref_fwd = normalize(ange_inv_view_dir(vec3(reflect(-view, indirect_normal))));
+				float ndv_fwd = clamp(float(dot(normal, view)), 0.0, 1.0);
+				indirect_specular_light *= half(ange_compute_specular_occlusion(ndv_fwd, gi_scalar_ao_fwd, float(roughness), wref_fwd, gi_bn_fwd, gi_sky_vis_fwd, ange_unified.gi_params0.w));
+			}
 #endif
-	} else
+		} else
 #endif
-			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
-		ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
-		if (sc_scene_use_ambient_cubemap()) {
+				if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+			ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
+			if (sc_scene_use_ambient_cubemap()) {
 #ifdef SINGLE_LAYER_WATER
-			vec3 ambient_dir = scene_data.radiance_inverse_xform * geo_view_n;
+				vec3 ambient_dir = scene_data.radiance_inverse_xform * geo_view_n;
 #else
-			vec3 ambient_dir = scene_data.radiance_inverse_xform * vec3(indirect_normal);
+				vec3 ambient_dir = scene_data.radiance_inverse_xform * vec3(indirect_normal);
 #endif
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 #if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
-			float ambient_lod = premul_ambient_lod;
+				float ambient_lod = premul_ambient_lod;
 #else
-			float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
+				float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
 #endif
-			hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, MAX_ROUGHNESS_LOD, ambient_lod).rgb);
+				hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, MAX_ROUGHNESS_LOD, ambient_lod).rgb);
 #else
-			hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, 0.0, MAX_ROUGHNESS_LOD).rgb);
+				hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, 0.0, MAX_ROUGHNESS_LOD).rgb);
 #endif
-			if (scene_data.sky_capture_data.x == 0.0) {
-				octmap_ambient *= REFLECTION_MULTIPLIER;
+				if (scene_data.sky_capture_data.x == 0.0) {
+					octmap_ambient *= REFLECTION_MULTIPLIER;
+				}
+				octmap_ambient *= half(scene_data.IBL_exposure_normalization);
+				ambient_light = mix(ambient_light, octmap_ambient * half(scene_data.ambient_light_color_energy.a), half(scene_data.ambient_color_sky_mix));
 			}
-			octmap_ambient *= half(scene_data.IBL_exposure_normalization);
-			ambient_light = mix(ambient_light, octmap_ambient * half(scene_data.ambient_light_color_energy.a), half(scene_data.ambient_color_sky_mix));
+			ambient_light *= ao;
 		}
-		ambient_light *= ao;
-	}
-	// Probe capture has no screen GI. Fade the same six world lobes used by
-	// the main camera into the native environment at the volume boundary.
-	if (ange_fwd_feature(FWD_PROBE_VOXEL_FALLBACK) && ange_unified.gi_sky_ambient_top.w == 0.0 && !ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
-		vec4 origin = ange_unified.gi_cascade_origin_inv_step[0];
-		vec3 uvw = (world_pos_fwd - origin.xyz) * origin.w / vec3(32, 16, 32);
-		vec3 edge = abs(2.0 * uvw - 1.0);
-		float fade = 1.0 - smoothstep(0.72, 0.94, max(edge.x, max(edge.y, edge.z)));
-		if (fade > 0.0) {
-			vec4 incoming, aperture;
-			ange_sample_voxel_lobes(world_pos_fwd, ambient_n_fwd, origin, incoming, aperture);
-			vec3 irradiance = incoming.rgb * ange_unified.gi_params0.x;
-			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
-				irradiance += 0.96 * aperture.rgb;
+		// Probe capture has no screen GI. Fade the same six world lobes used by
+		// the main camera into the native environment at the volume boundary.
+		if (ange_fwd_feature(FWD_PROBE_VOXEL_FALLBACK) && ange_unified.gi_sky_ambient_top.w == 0.0 && !ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
+			vec4 origin = ange_unified.gi_cascade_origin_inv_step[0];
+			vec3 uvw = (world_pos_fwd - origin.xyz) * origin.w / vec3(32, 16, 32);
+			vec3 edge = abs(2.0 * uvw - 1.0);
+			float fade = 1.0 - smoothstep(0.72, 0.94, max(edge.x, max(edge.y, edge.z)));
+			if (fade > 0.0) {
+				vec4 incoming, aperture;
+				ange_sample_voxel_lobes(world_pos_fwd, ambient_n_fwd, origin, incoming, aperture);
+				vec3 irradiance = incoming.rgb * ange_unified.gi_params0.x;
+				if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+					irradiance += 0.96 * aperture.rgb;
+				}
+				ambient_light = hvec3(mix(vec3(ambient_light), irradiance * float(ao) + 0.04 * vec3(ambient_light), fade));
 			}
-			ambient_light = hvec3(mix(vec3(ambient_light), irradiance * float(ao) + 0.04 * vec3(ambient_light), fade));
 		}
-	}
 #endif
 
 #if defined(CUSTOM_IRRADIANCE_USED)
-	ambient_light = mix(ambient_light, custom_irradiance.rgb, custom_irradiance.a);
+		ambient_light = mix(ambient_light, custom_irradiance.rgb, custom_irradiance.a);
 #endif
 
 #ifdef LIGHT_CLEARCOAT_USED
-	hvec3 cc_specular_light = hvec3(ange_unified.flat_reflection.rgb);
-	hvec3 cc_ref_vec = reflect(-view, geo_normal);
-	if (sc_scene_use_reflection_cubemap()) {
-		hvec3 cc_rad_ref = hvec3(scene_data.radiance_inverse_xform * vec3(cc_ref_vec));
-		float cc_lod = sqrt(mix(0.001, 0.1, float(clearcoat_roughness))) * MAX_ROUGHNESS_LOD;
+		hvec3 cc_specular_light = hvec3(ange_unified.flat_reflection.rgb);
+		hvec3 cc_ref_vec = reflect(-view, geo_normal);
+		if (sc_scene_use_reflection_cubemap()) {
+			hvec3 cc_rad_ref = hvec3(scene_data.radiance_inverse_xform * vec3(cc_ref_vec));
+			float cc_lod = sqrt(mix(0.001, 0.1, float(clearcoat_roughness))) * MAX_ROUGHNESS_LOD;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-		cc_specular_light = hvec3(sample_sky_radiance(vec3(cc_rad_ref), floor(cc_lod), 0.0).rgb) * half(scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a);
+			cc_specular_light = hvec3(sample_sky_radiance(vec3(cc_rad_ref), floor(cc_lod), 0.0).rgb) * half(scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a);
 #else
-		cc_specular_light = hvec3(sample_sky_radiance(vec3(cc_rad_ref), 0.0, cc_lod).rgb) * half(scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a);
+			cc_specular_light = hvec3(sample_sky_radiance(vec3(cc_rad_ref), 0.0, cc_lod).rgb) * half(scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a);
 #endif
-	}
+		}
 #endif
 
 #ifdef USE_LIGHTMAP
-	if (bool(instances.data[draw_call.instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP_CAPTURE)) {
-		uint index = instances.data[draw_call.instance_index].gi_offset;
-		hvec3 wnormal = hvec3(ange_inv_view_dir(vec3(indirect_normal)));
-		const half c[5] = half[](half(0.886227), half(1.023327), half(0.858086), half(0.247708), half(0.429043));
-		half norm = half(scene_data.IBL_exposure_normalization);
-		ambient_light += c[0] * hvec3(lightmap_captures.data[index].sh[0].rgb) * norm;
-		ambient_light += c[1] * hvec3(lightmap_captures.data[index].sh[1].rgb) * wnormal.y * norm;
-		ambient_light += c[1] * hvec3(lightmap_captures.data[index].sh[2].rgb) * wnormal.z * norm;
-		ambient_light += c[1] * hvec3(lightmap_captures.data[index].sh[3].rgb) * wnormal.x * norm;
-		ambient_light *= ao;
-	} else if (bool(instances.data[draw_call.instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
-		uint ofs = instances.data[draw_call.instance_index].gi_offset & 0xFFFF;
-		uint slice = instances.data[draw_call.instance_index].gi_offset >> 16;
-		vec3 uvw = vec3(uv2 * instances.data[draw_call.instance_index].lightmap_uv_scale.zw + instances.data[draw_call.instance_index].lightmap_uv_scale.xy, float(slice));
-		ambient_light += hvec3(textureLod(sampler2DArray(lightmap_textures[ofs], SAMPLER_LINEAR_CLAMP), uvw, 0.0).rgb * lightmaps.data[ofs].exposure_normalization) * ao;
-	}
+		if (bool(instances.data[draw_call.instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP_CAPTURE)) {
+			uint index = instances.data[draw_call.instance_index].gi_offset;
+			hvec3 wnormal = hvec3(ange_inv_view_dir(vec3(indirect_normal)));
+			const half c[5] = half[](half(0.886227), half(1.023327), half(0.858086), half(0.247708), half(0.429043));
+			half norm = half(scene_data.IBL_exposure_normalization);
+			ambient_light += c[0] * hvec3(lightmap_captures.data[index].sh[0].rgb) * norm;
+			ambient_light += c[1] * hvec3(lightmap_captures.data[index].sh[1].rgb) * wnormal.y * norm;
+			ambient_light += c[1] * hvec3(lightmap_captures.data[index].sh[2].rgb) * wnormal.z * norm;
+			ambient_light += c[1] * hvec3(lightmap_captures.data[index].sh[3].rgb) * wnormal.x * norm;
+			ambient_light *= ao;
+		} else if (bool(instances.data[draw_call.instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+			uint ofs = instances.data[draw_call.instance_index].gi_offset & 0xFFFF;
+			uint slice = instances.data[draw_call.instance_index].gi_offset >> 16;
+			vec3 uvw = vec3(uv2 * instances.data[draw_call.instance_index].lightmap_uv_scale.zw + instances.data[draw_call.instance_index].lightmap_uv_scale.xy, float(slice));
+			ambient_light += hvec3(textureLod(sampler2DArray(lightmap_textures[ofs], SAMPLER_LINEAR_CLAMP), uvw, 0.0).rgb * lightmaps.data[ofs].exposure_normalization) * ao;
+		}
 #endif
 
-	// The per-instance list uses the same volume priority as the tile pass.
-	uint probe_count = sc_reflection_probes(8u);
-	{
-		uvec2 indices = instances.data[draw_call.instance_index].reflection_probes;
-		vec3 reflected = vec3(mix(reflect(-view, indirect_normal), indirect_normal, roughness * roughness));
+		// The per-instance list uses the same volume priority as the tile pass.
+		uint probe_count = sc_reflection_probes(8u);
+		{
+			uvec2 indices = instances.data[draw_call.instance_index].reflection_probes;
+			vec3 reflected = vec3(mix(reflect(-view, indirect_normal), indirect_normal, roughness * roughness));
 #ifdef SINGLE_LAYER_WATER
-		reflected = water_escape(reflected, world_n_fwd);
+			reflected = water_escape(reflected, world_n_fwd);
 #endif
-		vec4 local = vec4(0.0);
+			vec4 local = vec4(0.0);
 #ifdef LIGHT_CLEARCOAT_USED
-		vec4 local_coat = vec4(0.0);
-		float coat_roughness = mix(0.001, 0.1, float(clearcoat_roughness));
+			vec4 local_coat = vec4(0.0);
+			float coat_roughness = mix(0.001, 0.1, float(clearcoat_roughness));
 #endif
 #ifdef GL_EXT_control_flow_attributes
-		[[dont_unroll]]
+			[[dont_unroll]]
 #endif
-		for (uint i = 0u; i < probe_count && local.a < 1.0; i++) {
-			uint index = (indices[i >> 2u] >> (8u * (i & 3u))) & 255u;
-			if (index == 255u) {
-				break;
-			}
-			ange_accumulate_reflection(index, vertex, reflected, sqrt(float(roughness)) * MAX_ROUGHNESS_LOD, local);
+			for (uint i = 0u; i < probe_count && local.a < 1.0; i++) {
+				uint index = (indices[i >> 2u] >> (8u * (i & 3u))) & 255u;
+				if (index == 255u) {
+					break;
+				}
+				ange_accumulate_reflection(index, vertex, reflected, sqrt(float(roughness)) * MAX_ROUGHNESS_LOD, local);
 #ifdef LIGHT_CLEARCOAT_USED
-			if (clearcoat > half(0.0)) {
-				ange_accumulate_reflection(index, vertex, vec3(cc_ref_vec), sqrt(coat_roughness) * MAX_ROUGHNESS_LOD, local_coat);
-			}
+				if (clearcoat > half(0.0)) {
+					ange_accumulate_reflection(index, vertex, vec3(cc_ref_vec), sqrt(coat_roughness) * MAX_ROUGHNESS_LOD, local_coat);
+				}
 #endif
-		}
-		float material_visibility = 1.0;
+			}
+			float material_visibility = 1.0;
 #ifndef SPECULAR_OCCLUSION_DISABLED
-		material_visibility = material_ao_fwd;
-		float ndv = clamp(float(dot(normal, view)), 0.0, 1.0);
-		if (local.a > 0.0) {
-			local.rgb *= ange_contact_specular_occlusion(ndv, float(ao), float(roughness));
-		}
+			material_visibility = material_ao_fwd;
+			float ndv = clamp(float(dot(normal, view)), 0.0, 1.0);
+			if (local.a > 0.0) {
+				local.rgb *= ange_contact_specular_occlusion(ndv, float(ao), float(roughness));
+			}
 #ifdef LIGHT_CLEARCOAT_USED
-		if (local_coat.a > 0.0) {
-			local_coat.rgb *= ange_contact_specular_occlusion(ndv, float(ao), coat_roughness);
-		}
+			if (local_coat.a > 0.0) {
+				local_coat.rgb *= ange_contact_specular_occlusion(ndv, float(ao), coat_roughness);
+			}
 #endif
 #endif
 #ifdef SINGLE_LAYER_WATER
-		if (ange_fwd_feature(FWD_WATER_REFLECTION) && ange_unified.water_reflection_params.x > 0.5) {
-			vec4 hit = vec4(0.0);
-			if (ange_fwd_feature(FWD_WATER_LAKE_PPR) && (draw_call.uv_offset_or_receiver_slot & 8u) != 0u) {
-				vec4 lake = water_lake_hit(screen_uv, world_n_fwd, vertex);
-				hit = vec4(lake.rgb * lake.a, lake.a);
+			if (ange_fwd_feature(FWD_WATER_REFLECTION) && ange_unified.water_reflection_params.x > 0.5) {
+				vec4 hit = vec4(0.0);
+				if (ange_fwd_feature(FWD_WATER_LAKE_PPR) && (draw_call.uv_offset_or_receiver_slot & 8u) != 0u) {
+					vec4 lake = water_lake_hit(screen_uv, world_n_fwd, vertex);
+					hit = vec4(lake.rgb * lake.a, lake.a);
+				}
+				if (hit.a < 0.995) {
+					vec4 refl = water_sample_reflection(screen_uv, vec3(view), ambient_n_fwd, world_n_fwd);
+					hit += (1.0 - hit.a) * refl;
+				}
+				local = hit + (1.0 - hit.a) * local;
 			}
-			if (hit.a < 0.995) {
-				vec4 refl = water_sample_reflection(screen_uv, vec3(view), ambient_n_fwd, world_n_fwd);
-				hit += (1.0 - hit.a) * refl;
-			}
-			local = hit + (1.0 - hit.a) * local;
-		}
-		if (sc_scene_use_reflection_cubemap()) {
-			vec3 sky_ref_vec = scene_data.radiance_inverse_xform * reflected;
+			if (sc_scene_use_reflection_cubemap()) {
+				vec3 sky_ref_vec = scene_data.radiance_inverse_xform * reflected;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 #if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
-			float ref_lod = 0.0;
+				float ref_lod = 0.0;
 #else
-			float ref_lod = vec3_to_oct_lod(dFdx(sky_ref_vec), dFdy(sky_ref_vec), scene_data_block.data.radiance_pixel_size);
+				float ref_lod = vec3_to_oct_lod(dFdx(sky_ref_vec), dFdy(sky_ref_vec), scene_data_block.data.radiance_pixel_size);
 #endif
 #endif
-			if (local.a < 0.999) {
-				half horizon = min(half(1.0) + dot(hvec3(reflected), indirect_normal), half(1.0));
+				if (local.a < 0.999) {
+					half horizon = min(half(1.0) + dot(hvec3(reflected), indirect_normal), half(1.0));
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-				float lod;
-				half blend = half(modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod));
-				indirect_specular_light = hvec3(sample_sky_radiance_pair(sky_ref_vec, float(lod), min(float(lod) + 1.0, MAX_ROUGHNESS_LOD), float(blend), ref_lod));
+					float lod;
+					half blend = half(modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod));
+					indirect_specular_light = hvec3(sample_sky_radiance_pair(sky_ref_vec, float(lod), min(float(lod) + 1.0, MAX_ROUGHNESS_LOD), float(blend), ref_lod));
 #else
-				float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
-				indirect_specular_light = hvec3(sample_sky_radiance(sky_ref_vec, 0.0, lod).rgb);
+					float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
+					indirect_specular_light = hvec3(sample_sky_radiance(sky_ref_vec, 0.0, lod).rgb);
 #endif
-				if (scene_data.sky_capture_data.x == 0.0) {
-					indirect_specular_light *= REFLECTION_MULTIPLIER;
+					if (scene_data.sky_capture_data.x == 0.0) {
+						indirect_specular_light *= REFLECTION_MULTIPLIER;
+					}
+					indirect_specular_light *= half(scene_data.IBL_exposure_normalization) * horizon * horizon * half(scene_data.ambient_light_color_energy.a);
 				}
-				indirect_specular_light *= half(scene_data.IBL_exposure_normalization) * horizon * horizon * half(scene_data.ambient_light_color_energy.a);
+			} else if (local.a < 0.999) {
+				indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
 			}
-		} else if (local.a < 0.999) {
-			indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
-		}
 #if defined(CUSTOM_RADIANCE_USED)
-		if (local.a < 0.999) {
-			indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
-		}
+			if (local.a < 0.999) {
+				indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
+			}
 #endif
 #else
-		if (ange_fwd_feature(FWD_WORLD_REFLECTIONS)) {
-			vec3 reflected_world = normalize(ange_inv_view_dir(vec3(reflect(-view, indirect_normal))));
-			vec3 f0_local = vec3(F0(metallic, specular, albedo));
-			float base_f0 = max(f0_local.r, max(f0_local.g, f0_local.b));
-			float grazing = pow(1.0 - clamp(float(dot(indirect_normal, view)), 0.0, 1.0), 5.0);
+			if (ange_fwd_feature(FWD_WORLD_REFLECTIONS)) {
+				vec3 reflected_world = normalize(ange_inv_view_dir(vec3(reflect(-view, indirect_normal))));
+				vec3 f0_local = vec3(F0(metallic, specular, albedo));
+				float base_f0 = max(f0_local.r, max(f0_local.g, f0_local.b));
+				float grazing = pow(1.0 - clamp(float(dot(indirect_normal, view)), 0.0, 1.0), 5.0);
 #if defined(CUSTOM_RADIANCE_USED) || defined(USE_LIGHTMAP)
-			rough_surface = vec4(0.0);
+				rough_surface = vec4(0.0);
 #endif
-			ange_reflect_world(world_pos_fwd, world_n_fwd, reflected_world, float(roughness), base_f0, mix(base_f0, 1.0, grazing), material_visibility, rough_surface, local);
-		}
+				ange_reflect_world(world_pos_fwd, world_n_fwd, reflected_world, float(roughness), base_f0, mix(base_f0, 1.0, grazing), material_visibility, rough_surface, local);
+			}
 #endif
 #if defined(LIGHT_CLEARCOAT_USED) && !defined(SINGLE_LAYER_WATER)
-		if (ange_fwd_feature(FWD_WORLD_REFLECTIONS) && clearcoat > half(0.0)) {
-			ange_reflect_world(world_pos_fwd, world_n_fwd, normalize(ange_inv_view_dir(vec3(cc_ref_vec))), coat_roughness, 0.04 * float(clearcoat), mix(0.04, 1.0, pow(1.0 - clamp(float(dot(geo_normal, view)), 0.0, 1.0), 5.0)) * float(clearcoat), material_visibility, vec4(0.0), local_coat);
+			if (ange_fwd_feature(FWD_WORLD_REFLECTIONS) && clearcoat > half(0.0)) {
+				ange_reflect_world(world_pos_fwd, world_n_fwd, normalize(ange_inv_view_dir(vec3(cc_ref_vec))), coat_roughness, 0.04 * float(clearcoat), mix(0.04, 1.0, pow(1.0 - clamp(float(dot(geo_normal, view)), 0.0, 1.0), 5.0)) * float(clearcoat), material_visibility, vec4(0.0), local_coat);
+			}
+#endif
+			indirect_specular_light = hvec3(vec3(indirect_specular_light) * (1.0 - local.a) + local.rgb);
+#ifdef LIGHT_CLEARCOAT_USED
+			cc_specular_light = hvec3(vec3(cc_specular_light) * (1.0 - local_coat.a) + local_coat.rgb);
+#endif
 		}
-#endif
-		indirect_specular_light = hvec3(vec3(indirect_specular_light) * (1.0 - local.a) + local.rgb);
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
+			ambient_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(ambient_light), vec3(0.0)));
+			indirect_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(indirect_specular_light), vec3(0.0)));
 #ifdef LIGHT_CLEARCOAT_USED
-		cc_specular_light = hvec3(vec3(cc_specular_light) * (1.0 - local_coat.a) + local_coat.rgb);
+			cc_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(cc_specular_light), vec3(0.0)));
 #endif
-	}
-	if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
-		ambient_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(ambient_light), vec3(0.0)));
-		indirect_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(indirect_specular_light), vec3(0.0)));
-#ifdef LIGHT_CLEARCOAT_USED
-		cc_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(cc_specular_light), vec3(0.0)));
-#endif
-	}
+		}
 #ifdef SINGLE_LAYER_WATER
-	hvec3 ambient_sky_irradiance = ambient_light;
-	ambient_light = ambient_sky_irradiance * (albedo.rgb + hvec3(water_scattering));
+		hvec3 ambient_sky_irradiance = ambient_light;
+		ambient_light = ambient_sky_irradiance * (albedo.rgb + hvec3(water_scattering));
 #else
-	ambient_light *= albedo.rgb;
+		ambient_light *= albedo.rgb;
 #endif
 #endif // !AMBIENT_LIGHT_DISABLED
 
-	ao = mix(half(1.0), ao, ao_light_affect);
-	hvec3 f0 = F0(metallic, specular, albedo);
+		ao = mix(half(1.0), ao, ao_light_affect);
+		hvec3 f0 = F0(metallic, specular, albedo);
 #ifdef LIGHT_CLEARCOAT_USED
-	f0 = mix(f0, f0_Clear_Coat_To_Surface(f0), clearcoat);
+		f0 = mix(f0, f0_Clear_Coat_To_Surface(f0), clearcoat);
 #endif
 
 #ifndef AMBIENT_LIGHT_DISABLED
-	{
+		{
 #if defined(DIFFUSE_TOON)
-		indirect_specular_light *= specular * metallic * albedo * half(2.0);
+			indirect_specular_light *= specular * metallic * albedo * half(2.0);
 #else
-		const hvec4 c0 = hvec4(-1.0, -0.0275, -0.572, 0.022);
-		const hvec4 c1 = hvec4(1.0, 0.0425, 1.04, -0.04);
-		hvec4 r = roughness * c0 + c1;
-		half ndotv = clamp(dot(normal, view), half(0.0), half(1.0));
-		half a004 = min(r.x * r.x, exp2(half(-9.28) * ndotv)) * r.x + r.y;
-		hvec2 env = hvec2(-1.04, 1.04) * a004 + r.zw;
-		indirect_specular_light *= env.x * f0 + env.y * clamp(half(50.0) * f0.g, metallic, half(1.0));
+			const hvec4 c0 = hvec4(-1.0, -0.0275, -0.572, 0.022);
+			const hvec4 c1 = hvec4(1.0, 0.0425, 1.04, -0.04);
+			hvec4 r = roughness * c0 + c1;
+			half ndotv = clamp(dot(normal, view), half(0.0), half(1.0));
+			half a004 = min(r.x * r.x, exp2(half(-9.28) * ndotv)) * r.x + r.y;
+			hvec2 env = hvec2(-1.04, 1.04) * a004 + r.zw;
+			indirect_specular_light *= env.x * f0 + env.y * clamp(half(50.0) * f0.g, metallic, half(1.0));
 #ifdef LIGHT_CLEARCOAT_USED
-		half geo_NdotV = max(dot(geo_normal, view), half(0.0001));
-		half F_cc = mix(half(0.04), half(1.0), SchlickFresnel(geo_NdotV)) * clearcoat;
-		ambient_light *= half(1.0) - F_cc;
-		indirect_specular_light = indirect_specular_light * (half(1.0) - F_cc) + cc_specular_light * F_cc;
+			half geo_NdotV = max(dot(geo_normal, view), half(0.0001));
+			half F_cc = mix(half(0.04), half(1.0), SchlickFresnel(geo_NdotV)) * clearcoat;
+			ambient_light *= half(1.0) - F_cc;
+			indirect_specular_light = indirect_specular_light * (half(1.0) - F_cc) + cc_specular_light * F_cc;
 #endif
 #endif
-	}
+		}
 #endif
 
 #ifdef USE_VERTEX_LIGHTING
-	diffuse_light += hvec3(diffuse_light_interp.rgb);
-	direct_specular_light += hvec3(specular_light_interp.rgb) * f0;
+		diffuse_light += hvec3(diffuse_light_interp.rgb);
+		direct_specular_light += hvec3(specular_light_interp.rgb) * f0;
 #endif
 
-	uint directional_lights_count = sc_directional_lights(scene_data.directional_light_count);
+		uint directional_lights_count = sc_directional_lights(scene_data.directional_light_count);
 #ifdef GL_EXT_control_flow_attributes
-	[[dont_unroll]]
+		[[dont_unroll]]
 #endif
-	for (uint i = 0; i < directional_lights_count; i++) {
-		if (!bool(directional_lights.data[i].mask & instances.data[draw_call.instance_index].layer_mask)) {
-			continue;
-		}
-		half shadow = half(1.0);
-#if !defined(SHADOWS_DISABLED) && !(defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED))
-		if (directional_lights.data[i].shadow_opacity > 0.001) {
-#ifdef SINGLE_LAYER_WATER
-			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_view_n, scene_data.taa_frame_count);
-#else
-			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, vec3(geo_normal), scene_data.taa_frame_count);
-#endif
-			shadow = mix(half(1.0), half(s_pssm), half(directional_lights.data[i].shadow_opacity));
-		}
-#endif
-		float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
-		vec3 sun_color = directional_lights.data[i].color * directional_lights.data[i].energy;
-		if (i == 0u && scene_data.air.cloud_shadow_params.x > 0.5) {
-			sun_color *= sample_unified_cloud_transmittance(ange_inv_view_point(vertex), ange_inv_view_dir(directional_lights.data[i].direction));
-		}
-#ifndef SINGLE_LAYER_WATER
-		// Bit 4 distinguishes the opaque custom-forward list from translucency.
-		if (ange_fwd_feature(FWD_WATER_RECEIVER) && i == 0u && shadow > half(0.01) && ange_unified.water_caustic_params.x > 0.0 && (draw_call.uv_offset_or_receiver_slot & 16u) != 0u) {
-			float wy_fwd = water_receiver_surface_y_above(world_pos_fwd);
-			if (wy_fwd > -1e4 && wy_fwd - world_pos_fwd.y > 0.08) {
-				sun_color *= water_receiver_sun(world_pos_fwd, wy_fwd, ange_inv_view_dir(directional_lights.data[i].direction));
+		for (uint i = 0; i < directional_lights_count; i++) {
+			if (!bool(directional_lights.data[i].mask & instances.data[draw_call.instance_index].layer_mask)) {
+				continue;
 			}
-		}
+			half shadow = half(1.0);
+#if !defined(SHADOWS_DISABLED) && !(defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED))
+			if (directional_lights.data[i].shadow_opacity > 0.001) {
+#ifdef SINGLE_LAYER_WATER
+				float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_view_n, scene_data.taa_frame_count);
+#else
+				float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, vec3(geo_normal), scene_data.taa_frame_count);
 #endif
-		light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
-				hvec3(scene_rec709_to_working(sun_color, scene_data.flags)),
-				true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
-				screen_uv, hvec3(1.0),
+				shadow = mix(half(1.0), half(s_pssm), half(directional_lights.data[i].shadow_opacity));
+			}
+#endif
+			float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
+			vec3 sun_color = directional_lights.data[i].color * directional_lights.data[i].energy;
+			if (i == 0u && scene_data.air.cloud_shadow_params.x > 0.5) {
+				sun_color *= sample_unified_cloud_transmittance(ange_inv_view_point(vertex), ange_inv_view_dir(directional_lights.data[i].direction));
+			}
+#ifndef SINGLE_LAYER_WATER
+			// Bit 4 distinguishes the opaque custom-forward list from translucency.
+			if (ange_fwd_feature(FWD_WATER_RECEIVER) && i == 0u && shadow > half(0.01) && ange_unified.water_caustic_params.x > 0.0 && (draw_call.uv_offset_or_receiver_slot & 16u) != 0u) {
+				float wy_fwd = water_receiver_surface_y_above(world_pos_fwd);
+				if (wy_fwd > -1e4 && wy_fwd - world_pos_fwd.y > 0.08) {
+					sun_color *= water_receiver_sun(world_pos_fwd, wy_fwd, ange_inv_view_dir(directional_lights.data[i].direction));
+				}
+			}
+#endif
+			light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
+					hvec3(scene_rec709_to_working(sun_color, scene_data.flags)),
+					true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
+					screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
-				backlight,
+					backlight,
 #endif
 #ifdef LIGHT_TRANSMITTANCE_USED
-				transmittance_color,
-				transmittance_depth,
-				transmittance_boost,
-				half(0.0),
+					transmittance_color,
+					transmittance_depth,
+					transmittance_boost,
+					half(0.0),
 #endif
 #ifdef LIGHT_RIM_USED
-				rim, rim_tint,
+					rim, rim_tint,
 #endif
 #ifdef LIGHT_CLEARCOAT_USED
-				clearcoat, clearcoat_roughness, geo_normal,
+					clearcoat, clearcoat_roughness, geo_normal,
 #endif
 #ifdef LIGHT_ANISOTROPY_USED
-				binormal, tangent, anisotropy,
+					binormal, tangent, anisotropy,
 #endif
-				diffuse_light,
-				direct_specular_light);
-	}
+					diffuse_light,
+					direct_specular_light);
+		}
 
 #ifndef USE_VERTEX_LIGHTING
 #ifdef SINGLE_LAYER_WATER
-	uint omni_count = sc_omni_lights(8u), spot_count = sc_spot_lights(8u), area_count = sc_area_lights(8u);
-	// A bounded draw between overlapping lit surfaces can reuse their pipeline.
-	if ((omni_count | spot_count | area_count) != 0u && (draw_call.uv_offset_or_receiver_slot & 32u) == 0u) {
-		uint water_grid = draw_call.uv_offset_or_receiver_slot & 4u;
-		uint zbin_light_count = ange_unified.capsule_and_zbin_counts.w;
-		uvec2 tiles = max(ange_unified.capsule_and_zbin_counts.yz, uvec2(1u));
-		uvec2 tile = min(uvec2(gl_FragCoord.xy * ange_unified.zbin_depth_params.z), tiles - 1u);
-		uint tile_base = 192u + 4u * (tile.y * tiles.x + tile.x);
-		bool tile_empty = (water_grid != 0u) && (zbin_light_count == 0u || (zbin_light_count <= 32u && zbin_grid.data[tile_base] == 0u));
-		if (!tile_empty) {
-			int slice = clamp(int(floor(log2(max(-vertex.z, 0.001)) * ange_unified.zbin_depth_params.x + ange_unified.zbin_depth_params.y)), 0, 63);
-			uvec2 slots = uvec2(128u, 0u);
-			if (water_grid != 0u && zbin_light_count != 0u) {
-				uint packed_slots = zbin_grid.data[128u + uint(slice)];
-				slots = uvec2(packed_slots & 0xffffu, min(127u, packed_slots >> 16u));
-			}
-			uint word = slots.x >> 5u;
-			uint mask = 0u;
-			uint legacy_index = 0u;
-			while (true) {
-				uint light_index, type;
-				if (water_grid != 0u) {
-					while (mask == 0u && word <= (slots.y >> 5u)) {
-						mask = zbin_grid.data[tile_base + word];
-						if (word == (slots.x >> 5u)) {
-							mask &= ~0u << (slots.x & 31u);
-						}
-						if (word == (slots.y >> 5u)) {
-							mask &= ~0u >> (31u - (slots.y & 31u));
-						}
-						++word;
-					}
-					if (mask == 0u) {
-						break;
-					}
-					uint slot = ((word - 1u) << 5u) + uint(findLSB(mask));
-					mask &= mask - 1u;
-					uint packed = zbin_grid.data[slot];
-					type = packed >> 30u;
-					light_index = packed & 0x3fffffffu;
-					uint layers = instances.data[draw_call.instance_index].layer_mask;
-					if (omni_count != 0u && type == 0u && ((omni_lights.data[light_index].mask & layers) == 0u || omni_lights.data[light_index].inv_radius <= 0.0)) {
-						continue;
-					}
-					if (spot_count != 0u && type == 1u && ((spot_lights.data[light_index].mask & layers) == 0u || spot_lights.data[light_index].inv_radius <= 0.0)) {
-						continue;
-					}
-					if (area_count != 0u && type == 2u && (area_lights.data[light_index].mask & layers) == 0u) {
-						continue;
-					}
-				} else {
-					uint index = legacy_index++;
-					if (index >= omni_count + spot_count + area_count) {
-						break;
-					}
-					type = index < omni_count ? 0u : index < omni_count + spot_count ? 1u
-																					 : 2u;
-					index -= type == 0u ? 0u : type == 1u ? omni_count
-														  : omni_count + spot_count;
-					uvec2 indices = type == 0u ? instances.data[draw_call.instance_index].omni_lights : type == 1u ? instances.data[draw_call.instance_index].spot_lights
-																												   : instances.data[draw_call.instance_index].area_lights;
-					light_index = (indices[index >> 2u] >> ((index & 3u) * 8u)) & 255u;
-					if (light_index == 255u) {
-						continue;
-					}
-					if ((type == 0u && omni_lights.data[light_index].inv_radius <= 0.0) || (type == 1u && spot_lights.data[light_index].inv_radius <= 0.0)) {
-						continue;
-					}
+		uint omni_count = sc_omni_lights(8u), spot_count = sc_spot_lights(8u), area_count = sc_area_lights(8u);
+		// A bounded draw between overlapping lit surfaces can reuse their pipeline.
+		if ((omni_count | spot_count | area_count) != 0u && (draw_call.uv_offset_or_receiver_slot & 32u) == 0u) {
+			uint water_grid = draw_call.uv_offset_or_receiver_slot & 4u;
+			uint zbin_light_count = ange_unified.capsule_and_zbin_counts.w;
+			uvec2 tiles = max(ange_unified.capsule_and_zbin_counts.yz, uvec2(1u));
+			uvec2 tile = min(uvec2(gl_FragCoord.xy * ange_unified.zbin_depth_params.z), tiles - 1u);
+			uint tile_base = 192u + 4u * (tile.y * tiles.x + tile.x);
+			bool tile_empty = (water_grid != 0u) && (zbin_light_count == 0u || (zbin_light_count <= 32u && zbin_grid.data[tile_base] == 0u));
+			if (!tile_empty) {
+				int slice = clamp(int(floor(log2(max(-vertex.z, 0.001)) * ange_unified.zbin_depth_params.x + ange_unified.zbin_depth_params.y)), 0, 63);
+				uvec2 slots = uvec2(128u, 0u);
+				if (water_grid != 0u && zbin_light_count != 0u) {
+					uint packed_slots = zbin_grid.data[128u + uint(slice)];
+					slots = uvec2(packed_slots & 0xffffu, min(127u, packed_slots >> 16u));
 				}
-				if (omni_count != 0u && type == 0u) {
+				uint word = slots.x >> 5u;
+				uint mask = 0u;
+				uint legacy_index = 0u;
+				while (true) {
+					uint light_index, type;
+					if (water_grid != 0u) {
+						while (mask == 0u && word <= (slots.y >> 5u)) {
+							mask = zbin_grid.data[tile_base + word];
+							if (word == (slots.x >> 5u)) {
+								mask &= ~0u << (slots.x & 31u);
+							}
+							if (word == (slots.y >> 5u)) {
+								mask &= ~0u >> (31u - (slots.y & 31u));
+							}
+							++word;
+						}
+						if (mask == 0u) {
+							break;
+						}
+						uint slot = ((word - 1u) << 5u) + uint(findLSB(mask));
+						mask &= mask - 1u;
+						uint packed = zbin_grid.data[slot];
+						type = packed >> 30u;
+						light_index = packed & 0x3fffffffu;
+						uint layers = instances.data[draw_call.instance_index].layer_mask;
+						if (omni_count != 0u && type == 0u && ((omni_lights.data[light_index].mask & layers) == 0u || omni_lights.data[light_index].inv_radius <= 0.0)) {
+							continue;
+						}
+						if (spot_count != 0u && type == 1u && ((spot_lights.data[light_index].mask & layers) == 0u || spot_lights.data[light_index].inv_radius <= 0.0)) {
+							continue;
+						}
+						if (area_count != 0u && type == 2u && (area_lights.data[light_index].mask & layers) == 0u) {
+							continue;
+						}
+					} else {
+						uint index = legacy_index++;
+						if (index >= omni_count + spot_count + area_count) {
+							break;
+						}
+						type = index < omni_count ? 0u : index < omni_count + spot_count ? 1u
+																						 : 2u;
+						index -= type == 0u ? 0u : type == 1u ? omni_count
+															  : omni_count + spot_count;
+						uvec2 indices = type == 0u ? instances.data[draw_call.instance_index].omni_lights : type == 1u ? instances.data[draw_call.instance_index].spot_lights
+																													   : instances.data[draw_call.instance_index].area_lights;
+						light_index = (indices[index >> 2u] >> ((index & 3u) * 8u)) & 255u;
+						if (light_index == 255u) {
+							continue;
+						}
+						if ((type == 0u && omni_lights.data[light_index].inv_radius <= 0.0) || (type == 1u && spot_lights.data[light_index].inv_radius <= 0.0)) {
+							continue;
+						}
+					}
+					if (omni_count != 0u && type == 0u) {
 #else
-	uint omni_light_count = sc_omni_lights(8);
-	uvec2 omni_indices = instances.data[draw_call.instance_index].omni_lights;
+		uint omni_light_count = sc_omni_lights(8);
+		uvec2 omni_indices = instances.data[draw_call.instance_index].omni_lights;
 #ifdef GL_EXT_control_flow_attributes
-	[[dont_unroll]]
+		[[dont_unroll]]
 #endif
-	for (uint i = 0; i < omni_light_count; i++) {
-		uint light_index = (i > 3) ? ((omni_indices.y >> ((i - 4) * 8)) & 0xFF) : ((omni_indices.x >> (i * 8)) & 0xFF);
-		if (light_index == 0xFF) {
-			break;
-		}
-		float omni_inv_radius = omni_lights.data[light_index].inv_radius;
-		if (omni_inv_radius < 0.0) {
-			break;
-		}
-		if (omni_inv_radius == 0.0) {
-			continue;
-		}
+		for (uint i = 0; i < omni_light_count; i++) {
+			uint light_index = (i > 3) ? ((omni_indices.y >> ((i - 4) * 8)) & 0xFF) : ((omni_indices.x >> (i * 8)) & 0xFF);
+			if (light_index == 0xFF) {
+				break;
+			}
+			float omni_inv_radius = omni_lights.data[light_index].inv_radius;
+			if (omni_inv_radius < 0.0) {
+				break;
+			}
+			if (omni_inv_radius == 0.0) {
+				continue;
+			}
 #endif
-					light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
+						light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
-							backlight,
+								backlight,
 #endif
 #ifdef LIGHT_TRANSMITTANCE_USED
-							transmittance_color,
-							transmittance_depth,
-							transmittance_boost,
+								transmittance_color,
+								transmittance_depth,
+								transmittance_boost,
 #endif
 #ifdef LIGHT_RIM_USED
-							rim, rim_tint,
+								rim, rim_tint,
 #endif
 #ifdef LIGHT_CLEARCOAT_USED
-							clearcoat, clearcoat_roughness, geo_normal,
+								clearcoat, clearcoat_roughness, geo_normal,
 #endif
 #ifdef LIGHT_ANISOTROPY_USED
-							binormal, tangent, anisotropy,
+								binormal, tangent, anisotropy,
 #endif
-							diffuse_light, direct_specular_light);
-				}
+								diffuse_light, direct_specular_light);
+					}
 
 #ifdef SINGLE_LAYER_WATER
-				else if (spot_count != 0u && type == 1u) {
+					else if (spot_count != 0u && type == 1u) {
 #else
-	uint spot_light_count = sc_spot_lights(8);
-	uvec2 spot_indices = instances.data[draw_call.instance_index].spot_lights;
+		uint spot_light_count = sc_spot_lights(8);
+		uvec2 spot_indices = instances.data[draw_call.instance_index].spot_lights;
 #ifdef GL_EXT_control_flow_attributes
-	[[dont_unroll]]
+		[[dont_unroll]]
 #endif
-	for (uint i = 0; i < spot_light_count; i++) {
-		uint light_index = (i > 3) ? ((spot_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_indices.x >> (i * 8)) & 0xFF);
-		if (light_index == 0xFF) {
-			break;
-		}
-		float spot_inv_radius = spot_lights.data[light_index].inv_radius;
-		if (spot_inv_radius < 0.0) {
-			break;
-		}
-		if (spot_inv_radius == 0.0) {
-			continue;
-		}
+		for (uint i = 0; i < spot_light_count; i++) {
+			uint light_index = (i > 3) ? ((spot_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_indices.x >> (i * 8)) & 0xFF);
+			if (light_index == 0xFF) {
+				break;
+			}
+			float spot_inv_radius = spot_lights.data[light_index].inv_radius;
+			if (spot_inv_radius < 0.0) {
+				break;
+			}
+			if (spot_inv_radius == 0.0) {
+				continue;
+			}
 #endif
-					light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
+						light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
-							backlight,
+								backlight,
 #endif
 #ifdef LIGHT_TRANSMITTANCE_USED
-							transmittance_color,
-							transmittance_depth,
-							transmittance_boost,
+								transmittance_color,
+								transmittance_depth,
+								transmittance_boost,
 #endif
 #ifdef LIGHT_RIM_USED
-							rim, rim_tint,
+								rim, rim_tint,
 #endif
 #ifdef LIGHT_CLEARCOAT_USED
-							clearcoat, clearcoat_roughness, geo_normal,
+								clearcoat, clearcoat_roughness, geo_normal,
 #endif
 #ifdef LIGHT_ANISOTROPY_USED
-							binormal, tangent, anisotropy,
+								binormal, tangent, anisotropy,
 #endif
-							diffuse_light, direct_specular_light);
-				}
+								diffuse_light, direct_specular_light);
+					}
 
 #ifdef SINGLE_LAYER_WATER
-				else if (area_count != 0u && type == 2u) {
+					else if (area_count != 0u && type == 2u) {
 #else
-	uint area_light_count = sc_area_lights(8);
-	uvec2 area_indices = instances.data[draw_call.instance_index].area_lights;
+		uint area_light_count = sc_area_lights(8);
+		uvec2 area_indices = instances.data[draw_call.instance_index].area_lights;
 #ifdef GL_EXT_control_flow_attributes
-	[[dont_unroll]]
+		[[dont_unroll]]
 #endif
-	for (uint i = 0; i < area_light_count; i++) {
-		uint light_index = (i > 3) ? ((area_indices.y >> ((i - 4) * 8)) & 0xFF) : ((area_indices.x >> (i * 8)) & 0xFF);
-		if (light_index == 0xFF) {
-			break;
-		}
+		for (uint i = 0; i < area_light_count; i++) {
+			uint light_index = (i > 3) ? ((area_indices.y >> ((i - 4) * 8)) & 0xFF) : ((area_indices.x >> (i * 8)) & 0xFF);
+			if (light_index == 0xFF) {
+				break;
+			}
 #endif
-					light_process_area(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
+						light_process_area(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
-							backlight,
+								backlight,
 #endif
 #ifdef LIGHT_TRANSMITTANCE_USED
-							transmittance_color,
-							transmittance_depth,
-							transmittance_boost,
+								transmittance_color,
+								transmittance_depth,
+								transmittance_boost,
 #endif
 #ifdef LIGHT_RIM_USED
-							rim, rim_tint,
+								rim, rim_tint,
 #endif
 #ifdef LIGHT_CLEARCOAT_USED
-							clearcoat, clearcoat_roughness, geo_normal,
+								clearcoat, clearcoat_roughness, geo_normal,
 #endif
 #ifdef LIGHT_ANISOTROPY_USED
-							binormal, tangent, anisotropy,
+								binormal, tangent, anisotropy,
 #endif
-							diffuse_light, direct_specular_light);
-				}
+								diffuse_light, direct_specular_light);
+					}
 #ifdef SINGLE_LAYER_WATER
+				}
 			}
 		}
-	}
 #endif
 #endif
 #if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)

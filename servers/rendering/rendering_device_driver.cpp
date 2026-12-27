@@ -186,6 +186,34 @@ bool RenderingDeviceDriver::command_wave_status_gather(
 	return false;
 }
 
+bool RenderingDeviceDriver::command_wave_status_gather_batch(
+		CommandBufferID p_cmd_buffer,
+		VectorView<WaveStatusGatherBatchItem> p_items,
+		VectorView<WaveStatusGatherDesc> p_all_gathers) {
+	for (uint32_t i = 0; i < p_items.size(); ++i) {
+		const WaveStatusGatherBatchItem &item = p_items[i];
+		const WaveStatusGatherDesc *desc_ptr = (item.desc_count > 0u && item.desc_offset <= p_all_gathers.size() && item.desc_count <= p_all_gathers.size() - item.desc_offset)
+				? (p_all_gathers.ptr() + item.desc_offset)
+				: nullptr;
+		const uint32_t desc_cnt = desc_ptr != nullptr ? item.desc_count : 0u;
+		const bool took = command_wave_status_gather(
+				p_cmd_buffer,
+				item.dst_status_buffer,
+				item.dst_slot_byte_offset,
+				item.wave_exec_seq,
+				item.fault_count,
+				item.gate_count,
+				item.count_count,
+				VectorView<WaveStatusGatherDesc>(desc_ptr, desc_cnt),
+				item.completion_callback,
+				item.completion_userdata);
+		if (!took && item.completion_callback != nullptr) {
+			item.completion_callback(item.completion_userdata, item.wave_exec_seq, false, false);
+		}
+	}
+	return true;
+}
+
 RenderingDeviceDriver::FencePollResult RenderingDeviceDriver::fence_poll(FenceID p_fence, uint64_t p_expected_submission_serial) {
 	return FencePollResult();
 }

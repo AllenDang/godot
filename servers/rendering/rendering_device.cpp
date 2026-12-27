@@ -1933,6 +1933,200 @@ Error RenderingDevice::buffer_update_retained_material_ubo(RID p_buffer, uint32_
 	return _buffer_update(buffer, p_buffer, p_offset, p_size, p_data, nullptr, nullptr, true);
 }
 
+Error RenderingDevice::buffer_update_batch_fast_refresh(VectorView<FastRefreshUploadCopy> p_copies) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	if (p_copies.size() == 0) {
+		return OK;
+	}
+	ERR_FAIL_COND_V_MSG(draw_list.active, ERR_INVALID_PARAMETER,
+			"Updating buffers is forbidden during creation of a draw list.");
+	ERR_FAIL_COND_V_MSG(compute_list.active, ERR_INVALID_PARAMETER,
+			"Updating buffers is forbidden during creation of a compute list.");
+	ERR_FAIL_COND_V_MSG(raytracing_list.active, ERR_INVALID_PARAMETER,
+			"Updating buffers is forbidden during creation of a raytracing list.");
+
+	const Error rec_error = (!qualification_recording && !production_recording_request) ? _ensure_recording_ready() : _recording_error();
+	if (rec_error != OK) {
+		return rec_error;
+	}
+
+#ifdef TESTS_ENABLED
+	if (unlikely(test_buffer_update_fault_count > 0)) {
+		for (uint32_t i = 0; i < p_copies.size(); ++i) {
+			const FastRefreshUploadCopy &c = p_copies[i];
+			if (c.byte_size == 0) {
+				continue;
+			}
+			const Error err = buffer_update(c.dst_buffer, c.dst_offset, c.byte_size, c.src_data);
+			if (err != OK) {
+				return err;
+			}
+		}
+		return OK;
+	}
+#endif
+
+	const bool any_retiring = (native_immutable_retiring_count_atomic.load(std::memory_order_acquire) != 0u);
+	const bool any_held = (native_immutable_hold_count_atomic.load(std::memory_order_acquire) != 0u);
+	if (unlikely(any_retiring || any_held)) {
+		MutexLock lock(_thread_safe_);
+		for (uint32_t i = 0; i < p_copies.size(); ++i) {
+			const FastRefreshUploadCopy &c = p_copies[i];
+			if (c.byte_size == 0) {
+				continue;
+			}
+			bool *retiring = nullptr;
+			const uint32_t *holds = _native_immutable_counter(c.dst_buffer, &retiring);
+			if (holds) {
+				if (*retiring) {
+					return ERR_BUSY;
+				}
+				if (*holds && !_production_output_fast_refresh_buffer_permitted(c.dst_buffer)) {
+					return ERR_BUSY;
+				}
+			}
+		}
+	}
+
+	struct ResolvedUpload {
+		Buffer *buffer = nullptr;
+		RID rid;
+		uint32_t dst_offset = 0;
+		uint32_t byte_size = 0;
+		uint32_t packed_src_offset = 0;
+		const uint8_t *src_data = nullptr;
+	};
+	thread_local LocalVector<ResolvedUpload> tls_resolved;
+	tls_resolved.clear();
+	tls_resolved.reserve(p_copies.size());
+
+	uint64_t total_packed_bytes_u64 = 0;
+	uint64_t total_raw_bytes_u64 = 0;
+	bool need_fallback = qualification_recording || (production_recording_request != nullptr);
+	for (uint32_t i = 0; i < p_copies.size(); ++i) {
+		const FastRefreshUploadCopy &c = p_copies[i];
+		if (c.byte_size == 0) {
+			continue;
+		}
+		if (!c.src_data || c.dst_buffer.is_null()) {
+			return ERR_INVALID_PARAMETER;
+		}
+		Buffer *buffer = _get_buffer_from_owner(c.dst_buffer);
+		if (!buffer || !buffer->driver_id) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (uint64_t(c.dst_offset) + uint64_t(c.byte_size) > buffer->size) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (buffer->qualification_return) {
+			const bool fast_ok = production_output_fast_refresh.active && !buffer->qualification_return->use_closed.load(std::memory_order_acquire);
+			if (!fast_ok && !_production_resource_permitted(c.dst_buffer)) {
+				return ERR_UNAUTHORIZED;
+			}
+		}
+		const Error dep_err = _check_transfer_worker_buffer(buffer);
+		if (dep_err != OK) {
+			return dep_err;
+		}
+		if (buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+			need_fallback = true;
+		}
+		const uint32_t packed_off = uint32_t(total_packed_bytes_u64);
+		total_packed_bytes_u64 += (uint64_t(c.byte_size) + 3ull) & ~3ull;
+		total_raw_bytes_u64 += uint64_t(c.byte_size);
+		if (total_packed_bytes_u64 > upload_staging_buffers.block_size) {
+			need_fallback = true;
+		}
+		tls_resolved.push_back({ buffer, c.dst_buffer, c.dst_offset, c.byte_size, packed_off, c.src_data });
+	}
+
+	if (tls_resolved.is_empty()) {
+		return OK;
+	}
+
+	if (unlikely(need_fallback)) {
+		for (uint32_t i = 0; i < tls_resolved.size(); ++i) {
+			const ResolvedUpload &r = tls_resolved[i];
+			const Error fb_err = _buffer_update(r.buffer, r.rid, r.dst_offset, r.byte_size, r.src_data);
+			if (fb_err != OK) {
+				return fb_err;
+			}
+		}
+		return OK;
+	}
+
+	const uint32_t total_packed_bytes = uint32_t(total_packed_bytes_u64);
+	uint32_t alloc_offset = 0;
+	uint32_t alloc_size = 0;
+	StagingRequiredAction required_action = STAGING_REQUIRED_ACTION_NONE;
+	const Error alloc_err = _staging_buffer_allocate(upload_staging_buffers, total_packed_bytes, 32, alloc_offset, alloc_size, required_action, false);
+	if (unlikely(alloc_err != OK || alloc_size < total_packed_bytes)) {
+		for (uint32_t i = 0; i < tls_resolved.size(); ++i) {
+			const ResolvedUpload &r = tls_resolved[i];
+			const Error fb_err = _buffer_update(r.buffer, r.rid, r.dst_offset, r.byte_size, r.src_data);
+			if (fb_err != OK) {
+				return fb_err;
+			}
+		}
+		return OK;
+	}
+
+	const Error staging_error = _staging_buffer_execute_required_action(upload_staging_buffers, required_action);
+	if (staging_error != OK) {
+		return staging_error;
+	}
+
+	bool any_became_mutable = false;
+	for (uint32_t i = 0; i < tls_resolved.size(); ++i) {
+		if (_buffer_make_mutable(tls_resolved[i].buffer, tls_resolved[i].rid)) {
+			any_became_mutable = true;
+		}
+	}
+	if (any_became_mutable) {
+		draw_graph.add_synchronization();
+	}
+
+	StagingBufferBlock &block = upload_staging_buffers.blocks.write[upload_staging_buffers.current];
+	uint8_t *dst_base = block.data_ptr + alloc_offset;
+	const RDD::BufferID src_driver_id = block.driver_id;
+
+	thread_local LocalVector<RDG::RecordedBufferBatchCopy> tls_batch_copies;
+	thread_local LocalVector<RDG::ResourceTracker *> tls_dst_trackers;
+	thread_local HashSet<RDG::ResourceTracker *> tls_dst_tracker_set;
+	tls_batch_copies.clear();
+	tls_dst_trackers.clear();
+	tls_dst_tracker_set.clear();
+	tls_batch_copies.reserve(tls_resolved.size());
+	tls_dst_trackers.reserve(tls_resolved.size());
+
+	for (uint32_t i = 0; i < tls_resolved.size(); ++i) {
+		const ResolvedUpload &r = tls_resolved[i];
+		memcpy(dst_base + r.packed_src_offset, r.src_data, r.byte_size);
+		RDG::RecordedBufferBatchCopy bc;
+		bc.source = src_driver_id;
+		bc.destination = r.buffer->driver_id;
+		bc.region.src_offset = uint64_t(alloc_offset) + uint64_t(r.packed_src_offset);
+		bc.region.dst_offset = uint64_t(r.dst_offset);
+		bc.region.size = uint64_t(r.byte_size);
+		tls_batch_copies.push_back(bc);
+		if (r.buffer->draw_tracker && !tls_dst_tracker_set.has(r.buffer->draw_tracker)) {
+			tls_dst_tracker_set.insert(r.buffer->draw_tracker);
+			tls_dst_trackers.push_back(r.buffer->draw_tracker);
+		}
+#if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
+		RenderCaptureTestHooks::observe_buffer_write(r.rid.get_id(), r.dst_offset, r.byte_size, true, uint64_t(get_instance_id()), r.buffer->driver_id.id, r.buffer->capture_test_allocation_serial);
+#endif
+	}
+
+	block.fill_amount = alloc_offset + total_packed_bytes;
+	draw_graph.add_buffer_update_batch(
+			VectorView<RDG::RecordedBufferBatchCopy>(tls_batch_copies.ptr(), tls_batch_copies.size()),
+			VectorView<RDG::ResourceTracker *>(tls_dst_trackers.ptr(), tls_dst_trackers.size()));
+	copy_bytes_count += total_raw_bytes_u64;
+	gpu_copy_count += tls_resolved.size();
+	return OK;
+}
+
 Error RenderingDevice::driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 	if (_recording_error() != OK) {
@@ -6476,9 +6670,11 @@ Error RenderingDevice::shader_prewarm_container_async(const Vector<uint8_t> &p_s
 				pipeline_cache_dirty_pipelines += prewarm_dirty;
 #ifdef ANDROID_ENABLED
 				_android_mark_pipeline_cache_dirty(this, frames_drawn);
-				pipeline_cache_ram_released = false;
 #else
 				should_update = (pipeline_cache_dirty_pipelines >= 16u);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
+				pipeline_cache_ram_released = false;
 #endif
 			}
 			if (should_update) {
@@ -7711,6 +7907,8 @@ RID RenderingDevice::_native_render_pipeline_create_internal(RID p_shader, Frame
 				pipeline_cache_dirty_pipelines += added_dirty;
 #ifdef ANDROID_ENABLED
 				_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 				pipeline_cache_ram_released = false;
 #endif
 			}
@@ -7849,6 +8047,8 @@ RID RenderingDevice::_qualification_pipeline_create(RID p_shader, const Vector<P
 				pipeline_cache_dirty_pipelines += added_dirty;
 #ifdef ANDROID_ENABLED
 				_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 				pipeline_cache_ram_released = false;
 #endif
 			}
@@ -8373,6 +8573,9 @@ Error RenderingDevice::screen_free(DisplayServerEnums::WindowID p_screen) {
 
 	const DisplayServerEnums::WindowID screen = it->key;
 	const RDD::SwapChainID swap_chain = it->value;
+	for (uint32_t fi = 0; fi < frames.size(); fi++) {
+		frames[fi].swap_chains_to_present.erase(swap_chain);
+	}
 	driver->swap_chain_free(swap_chain);
 	screen_framebuffers.erase(screen);
 	screen_swap_chains.erase(screen);
@@ -10962,6 +11165,540 @@ RDG::RecordHandle RenderingDevice::_compute_list_dispatch_recorded(ComputeListID
 	return recorded;
 }
 
+bool RenderingDevice::supports_particles_external_guard_fused_batch() const {
+	return driver != nullptr && driver->supports_particles_external_guard_fused_batch();
+}
+
+Error RenderingDevice::compute_list_dispatch_fast_refresh_batch(ComputeListID p_list, VectorView<FastRefreshDispatchItem> p_dispatches, uint32_t &r_emitted_dispatches) {
+	r_emitted_dispatches = 0;
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	if (_recording_error() != OK || p_list != ID_TYPE_COMPUTE_LIST || !compute_list.active) {
+		return ERR_BUSY;
+	}
+	if (qualification_recording || native_height_active_checked_range.is_valid()) {
+		return ERR_UNAVAILABLE;
+	}
+	if (p_dispatches.size() == 0) {
+		return OK;
+	}
+	if (!p_dispatches.ptr()) {
+		return ERR_INVALID_PARAMETER;
+	}
+
+	const bool any_retiring = (native_immutable_retiring_count_atomic.load(std::memory_order_acquire) != 0u);
+	const bool any_held = (native_immutable_hold_count_atomic.load(std::memory_order_acquire) != 0u);
+	const bool check_immutable_writes = (any_retiring || any_held);
+
+	struct ResolvedDispatch {
+		const ComputePipeline *pipeline = nullptr;
+		RID pipeline_rid;
+		UniformSet *sets[2] = {};
+		RID set_rids[2];
+		Buffer *indirect_buf = nullptr;
+		uint32_t pass_index = 0;
+		uint32_t indirect_byte_offset = 0;
+		uint32_t groups_x = 0;
+		uint32_t groups_y = 0;
+		uint32_t groups_z = 0;
+		uint32_t push_bytes = 0;
+		uint8_t push_data[16] = {};
+	};
+
+	thread_local LocalVector<ResolvedDispatch> tls_resolved;
+	tls_resolved.clear();
+	tls_resolved.reserve(p_dispatches.size());
+
+	// Phase A: Pre-validate and resolve every dispatch before mutating draw_graph.
+	RID track_pipe_rid;
+	uint32_t track_pass = 0;
+	bool has_track_pass = false;
+	UniformSet *track_sets[2] = {};
+	for (uint32_t i = 0; i < p_dispatches.size(); ++i) {
+		const FastRefreshDispatchItem &d = p_dispatches[i];
+		if ((d.set_mask & ~3u) != 0u || d.push_bytes > 16u || (d.push_bytes & 3u) != 0u) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (has_track_pass && d.pass_index != track_pass) {
+			track_pipe_rid = RID();
+			track_sets[0] = nullptr;
+			track_sets[1] = nullptr;
+		}
+		track_pass = d.pass_index;
+		has_track_pass = true;
+
+		const ComputePipeline *pipe = compute_pipeline_owner.get_or_null(d.pipeline);
+		if (!pipe || !pipe->driver_id || !pipe->shader_driver_id) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (pipe->qualification_return) {
+			if (pipe->qualification_return->use_closed.load(std::memory_order_acquire)) {
+				return ERR_UNAUTHORIZED;
+			}
+			if (!production_output_fast_refresh.active && !_production_resource_permitted(d.pipeline)) {
+				return ERR_UNAUTHORIZED;
+			}
+		}
+		if (d.push_bytes != pipe->push_constant_size) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (d.pipeline != track_pipe_rid) {
+			track_pipe_rid = d.pipeline;
+			track_sets[0] = nullptr;
+			track_sets[1] = nullptr;
+		}
+
+		ResolvedDispatch rd_item;
+		rd_item.pipeline = pipe;
+		rd_item.pipeline_rid = d.pipeline;
+		rd_item.pass_index = d.pass_index;
+		rd_item.indirect_byte_offset = d.indirect_byte_offset;
+		rd_item.groups_x = d.groups_x;
+		rd_item.groups_y = d.groups_y;
+		rd_item.groups_z = d.groups_z;
+		rd_item.push_bytes = d.push_bytes;
+		if (d.push_bytes > 0) {
+			memcpy(rd_item.push_data, d.push_data, d.push_bytes);
+		}
+
+		for (uint32_t s = 0; s < 2; ++s) {
+			if ((d.set_mask & (1u << s)) == 0u) {
+				continue;
+			}
+			if (s >= uint32_t(pipe->set_formats.size()) || pipe->set_formats[s] == 0u) {
+				return ERR_INVALID_PARAMETER;
+			}
+			UniformSet *us = uniform_set_owner.get_or_null(d.uniform_sets[s]);
+			if (!us || !us->driver_id || us->format != pipe->set_formats[s]) {
+				return ERR_INVALID_PARAMETER;
+			}
+			if (unlikely(check_immutable_writes && _native_immutable_uniform_set_writes(*us))) {
+				return ERR_BUSY;
+			}
+			if (us->qualification_return || !us->qualification_dependencies.is_empty()) {
+				bool closed = us->qualification_return && us->qualification_return->use_closed.load(std::memory_order_acquire);
+				if (!closed) {
+					for (auto *cell : us->qualification_dependencies) {
+						if (!cell || cell->use_closed.load(std::memory_order_acquire)) {
+							closed = true;
+							break;
+						}
+					}
+				}
+				if (closed || (!production_output_fast_refresh.active && !_production_resource_permitted(d.uniform_sets[s]))) {
+					return ERR_UNAUTHORIZED;
+				}
+			}
+			rd_item.sets[s] = us;
+			rd_item.set_rids[s] = d.uniform_sets[s];
+			track_sets[s] = us;
+		}
+
+		for (uint32_t s = 0; s < uint32_t(pipe->set_formats.size()); ++s) {
+			if (pipe->set_formats[s] == 0u) {
+				continue;
+			}
+			if (s >= 2u || !track_sets[s] || track_sets[s]->format != pipe->set_formats[s]) {
+				return ERR_INVALID_PARAMETER;
+			}
+		}
+
+		if (d.indirect_args.is_valid()) {
+			Buffer *ind_buf = storage_buffer_owner.get_or_null(d.indirect_args);
+			if (!ind_buf || !ind_buf->driver_id || !ind_buf->draw_tracker ||
+					ind_buf->transfer_worker_index >= 0 || ind_buf->native_immutable_retire_requested ||
+					!ind_buf->usage.has_flag(RDD::BUFFER_USAGE_INDIRECT_BIT) ||
+					(d.indirect_byte_offset & 3u) != 0u ||
+					uint64_t(d.indirect_byte_offset) + 12ull > ind_buf->size) {
+				return ERR_INVALID_PARAMETER;
+			}
+			if (ind_buf->qualification_return) {
+				if (ind_buf->qualification_return->use_closed.load(std::memory_order_acquire)) {
+					return ERR_UNAUTHORIZED;
+				}
+				if (!production_output_fast_refresh.active && !_production_resource_permitted(d.indirect_args)) {
+					return ERR_UNAUTHORIZED;
+				}
+			}
+			rd_item.indirect_buf = ind_buf;
+		}
+
+		tls_resolved.push_back(rd_item);
+	}
+
+	// Phase B: Emit all RDG instructions tightly inside the active compute list.
+	compute_list_barrier_pipeline_pending = false;
+	compute_list_barrier_pc_pending = false;
+
+	// Reset high-level compute_list.state binding cache via RAII whenever any draw_graph
+	// instruction is emitted in Phase B, so both normal completion and mid-batch early
+	// returns never leave stale CPU binding state for subsequent compute_list_bind_* calls.
+	struct ComputeListStateResetGuard {
+		ComputeList *list = nullptr;
+		bool dirty = false;
+		~ComputeListStateResetGuard() {
+			if (!dirty || !list) {
+				return;
+			}
+			list->state.pipeline = RID();
+			list->state.pipeline_shader = RID();
+			list->state.pipeline_shader_driver_id = RDD::ShaderID();
+			list->state.bound_sets_mask = 0;
+			list->state.push_constant_size = 0;
+			for (uint32_t s = 0; s < list->state.set_count; ++s) {
+				list->state.sets[s].bound = false;
+			}
+#ifdef DEBUG_ENABLED
+			list->validation.pipeline_active = false;
+			list->validation.pipeline_push_constant_supplied = false;
+#endif
+		}
+	} state_reset_guard{ &compute_list, false };
+
+	RID bound_pipe_rid;
+	RID bound_set_rids[2];
+	uint32_t bound_push_bytes = 0;
+	uint8_t bound_push_data[16] = {};
+	bool bound_push_valid = false;
+	uint32_t current_pass = 0;
+	bool has_emitted = false;
+
+	for (uint32_t i = 0; i < tls_resolved.size(); ++i) {
+		const ResolvedDispatch &r = tls_resolved[i];
+
+		if (has_emitted && r.pass_index != current_pass) {
+			bool next_pass_has_indirect = false;
+			for (uint32_t m = i; m < tls_resolved.size() && tls_resolved[m].pass_index == r.pass_index; ++m) {
+				if (tls_resolved[m].indirect_buf != nullptr) {
+					next_pass_has_indirect = true;
+					break;
+				}
+			}
+			if (next_pass_has_indirect) {
+				draw_graph.add_compute_list_memory_barrier();
+			} else {
+				draw_graph.add_compute_list_memory_barrier_compute_only();
+			}
+			state_reset_guard.dirty = true;
+			// Reset tracking across pass boundaries so the first dispatch of the next pass
+			// always re-emits pipeline, uniform sets, and push constants (safe across CB splits).
+			bound_pipe_rid = RID();
+			bound_set_rids[0] = RID();
+			bound_set_rids[1] = RID();
+			bound_push_valid = false;
+		}
+		current_pass = r.pass_index;
+
+		if (r.pipeline_rid != bound_pipe_rid) {
+			draw_graph.add_compute_list_bind_pipeline(r.pipeline->driver_id);
+			state_reset_guard.dirty = true;
+			bound_pipe_rid = r.pipeline_rid;
+			bound_set_rids[0] = RID();
+			bound_set_rids[1] = RID();
+			bound_push_valid = false;
+		}
+
+		bool bind_s[2] = { false, false };
+		for (uint32_t s = 0; s < 2; ++s) {
+			if (r.sets[s] != nullptr) {
+				UniformSet *us = r.sets[s];
+				if (us->qualification_return && us->production_output_dependencies.is_empty()) {
+					_track_native_disposal_uniform_set_use(r.set_rids[s]);
+				}
+				if (r.set_rids[s] != bound_set_rids[s]) {
+					bind_s[s] = true;
+					bound_set_rids[s] = r.set_rids[s];
+				}
+				if (us->last_compute_list_usage_epoch != compute_list_usage_epoch) {
+					if (unlikely(!us->pending_clear_textures.is_empty())) {
+						const Error admit_err = _uniform_set_admit_clear_transfers(us);
+						if (admit_err != OK) {
+							return admit_err;
+						}
+					}
+					if (unlikely(!us->shared_textures_to_update.is_empty())) {
+						_uniform_set_update_shared(us);
+					}
+					if (unlikely(!us->pending_clear_textures.is_empty())) {
+						const Error dep_err = _uniform_set_update_clears(us);
+						if (dep_err != OK) {
+							return dep_err;
+						}
+					}
+					us->last_compute_list_usage_epoch = compute_list_usage_epoch;
+					draw_graph.add_compute_list_usages(us->draw_trackers, us->draw_trackers_usage);
+				}
+				if (unlikely(!driver_honors_pipeline_barriers)) {
+					draw_graph.add_compute_list_uniform_set_prepare_for_use(r.pipeline->shader_driver_id, us->driver_id, s);
+				}
+			}
+		}
+
+		if (bind_s[0] && bind_s[1] && descriptor_set_batching) {
+			RDD::UniformSetID ids[2] = { r.sets[0]->driver_id, r.sets[1]->driver_id };
+			const bool has_dyn = r.sets[0]->has_dynamic_buffers || r.sets[1]->has_dynamic_buffers;
+			draw_graph.add_compute_list_bind_uniform_sets(r.pipeline->shader_driver_id, VectorView<RDD::UniformSetID>(ids, 2), 0, 2, has_dyn);
+		} else {
+			if (bind_s[0]) {
+				draw_graph.add_compute_list_bind_uniform_set(r.pipeline->shader_driver_id, r.sets[0]->driver_id, 0, r.sets[0]->has_dynamic_buffers);
+			}
+			if (bind_s[1]) {
+				draw_graph.add_compute_list_bind_uniform_set(r.pipeline->shader_driver_id, r.sets[1]->driver_id, 1, r.sets[1]->has_dynamic_buffers);
+			}
+		}
+
+		if (r.push_bytes > 0u) {
+			if (!bound_push_valid || r.push_bytes != bound_push_bytes || memcmp(bound_push_data, r.push_data, r.push_bytes) != 0) {
+				draw_graph.add_compute_list_set_push_constant(r.pipeline->shader_driver_id, r.push_data, r.push_bytes);
+				memcpy(bound_push_data, r.push_data, r.push_bytes);
+				bound_push_bytes = r.push_bytes;
+				bound_push_valid = true;
+			}
+		}
+
+		if (r.indirect_buf != nullptr) {
+			draw_graph.add_compute_list_dispatch_indirect(r.indirect_buf->driver_id, r.indirect_byte_offset);
+			draw_graph.add_compute_list_usage(r.indirect_buf->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ);
+		} else {
+			draw_graph.add_compute_list_dispatch(r.groups_x, r.groups_y, r.groups_z);
+		}
+
+#ifdef TESTS_ENABLED
+		test_compute_dispatch_count++;
+#endif
+#if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
+		if (RenderCaptureTestHooks::write_census_active()) {
+			const auto kind = r.indirect_buf != nullptr ? RenderCaptureTestHooks::COMPUTE_INDIRECT : RenderCaptureTestHooks::COMPUTE;
+			for (uint32_t s = 0; s < 2; ++s) {
+				if (bound_set_rids[s].is_valid()) {
+					_capture_test_record_writable_set(bound_set_rids[s], kind);
+				}
+			}
+		}
+#endif
+		compute_list.state.dispatch_count++;
+		r_emitted_dispatches++;
+		has_emitted = true;
+		state_reset_guard.dirty = true;
+	}
+
+	return OK;
+}
+
+bool RenderingDevice::compute_list_dispatch_particles_external_guard_fused_batch(ComputeListID p_list, VectorView<ParticlesExternalGuardFusedBatchItem> p_items) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	if (_recording_error() != OK || p_list != ID_TYPE_COMPUTE_LIST || !compute_list.active) {
+		return false;
+	}
+	if (qualification_recording || native_height_active_checked_range.is_valid()) {
+		return false;
+	}
+#if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
+	if (RenderCaptureTestHooks::write_census_active()) {
+		return false;
+	}
+#endif
+	if (!supports_particles_external_guard_fused_batch() || p_items.size() == 0u || p_items.size() > 4096u || !p_items.ptr()) {
+		return false;
+	}
+	const uint32_t item_count = p_items.size();
+	const uint32_t groups_x = (item_count + 63u) / 64u;
+	if (groups_x > driver->limit_get(LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X)) {
+		return false;
+	}
+
+	static constexpr uint32_t PROOF_HEADER_BYTES = 240u;
+	static constexpr uint32_t INSTANCE_SURFACE_PROOF_BYTES = 144u;
+	static constexpr uint32_t INDEXED144_SURFACE_PROOF_BYTES = 80u;
+	static constexpr uint32_t ALLOWED_FLAGS_MASK =
+			RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144 |
+			RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 |
+			RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY |
+			RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED |
+			RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+
+	struct ResolvedTrackers {
+		Buffer *read_buf[7] = {};
+		Buffer *rw_buf[3] = {};
+		RID rw_rid[3];
+	};
+
+	static constexpr uint32_t INLINE_CAP = 128u;
+	RDD::ParticlesExternalGuardFusedDesc inline_descs[INLINE_CAP];
+	ResolvedTrackers inline_trackers[INLINE_CAP];
+	LocalVector<RDD::ParticlesExternalGuardFusedDesc> overflow_descs;
+	LocalVector<ResolvedTrackers> overflow_trackers;
+	RDD::ParticlesExternalGuardFusedDesc *descs = inline_descs;
+	ResolvedTrackers *trackers = inline_trackers;
+	if (item_count > INLINE_CAP) {
+		overflow_descs.resize(item_count);
+		overflow_trackers.resize(item_count);
+		descs = overflow_descs.ptr();
+		trackers = overflow_trackers.ptr();
+	}
+
+	auto resolve_buf = [&](RID p_rid, uint64_t p_align_mask, bool p_writable, Buffer *&r_buf, uint64_t &r_addr) -> bool {
+		if (p_rid.is_null()) {
+			return false;
+		}
+		Buffer *buf = _production_output_storage_buffer(p_rid);
+		if (!buf || !buf->driver_id || buf->native_immutable_retire_requested || buf->transfer_worker_index >= 0) {
+			return false;
+		}
+		if (!buf->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT) || buf->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+			return false;
+		}
+		if (p_writable) {
+			if (native_immutable_resource_is_retiring(p_rid) ||
+					(native_immutable_resource_is_held(p_rid) && !_production_output_fast_refresh_buffer_permitted(p_rid))) {
+				return false;
+			}
+		}
+		if (buf->qualification_return) {
+			const bool qual_closed = buf->qualification_return->use_closed.load(std::memory_order_acquire) ||
+					buf->qualification_return->enqueued || buf->qualification_return->free_event;
+			if (qual_closed) {
+				return false;
+			}
+			if (!production_output_fast_refresh.active && !_production_resource_permitted(p_rid)) {
+				return false;
+			}
+		}
+		const uint64_t addr = driver->buffer_get_device_address(buf->driver_id);
+		if (addr == 0ull || (addr & p_align_mask) != 0ull) {
+			return false;
+		}
+		r_buf = buf;
+		r_addr = addr;
+		return true;
+	};
+
+	bool any_host_visible_dst = false;
+	for (uint32_t i = 0; i < item_count; ++i) {
+		const ParticlesExternalGuardFusedBatchItem &in = p_items[i];
+		if ((in.flags & ~ALLOWED_FLAGS_MASK) != 0u) {
+			return false;
+		}
+		Buffer *output_meta_buf = nullptr;
+		Buffer *source_count_buf = nullptr;
+		Buffer *gate_buf[4] = {};
+		Buffer *proof_buf = nullptr;
+		Buffer *scratch_buf = nullptr;
+		Buffer *status_buf = nullptr;
+		Buffer *commands_buf = nullptr;
+
+		RDD::ParticlesExternalGuardFusedDesc &desc = descs[i];
+		desc = {};
+		if (!resolve_buf(in.output_meta, 3ull, false, output_meta_buf, desc.output_meta_addr) ||
+				!resolve_buf(in.source_count, 3ull, false, source_count_buf, desc.source_count_addr) ||
+				!resolve_buf(in.source_gates[0], 3ull, false, gate_buf[0], desc.source_gate_addrs[0]) ||
+				!resolve_buf(in.source_gates[1], 3ull, false, gate_buf[1], desc.source_gate_addrs[1]) ||
+				!resolve_buf(in.source_gates[2], 3ull, false, gate_buf[2], desc.source_gate_addrs[2]) ||
+				!resolve_buf(in.source_gates[3], 3ull, false, gate_buf[3], desc.source_gate_addrs[3]) ||
+				!resolve_buf(in.proof, 15ull, false, proof_buf, desc.proof_addr) ||
+				!resolve_buf(in.scratch, 3ull, true, scratch_buf, desc.scratch_addr) ||
+				!resolve_buf(in.status, 3ull, true, status_buf, desc.status_addr) ||
+				!resolve_buf(in.commands, 3ull, true, commands_buf, desc.commands_addr)) {
+			return false;
+		}
+		if (proof_buf->size < PROOF_HEADER_BYTES) {
+			return false;
+		}
+		const bool is_indexed144 = (in.flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144) != 0u;
+		const uint32_t surface_stride = is_indexed144 ? INDEXED144_SURFACE_PROOF_BYTES : INSTANCE_SURFACE_PROOF_BYTES;
+		desc.output_meta_words = output_meta_buf->size / 4u;
+		desc.source_count_words = source_count_buf->size / 4u;
+		for (uint32_t g = 0; g < 4u; ++g) {
+			desc.source_gate_words[g] = gate_buf[g]->size / 4u;
+		}
+		desc.proof_surfaces_len = (proof_buf->size - PROOF_HEADER_BYTES) / surface_stride;
+		desc.scratch_words = scratch_buf->size / 4u;
+		desc.status_words = status_buf->size / 4u;
+		desc.commands_words = commands_buf->size / 4u;
+		desc.capacity = in.capacity;
+		desc.sequence_low = in.sequence_low;
+		desc.sequence_high = in.sequence_high;
+		desc.surface_count = in.surface_count;
+		desc.flags = in.flags;
+		desc.reserved = 0u;
+
+		if (scratch_buf->alloc_type != RDD::MEMORY_ALLOCATION_TYPE_GPU ||
+				status_buf->alloc_type != RDD::MEMORY_ALLOCATION_TYPE_GPU ||
+				commands_buf->alloc_type != RDD::MEMORY_ALLOCATION_TYPE_GPU) {
+			any_host_visible_dst = true;
+		}
+
+		ResolvedTrackers &rt = trackers[i];
+		rt.read_buf[0] = output_meta_buf;
+		rt.read_buf[1] = source_count_buf;
+		rt.read_buf[2] = gate_buf[0];
+		rt.read_buf[3] = gate_buf[1];
+		rt.read_buf[4] = gate_buf[2];
+		rt.read_buf[5] = gate_buf[3];
+		rt.read_buf[6] = proof_buf;
+		rt.rw_buf[0] = scratch_buf;
+		rt.rw_buf[1] = status_buf;
+		rt.rw_buf[2] = commands_buf;
+		rt.rw_rid[0] = in.scratch;
+		rt.rw_rid[1] = in.status;
+		rt.rw_rid[2] = in.commands;
+	}
+
+	// All items validated; ensure writable buffers are mutable before recording usages.
+	bool any_became_mutable = false;
+	for (uint32_t i = 0; i < item_count; ++i) {
+		const ResolvedTrackers &rt = trackers[i];
+		for (uint32_t w = 0; w < 3u; ++w) {
+			if (_buffer_make_mutable(rt.rw_buf[w], rt.rw_rid[w])) {
+				any_became_mutable = true;
+			}
+		}
+	}
+	if (any_became_mutable) {
+		draw_graph.add_synchronization();
+	}
+
+	// Register resource usages and record single BDA compute dispatch.
+	for (uint32_t i = 0; i < item_count; ++i) {
+		const ResolvedTrackers &rt = trackers[i];
+		for (uint32_t r = 0; r < 7u; ++r) {
+			if (rt.read_buf[r]->draw_tracker != nullptr) {
+				draw_graph.add_compute_list_usage(rt.read_buf[r]->draw_tracker, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
+			}
+		}
+		for (uint32_t w = 0; w < 3u; ++w) {
+			if (rt.rw_buf[w]->draw_tracker != nullptr) {
+				draw_graph.add_compute_list_usage(rt.rw_buf[w]->draw_tracker, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+			}
+		}
+	}
+
+#ifdef TESTS_ENABLED
+	const RDG::RecordHandle recorded = draw_graph.add_compute_list_particles_external_guard_fused_batch(VectorView<RDD::ParticlesExternalGuardFusedDesc>(descs, item_count), any_host_visible_dst);
+	if (recorded.is_valid()) {
+		test_compute_dispatch_count++;
+	}
+#else
+	draw_graph.add_compute_list_particles_external_guard_fused_batch(VectorView<RDD::ParticlesExternalGuardFusedDesc>(descs, item_count), any_host_visible_dst);
+#endif
+
+	compute_list.state.pipeline = RID();
+	compute_list.state.pipeline_shader = RID();
+	compute_list.state.pipeline_shader_driver_id = RDD::ShaderID();
+	compute_list.state.bound_sets_mask = 0;
+	for (uint32_t i = 0; i < compute_list.state.set_count; ++i) {
+		compute_list.state.sets[i].bound = false;
+	}
+	compute_list_barrier_pipeline_pending = false;
+	compute_list_barrier_pc_pending = false;
+#ifdef DEBUG_ENABLED
+	compute_list.validation.pipeline_active = false;
+	compute_list.validation.pipeline_push_constant_supplied = false;
+#endif
+
+	compute_list.state.dispatch_count++;
+	return true;
+}
+
 void RenderingDevice::compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads) {
 	ERR_RENDER_THREAD_GUARD();
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
@@ -11221,7 +11958,11 @@ void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
 	compute_list_barrier_pc_pending = compute_list_barrier_state.push_constant_size > 0;
 }
 
-void RenderingDevice::_compute_list_add_intra_pass_barrier(ComputeListID p_list) {
+void RenderingDevice::compute_list_add_intra_pass_barrier(ComputeListID p_list, bool p_compute_only) {
+	_compute_list_add_intra_pass_barrier(p_list, p_compute_only);
+}
+
+void RenderingDevice::_compute_list_add_intra_pass_barrier(ComputeListID p_list, bool p_compute_only) {
 	ERR_RENDER_THREAD_GUARD();
 	if (native_height_active_checked_range.is_valid() && native_height_active_checked_range->reader_scope) {
 		if (native_height_active_checked_range->append_error == OK) {
@@ -11232,7 +11973,11 @@ void RenderingDevice::_compute_list_add_intra_pass_barrier(ComputeListID p_list)
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
-	draw_graph.add_compute_list_memory_barrier();
+	if (p_compute_only) {
+		draw_graph.add_compute_list_memory_barrier_compute_only();
+	} else {
+		draw_graph.add_compute_list_memory_barrier();
+	}
 }
 
 void RenderingDevice::compute_list_end() {
@@ -19181,6 +19926,8 @@ Error RenderingDevice::flush_pipeline_cache_async() {
 		pipeline_cache_dirty_pipelines.fetch_add(newly_dirty, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
 		_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 		pipeline_cache_ram_released = false;
 #endif
 	}
@@ -19201,7 +19948,7 @@ Error RenderingDevice::flush_pipeline_cache_async() {
 	}
 
 	const uint64_t dirty_count = pipeline_cache_dirty_pipelines.load(std::memory_order_acquire);
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	if (should_skip_post_release_pipeline_cache_save(
 				pipeline_cache_ever_released_ram.load(std::memory_order_acquire),
 				pipeline_cache_ram_released,
@@ -19251,6 +19998,8 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 		pipeline_cache_dirty_pipelines.fetch_add(newly_dirty, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
 		_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 		pipeline_cache_ram_released = false;
 #endif
 	}
@@ -19304,7 +20053,7 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 	}
 
 	const uint64_t current_dirty = pipeline_cache_dirty_pipelines.load(std::memory_order_acquire);
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	if (should_skip_post_release_pipeline_cache_save(
 				pipeline_cache_ever_released_ram.load(std::memory_order_acquire),
 				pipeline_cache_ram_released,
@@ -19515,7 +20264,7 @@ bool RenderingDevice::should_skip_post_release_pipeline_cache_overwrite(bool p_e
 }
 
 bool RenderingDevice::release_transition_memory(bool p_flush_pipeline_cache, bool p_release_pipeline_cache_ram, bool p_purge_compiler_heap, bool p_trim_cached_shader_ir) {
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	if (driver == nullptr) {
 		return false;
 	}
@@ -19530,7 +20279,9 @@ bool RenderingDevice::release_transition_memory(bool p_flush_pipeline_cache, boo
 			const uint64_t newly_dirty = driver->pipeline_cache_take_dirty_count();
 			if (newly_dirty > 0) {
 				pipeline_cache_dirty_pipelines.fetch_add(newly_dirty, std::memory_order_acq_rel);
+#ifdef ANDROID_ENABLED
 				_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
 				pipeline_cache_ram_released = false;
 			}
 			should_flush = (pipeline_cache_dirty_pipelines.load(std::memory_order_acquire) > 0);
@@ -19644,7 +20395,7 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	bool merged_with_disk = false;
 	bool replace_oversized_disk = false;
 	bool ever_released_ram = false;
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	ever_released_ram = self->pipeline_cache_ever_released_ram.load(std::memory_order_acquire);
 #endif
 
@@ -19703,8 +20454,7 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 		finish();
 		return;
 	}
-
-#ifdef ANDROID_ENABLED
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	// Safety fallback ONLY when disk read or vkMergePipelineCaches failed; never
 	// discard a legitimately merged cache blob.
 	if (ever_released_ram && !merged_with_disk && !replace_oversized_disk) {
@@ -20032,6 +20782,8 @@ void RenderingDevice::finalize() {
 	native_height_finalization_started = true;
 	const Error entity_return = _begin_production_finalization();
 	ERR_FAIL_COND_MSG(entity_return != OK, "RenderingDevice native finalization is blocked by an original production entity obligation.");
+
+	GDExtensionDeviceExit::Registry::get_singleton().production_waves_drain_pending_buffers_rt(*this);
 
 	if (!native_height_finalization_drained) {
 		if (!frames.is_empty()) {
@@ -20407,6 +21159,7 @@ void RenderingDevice::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("compute_list_dispatch", "compute_list", "x_groups", "y_groups", "z_groups"), &RenderingDevice::compute_list_dispatch);
 	ClassDB::bind_method(D_METHOD("compute_list_dispatch_indirect", "compute_list", "buffer", "offset"), &RenderingDevice::compute_list_dispatch_indirect);
 	ClassDB::bind_method(D_METHOD("compute_list_add_barrier", "compute_list"), &RenderingDevice::compute_list_add_barrier);
+	ClassDB::bind_method(D_METHOD("compute_list_add_intra_pass_barrier", "compute_list", "compute_only"), &RenderingDevice::compute_list_add_intra_pass_barrier, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("compute_list_end"), &RenderingDevice::compute_list_end);
 
 	ClassDB::bind_method(D_METHOD("raytracing_list_begin"), &RenderingDevice::raytracing_list_begin);
@@ -21741,17 +22494,11 @@ bool RenderingDevice::_production_output_fast_refresh_buffer_permitted(RID p_rid
 	if (physical.state != NativeDisposalWitness::State::LIVE) {
 		return false;
 	}
-	const uint32_t count = production_output_fast_refresh.count;
-	for (uint32_t i = 0; i < count; ++i) {
-		const ProductionOutputFastRefreshEntry &entry = production_output_fast_refresh.entry_at(i);
-		if (physical.production_request == entry.request &&
-				physical.production_request_serial == entry.request_serial &&
-				physical.production_pin_serial == entry.pin_serial &&
-				physical.production_group_serial == entry.owned_group) {
-			return true;
-		}
-	}
-	return false;
+	return production_output_fast_refresh.matches_permission(
+			physical.production_request,
+			physical.production_request_serial,
+			physical.production_pin_serial,
+			physical.production_group_serial);
 }
 
 // An existing request's exact reverse pins permit these mechanical resources

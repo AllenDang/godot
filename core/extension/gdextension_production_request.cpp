@@ -34,6 +34,7 @@
 #include "core/extension/gdextension_external_output_interface.h"
 #include "core/extension/gdextension_production_legacy_projection.h"
 #include "core/extension/gdextension_production_material_qualification.h"
+#include "core/extension/gdextension_production_wave.h"
 #include "core/io/native_drain_diagnostic.h"
 #include "core/os/os.h"
 #include "core/os/thread.h"
@@ -1588,15 +1589,17 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			}
 		}
 	};
-	auto free_interval = [&](uint32_t count, uint32_t total, uint32_t hwm, uint32_t free_cursor, bool top_down, auto &&get_range, uint32_t &offset, uint32_t &out_need_hwm) -> bool {
+	auto free_interval = [&](uint32_t count, uint32_t total, uint32_t hwm, uint32_t top_lwm, uint32_t free_cursor, bool top_down, auto &&get_range, uint32_t &offset, uint32_t &out_need_hwm, uint32_t &out_need_top_lwm) -> bool {
 		offset = 0;
 		out_need_hwm = hwm;
+		out_need_top_lwm = top_lwm;
 		if (!count) {
 			return true;
 		}
 		if (count > total) {
 			return false;
 		}
+		const uint32_t top_begin = top_lwm < total ? top_lwm : total;
 		if (top_down) {
 			offset = total - count;
 			for (;;) {
@@ -1622,11 +1625,18 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 					}
 				}
 				if (!moved) {
+					if (offset >= hwm) {
+						if (offset < top_begin) {
+							out_need_top_lwm = offset;
+						}
+					} else if (offset + count > hwm) {
+						out_need_hwm = (offset + count <= top_begin) ? (offset + count) : top_begin;
+					}
 					return true;
 				}
 			}
 		}
-		const uint32_t start_hint = (free_cursor <= total - count) ? free_cursor : 0u;
+		const uint32_t start_hint = (free_cursor <= total - count) ? MIN(free_cursor, hwm) : 0u;
 		for (int pass = 0; pass < 2; ++pass) {
 			offset = (pass == 0) ? start_hint : 0u;
 			const uint32_t limit = (pass == 0) ? (total - count) : (start_hint > 0u ? MIN(start_hint - 1u, total - count) : 0u);
@@ -1659,8 +1669,8 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 					}
 				}
 				if (!moved) {
-					if (offset + count > hwm) {
-						out_need_hwm = offset + count;
+					if (offset < top_begin && offset + count > hwm) {
+						out_need_hwm = (offset + count <= top_begin) ? (offset + count) : top_begin;
 					}
 					return true;
 				}
@@ -1704,12 +1714,12 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			need_readbacks_hwm, need_readbacks_top_lwm);
 	uint32_t graphs_offset = 0;
 	auto *gc = free_interval(
-					   c.graph_memberships, a.quote.capacity.graph_memberships, a.graphs_hwm, a.graphs_free_cursor, is_native_output,
+					   c.graph_memberships, a.quote.capacity.graph_memberships, a.graphs_hwm, a.graphs_top_lwm, a.graphs_free_cursor, is_native_output,
 					   [&](const ProductionRequest &q, uint64_t &start, uint64_t &len) {
 						   len = q.capacity.graph_memberships;
 						   start = (len && q.graphs && a.graphs) ? uint64_t(q.graphs - a.graphs) : 0u;
 					   },
-					   graphs_offset, need_graphs_hwm)
+					   graphs_offset, need_graphs_hwm, need_graphs_top_lwm)
 			? (c.graph_memberships ? &a.graphs[graphs_offset] : a.graphs)
 			: nullptr;
 	uint32_t natives_offset = 0;
@@ -1728,22 +1738,22 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	}
 	uint32_t commands_offset = 0;
 	auto *cc = free_interval(
-					   uint32_t(request_quote.graph_slots), uint32_t(a.quote.graph_slots), a.commands_hwm, a.commands_free_cursor, is_native_output,
+					   uint32_t(request_quote.graph_slots), uint32_t(a.quote.graph_slots), a.commands_hwm, a.commands_top_lwm, a.commands_free_cursor, is_native_output,
 					   [&](const ProductionRequest &q, uint64_t &start, uint64_t &len) {
 						   len = q.command_count;
 						   start = (len && q.commands && a.commands) ? uint64_t(q.commands - a.commands) : 0u;
 					   },
-					   commands_offset, need_commands_hwm)
+					   commands_offset, need_commands_hwm, need_commands_top_lwm)
 			? (request_quote.graph_slots ? &a.commands[commands_offset] : a.commands)
 			: nullptr;
 	uint32_t frames_offset = 0;
 	auto *fc = free_interval(
-					   uint32_t(request_quote.graph_frames), uint32_t(a.quote.graph_frames), a.frames_hwm, a.frames_free_cursor, is_native_output,
+					   uint32_t(request_quote.graph_frames), uint32_t(a.quote.graph_frames), a.frames_hwm, a.frames_top_lwm, a.frames_free_cursor, is_native_output,
 					   [&](const ProductionRequest &q, uint64_t &start, uint64_t &len) {
 						   len = q.frame_count;
 						   start = (len && q.frames && a.frames) ? uint64_t(q.frames - a.frames) : 0u;
 					   },
-					   frames_offset, need_frames_hwm)
+					   frames_offset, need_frames_hwm, need_frames_top_lwm)
 			? (request_quote.graph_frames ? &a.frames[frames_offset] : a.frames)
 			: nullptr;
 	if ((c.suboperations && !ac) || (c.resources && !rc) || (c.resource_uses && !uc) || (c.readbacks && !bc) || (c.graph_memberships && !gc) || (c.native_memberships && !nc) || (c.return_cells && !tc) || (request_quote.graph_slots && !cc) || (request_quote.graph_frames && !fc)) {
@@ -1844,14 +1854,30 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			top_lwm = new_top;
 		}
 	};
+	// Demand-paged pools (graphs, commands, frames) are trivially destructible and
+	// lazily initialized per touched cell under r->lazy_top_cells, so advance
+	// watermarks without faulting unused headroom pages into physical RAM.
+	auto extend_pool_lazy = [](auto *cells, uint32_t total, uint32_t &hwm, uint32_t &top_lwm, uint32_t need_hwm, uint32_t need_top_lwm) {
+		using T = std::remove_pointer_t<decltype(cells)>;
+		static_assert(std::is_trivially_destructible_v<T>);
+		(void)cells;
+		if (need_hwm > hwm) {
+			hwm = need_hwm;
+		}
+		const uint32_t old_top = top_lwm < total ? top_lwm : total;
+		const uint32_t new_top = need_top_lwm < total ? need_top_lwm : total;
+		if (new_top < old_top) {
+			top_lwm = new_top;
+		}
+	};
 	extend_pool(a.actions, a.quote.capacity.suboperations, a.actions_hwm, a.actions_top_lwm, need_actions_hwm, need_actions_top_lwm);
 	extend_pool(a.resources, a.quote.capacity.resources, a.resources_hwm, a.resources_top_lwm, need_resources_hwm, need_resources_top_lwm);
 	extend_pool(a.uses, a.quote.capacity.resource_uses, a.uses_hwm, a.uses_top_lwm, need_uses_hwm, need_uses_top_lwm);
 	extend_pool(a.readbacks, a.quote.capacity.readbacks, a.readbacks_hwm, a.readbacks_top_lwm, need_readbacks_hwm, need_readbacks_top_lwm);
-	extend_pool(a.graphs, a.quote.capacity.graph_memberships, a.graphs_hwm, a.graphs_top_lwm, need_graphs_hwm, need_graphs_top_lwm);
+	extend_pool_lazy(a.graphs, a.quote.capacity.graph_memberships, a.graphs_hwm, a.graphs_top_lwm, need_graphs_hwm, need_graphs_top_lwm);
 	extend_pool(a.returns, a.quote.capacity.return_cells, a.returns_hwm, a.returns_top_lwm, need_returns_hwm, need_returns_top_lwm);
-	extend_pool(a.commands, uint32_t(a.quote.graph_slots), a.commands_hwm, a.commands_top_lwm, need_commands_hwm, need_commands_top_lwm);
-	extend_pool(a.frames, uint32_t(a.quote.graph_frames), a.frames_hwm, a.frames_top_lwm, need_frames_hwm, need_frames_top_lwm);
+	extend_pool_lazy(a.commands, uint32_t(a.quote.graph_slots), a.commands_hwm, a.commands_top_lwm, need_commands_hwm, need_commands_top_lwm);
+	extend_pool_lazy(a.frames, uint32_t(a.quote.graph_frames), a.frames_hwm, a.frames_top_lwm, need_frames_hwm, need_frames_top_lwm);
 	auto advance_free_cursor = [](const auto *base, const auto *slice, uint32_t count, uint32_t &cursor) {
 		if (count && slice && base) {
 			const uint32_t start = uint32_t(slice - base);
@@ -1935,14 +1961,14 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			c.resource_uses ? uint32_t((uc - a.uses) + c.resource_uses) : 0u,
 			c.readbacks ? uint32_t(bc - a.readbacks) : UINT32_MAX,
 			c.readbacks ? uint32_t((bc - a.readbacks) + c.readbacks) : 0u,
-			(!is_native_output && c.graph_memberships) ? uint32_t(gc - a.graphs) : UINT32_MAX,
-			(!is_native_output && c.graph_memberships) ? uint32_t((gc - a.graphs) + c.graph_memberships) : 0u,
+			c.graph_memberships ? uint32_t(gc - a.graphs) : UINT32_MAX,
+			c.graph_memberships ? uint32_t((gc - a.graphs) + c.graph_memberships) : 0u,
 			c.return_cells ? uint32_t(tc - a.returns) : UINT32_MAX,
 			c.return_cells ? uint32_t((tc - a.returns) + c.return_cells) : 0u,
-			(!is_native_output && r->command_count) ? uint32_t(cc - a.commands) : UINT32_MAX,
-			(!is_native_output && r->command_count) ? uint32_t((cc - a.commands) + r->command_count) : 0u,
-			(!is_native_output && r->frame_count) ? uint32_t(fc - a.frames) : UINT32_MAX,
-			(!is_native_output && r->frame_count) ? uint32_t((fc - a.frames) + r->frame_count) : 0u,
+			r->command_count ? uint32_t(cc - a.commands) : UINT32_MAX,
+			r->command_count ? uint32_t((cc - a.commands) + r->command_count) : 0u,
+			r->frame_count ? uint32_t(fc - a.frames) : UINT32_MAX,
+			r->frame_count ? uint32_t((fc - a.frames) + r->frame_count) : 0u,
 			c.retained_payload_bytes ? payload : UINT64_MAX,
 			c.retained_payload_bytes ? (payload + c.retained_payload_bytes) : 0u,
 			c.readback_bytes ? (readback + c.readback_bytes) : 0u,
@@ -6666,20 +6692,26 @@ void ProductionAttachment::reclaim_pod_pages() {
 			return;
 		}
 		if (low_end >= high_begin) {
-			for (uint32_t i = 0; i < total; ++i) {
-				cells[i].~T();
+			if constexpr (!std::is_trivially_destructible_v<T>) {
+				for (uint32_t i = 0; i < total; ++i) {
+					cells[i].~T();
+				}
 			}
 			advised += reclaim_arena_pod_pages(cells, size_t(total) * sizeof(T));
 		} else {
 			if (low_end > 0) {
-				for (uint32_t i = 0; i < low_end; ++i) {
-					cells[i].~T();
+				if constexpr (!std::is_trivially_destructible_v<T>) {
+					for (uint32_t i = 0; i < low_end; ++i) {
+						cells[i].~T();
+					}
 				}
 				advised += reclaim_arena_pod_pages(cells, size_t(low_end) * sizeof(T));
 			}
 			if (high_begin < total) {
-				for (uint32_t i = high_begin; i < total; ++i) {
-					cells[i].~T();
+				if constexpr (!std::is_trivially_destructible_v<T>) {
+					for (uint32_t i = high_begin; i < total; ++i) {
+						cells[i].~T();
+					}
 				}
 				advised += reclaim_arena_pod_pages(cells + high_begin, size_t(total - high_begin) * sizeof(T));
 			}
@@ -6979,8 +7011,10 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 				uintptr_t aligned_start = 0;
 				size_t aligned_len = 0;
 				if (compute_aligned_pod_page_range(cells + new_end, size_t(cur_low_end - new_end) * sizeof(T), aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
-					for (uint32_t i = new_end; i < cur_low_end; ++i) {
-						cells[i].~T();
+					if constexpr (!std::is_trivially_destructible_v<T>) {
+						for (uint32_t i = new_end; i < cur_low_end; ++i) {
+							cells[i].~T();
+						}
 					}
 					advised += reclaim_arena_pod_pages(cells + new_end, size_t(cur_low_end - new_end) * sizeof(T));
 					hwm = new_end;
@@ -7001,8 +7035,10 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 				uintptr_t aligned_start = 0;
 				size_t aligned_len = 0;
 				if (compute_aligned_pod_page_range(cells + cur_high_begin, size_t(keep_begin - cur_high_begin) * sizeof(T), aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
-					for (uint32_t i = cur_high_begin; i < keep_begin; ++i) {
-						cells[i].~T();
+					if constexpr (!std::is_trivially_destructible_v<T>) {
+						for (uint32_t i = cur_high_begin; i < keep_begin; ++i) {
+							cells[i].~T();
+						}
 					}
 					advised += reclaim_arena_pod_pages(cells + cur_high_begin, size_t(keep_begin - cur_high_begin) * sizeof(T));
 					top_lwm = (keep_begin >= total) ? UINT32_MAX : keep_begin;
@@ -7238,6 +7274,17 @@ Error Registry::production_entity_return_locked(ProductionAttachment &attachment
 	return OK;
 }
 GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductionAttachmentRefV1 ref) {
+	ProductionWaveCloseDeferred deferred_wave_close;
+	struct WaveCloseFlushGuard {
+		Registry *registry = nullptr;
+		ProductionWaveCloseDeferred *deferred = nullptr;
+		~WaveCloseFlushGuard() {
+			if (registry && deferred && !deferred->is_empty()) {
+				registry->production_waves_flush_deferred_unlocked(*deferred);
+			}
+		}
+	} wave_close_flush_guard{ this, &deferred_wave_close };
+
 	Lock lock(*this);
 	ProductionAttachment *a = nullptr;
 	RenderingDevice *rd = nullptr;
@@ -7267,7 +7314,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 		}
 	}
 	a->closing = true;
-	production_waves_close_attachment_locked(*a, rd);
+	production_waves_close_attachment_locked(*a, deferred_wave_close);
 	scene_owner_close_locked(*a); // Only an accepted close revokes Scene admission.
 	for (uint32_t i : a->active_request_slots) {
 		auto &request = a->requests[i];
@@ -7376,18 +7423,25 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 	};
 	auto destroy_dual = [](auto *cells, uint32_t hwm, uint32_t top_lwm, uint64_t cap) {
 		using T = std::remove_pointer_t<decltype(cells)>;
-		if (!cells) {
-			return;
-		}
-		const uint32_t total = uint32_t(cap);
-		const uint32_t low_end = MIN(hwm, total);
-		const uint32_t high_begin = top_lwm < total ? top_lwm : total;
-		const uint32_t high_start = MAX(low_end, high_begin);
-		for (uint32_t i = 0; i < low_end; ++i) {
-			cells[i].~T();
-		}
-		for (uint32_t i = high_start; i < total; ++i) {
-			cells[i].~T();
+		if constexpr (!std::is_trivially_destructible_v<T>) {
+			if (!cells) {
+				return;
+			}
+			const uint32_t total = uint32_t(cap);
+			const uint32_t low_end = MIN(hwm, total);
+			const uint32_t high_begin = top_lwm < total ? top_lwm : total;
+			const uint32_t high_start = MAX(low_end, high_begin);
+			for (uint32_t i = 0; i < low_end; ++i) {
+				cells[i].~T();
+			}
+			for (uint32_t i = high_start; i < total; ++i) {
+				cells[i].~T();
+			}
+		} else {
+			(void)cells;
+			(void)hwm;
+			(void)top_lwm;
+			(void)cap;
 		}
 	};
 	CRASH_COND(a->material_qualifications_live != 0);

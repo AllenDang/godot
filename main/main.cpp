@@ -640,6 +640,148 @@ static PackedByteArray bake_metal_compute(const RenderingShaderContainerFormatMe
 #endif
 
 #if defined(VULKAN_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
+static void ange_strip_relaxed_precision_from_subgroup_builtins(Vector<uint8_t> &r_spv) {
+	if (r_spv.size() < 20 || (r_spv.size() % 4) != 0) {
+		return;
+	}
+	const uint32_t total = static_cast<uint32_t>(r_spv.size() / 4);
+	LocalVector<uint32_t> words;
+	words.resize(total);
+	memcpy(words.ptr(), r_spv.ptr(), static_cast<size_t>(total) * sizeof(uint32_t));
+	if (words[0] != 0x07230203u) {
+		return;
+	}
+	auto is_subgroup_builtin = [](uint32_t p_builtin) -> bool {
+		switch (p_builtin) {
+			case 36u: // SpvBuiltInSubgroupSize
+			case 37u: // SpvBuiltInSubgroupMaxSize
+			case 38u: // SpvBuiltInNumSubgroups
+			case 39u: // SpvBuiltInNumEnqueuedSubgroups
+			case 40u: // SpvBuiltInSubgroupId
+			case 41u: // SpvBuiltInSubgroupLocalInvocationId
+			case 4416u: // SpvBuiltInSubgroupEqMask
+			case 4417u: // SpvBuiltInSubgroupGeMask
+			case 4418u: // SpvBuiltInSubgroupGtMask
+			case 4419u: // SpvBuiltInSubgroupLeMask
+			case 4420u: // SpvBuiltInSubgroupLtMask
+				return true;
+			default:
+				return false;
+		}
+	};
+	auto is_subgroup_propagating_op = [](uint32_t p_op) -> bool {
+		switch (p_op) {
+			case 61u: // SpvOpLoad
+			case 81u: // SpvOpCompositeExtract
+			case 83u: // SpvOpCopyObject
+			case 113u: // SpvOpUConvert
+			case 114u: // SpvOpSConvert
+			case 124u: // SpvOpBitcast
+			case 128u: // SpvOpIAdd
+			case 130u: // SpvOpISub
+			case 132u: // SpvOpIMul
+			case 134u: // SpvOpUDiv
+			case 137u: // SpvOpUMod
+			case 169u: // SpvOpSelect
+			case 170u: // SpvOpIEqual
+			case 171u: // SpvOpINotEqual
+			case 172u: // SpvOpUGreaterThan
+			case 174u: // SpvOpUGreaterThanEqual
+			case 176u: // SpvOpULessThan
+			case 178u: // SpvOpULessThanEqual
+			case 194u: // SpvOpShiftRightLogical
+			case 196u: // SpvOpShiftLeftLogical
+			case 197u: // SpvOpBitwiseOr
+			case 198u: // SpvOpBitwiseXor
+			case 199u: // SpvOpBitwiseAnd
+			case 245u: // SpvOpPhi
+				return true;
+			default:
+				return false;
+		}
+	};
+
+	HashSet<uint32_t> subgroup_ids;
+	for (uint32_t cur = 5u; cur < total;) {
+		const uint32_t wc = words[cur] >> 16u;
+		const uint32_t op = words[cur] & 0xFFFFu;
+		if (wc == 0u || wc > total - cur) {
+			return;
+		}
+		if (op == 71u && wc >= 4u && words[cur + 2u] == 11u && is_subgroup_builtin(words[cur + 3u])) {
+			// OpDecorate <id> BuiltIn <Subgroup*>
+			subgroup_ids.insert(words[cur + 1u]);
+		} else if (op >= 333u && op <= 371u && wc >= 3u) {
+			// OpGroupNonUniform* result IDs must never carry RelaxedPrecision.
+			subgroup_ids.insert(words[cur + 2u]);
+		}
+		cur += wc;
+	}
+	if (subgroup_ids.is_empty()) {
+		return;
+	}
+
+	// Bounded fixed-point propagation through loads, phis, selects, and integer ops
+	// derived from subgroup built-ins or OpGroupNonUniform* results.
+	for (uint32_t pass = 0u; pass < 8u; ++pass) {
+		bool added = false;
+		for (uint32_t cur = 5u; cur < total;) {
+			const uint32_t wc = words[cur] >> 16u;
+			const uint32_t op = words[cur] & 0xFFFFu;
+			if (wc == 0u || wc > total - cur) {
+				return;
+			}
+			if (wc >= 4u && is_subgroup_propagating_op(op)) {
+				const uint32_t res_id = words[cur + 2u];
+				if (!subgroup_ids.has(res_id)) {
+					const uint32_t first_operand = 3u;
+					const uint32_t step = (op == 245u) ? 2u : 1u;
+					const uint32_t end_operand = (op == 61u || op == 81u) ? 4u : wc;
+					for (uint32_t k = first_operand; k < end_operand; k += step) {
+						if (subgroup_ids.has(words[cur + k])) {
+							subgroup_ids.insert(res_id);
+							added = true;
+							break;
+						}
+					}
+				}
+			}
+			cur += wc;
+		}
+		if (!added) {
+			break;
+		}
+	}
+
+	bool stripped = false;
+	LocalVector<uint32_t> out;
+	out.reserve(total);
+	for (uint32_t i = 0u; i < 5u; ++i) {
+		out.push_back(words[i]);
+	}
+	for (uint32_t cur = 5u; cur < total;) {
+		const uint32_t wc = words[cur] >> 16u;
+		const uint32_t op = words[cur] & 0xFFFFu;
+		if (wc == 0u || wc > total - cur) {
+			return;
+		}
+		if (op == 71u && wc == 3u && words[cur + 2u] == 0u && subgroup_ids.has(words[cur + 1u])) {
+			// Strip OpDecorate <id> RelaxedPrecision.
+			stripped = true;
+			cur += wc;
+			continue;
+		}
+		for (uint32_t i = 0u; i < wc; ++i) {
+			out.push_back(words[cur + i]);
+		}
+		cur += wc;
+	}
+	if (stripped) {
+		r_spv.resize(static_cast<int>(out.size() * sizeof(uint32_t)));
+		memcpy(r_spv.ptrw(), out.ptr(), static_cast<size_t>(out.size()) * sizeof(uint32_t));
+	}
+}
+
 static PackedByteArray bake_vulkan_compute(const RenderingShaderContainerFormatVulkan &p_format, const Vector<uint8_t> &p_spirv, const String &p_name, int64_t p_flags) {
 	Ref<RenderingShaderContainer> container = p_format.create_container();
 	Vector<RenderingDeviceCommons::ShaderStageSPIRVData> stages;
@@ -2944,6 +3086,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				const String base_tmp = (!job.spv_out_path.is_empty() ? job.spv_out_path : job.out_path) + ".opt";
 				ange_optimize_spirv_binary(spirv_opt_bin, base_tmp, spv, true);
 			}
+			ange_strip_relaxed_precision_from_subgroup_builtins(spv);
 			if (!job.spv_out_path.is_empty()) {
 				String spv_parent = job.spv_out_path.get_base_dir();
 				if (!spv_parent.is_empty()) {

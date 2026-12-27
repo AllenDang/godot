@@ -15,7 +15,7 @@ struct CameraWaterTransport {
 CameraWaterTransport camera_water_transport_ray_submerged(vec3 vertex, vec3 ray_dir, float ray_len, bool receive_air_fog, bool fully_submerged) {
 	vec2 uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
 	float time = ange_unified.water_ray_controls.y > .5 ? 0. : scene_data.time;
-	float d = wave_water_distance(ange_unified.waterline, uv, time, ange_unified.water_near_profile, ange_unified.water_profile_control.x);
+	float d = WAVE_WATER_DISTANCE(ange_unified.waterline, uv, time, ange_unified.water_near_profile, ange_unified.water_profile_control.x);
 	// Evaluate coverage before branching so fwidth(d) stays in uniform control flow,
 	// then skip transmission + duplicate height fog + shafts on completely dry pixels.
 	float coverage = fully_submerged ? 1.0 : camera_water_coverage(d);
@@ -130,6 +130,6 @@ vec3 camera_water_lens(vec3 lit) {
 	}
 	float time = ange_unified.water_ray_controls.y > .5 ? 0. : scene_data.time;
 	vec2 uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
-	float d = wave_water_distance(ange_unified.waterline, uv, time, ange_unified.water_near_profile, ange_unified.water_profile_control.x);
+	float d = WAVE_WATER_DISTANCE(ange_unified.waterline, uv, time, ange_unified.water_near_profile, ange_unified.water_profile_control.x);
 	return water_lens(lit, uv, d, fade);
 }

@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/object/worker_thread_pool.h"
+#include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
 #include "servers/rendering/rendering_device_commons.h"
 #include "servers/rendering/rendering_device_driver.h"
@@ -147,7 +148,8 @@ public:
 			TYPE_SET_PUSH_CONSTANT,
 			TYPE_UNIFORM_SET_PREPARE_FOR_USE,
 			TYPE_MEMORY_BARRIER,
-			TYPE_MEMORY_BARRIER_COMPUTE_ONLY
+			TYPE_MEMORY_BARRIER_COMPUTE_ONLY,
+			TYPE_PARTICLES_EXTERNAL_GUARD_FUSED_BATCH
 		};
 
 		Type type = TYPE_NONE;
@@ -203,6 +205,7 @@ public:
 			TYPE_CAPTURE_TIMESTAMP,
 			TYPE_DRIVER_CALLBACK,
 			TYPE_WAVE_STATUS_GATHER,
+			TYPE_WAVE_STATUS_GATHER_BATCH,
 			TYPE_MAX
 		};
 
@@ -418,6 +421,7 @@ public:
 		void emit_memory_barrier();
 		void emit_memory_barrier_compute_only();
 		void add_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
+		void add_usage_indexed(ResourceTracker *p_tracker, ResourceUsage p_usage, HashMap<ResourceTracker *, uint32_t> &r_tracker_index);
 	};
 
 	enum AttachmentOperation {
@@ -598,6 +602,29 @@ private:
 			return reinterpret_cast<const RDD::WaveStatusGatherDesc *>(&this[1]);
 		}
 	};
+
+	struct RecordedWaveStatusGatherBatchCommand : RecordedCommand {
+		uint32_t items_count = 0;
+		uint32_t gathers_count = 0;
+
+		_FORCE_INLINE_ RDD::WaveStatusGatherBatchItem *items() {
+			return reinterpret_cast<RDD::WaveStatusGatherBatchItem *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ const RDD::WaveStatusGatherBatchItem *items() const {
+			return reinterpret_cast<const RDD::WaveStatusGatherBatchItem *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ RDD::WaveStatusGatherDesc *gathers() {
+			return reinterpret_cast<RDD::WaveStatusGatherDesc *>(&items()[items_count]);
+		}
+
+		_FORCE_INLINE_ const RDD::WaveStatusGatherDesc *gathers() const {
+			return reinterpret_cast<const RDD::WaveStatusGatherDesc *>(&items()[items_count]);
+		}
+	};
+	static_assert(sizeof(RecordedWaveStatusGatherBatchCommand) % alignof(RDD::WaveStatusGatherBatchItem) == 0, "RecordedWaveStatusGatherBatchCommand must align items");
+	static_assert(sizeof(RDD::WaveStatusGatherBatchItem) % alignof(RDD::WaveStatusGatherDesc) == 0, "WaveStatusGatherBatchItem must align gathers");
 
 	struct RecordedRaytracingListCommand : RecordedCommand {
 		uint32_t instruction_data_size = 0;
@@ -1002,6 +1029,21 @@ private:
 		uint32_t set_index = 0;
 	};
 
+	struct ComputeListParticlesExternalGuardFusedBatchInstruction : ComputeListInstruction {
+		uint32_t desc_count = 0;
+		uint32_t any_host_visible_dst = 0;
+		uint32_t reserved = 0;
+
+		_FORCE_INLINE_ RDD::ParticlesExternalGuardFusedDesc *descs() {
+			return reinterpret_cast<RDD::ParticlesExternalGuardFusedDesc *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ const RDD::ParticlesExternalGuardFusedDesc *descs() const {
+			return reinterpret_cast<const RDD::ParticlesExternalGuardFusedDesc *>(&this[1]);
+		}
+	};
+	static_assert(sizeof(ComputeListParticlesExternalGuardFusedBatchInstruction) % alignof(RDD::ParticlesExternalGuardFusedDesc) == 0, "ComputeListParticlesExternalGuardFusedBatchInstruction must preserve descriptor alignment");
+
 	struct BarrierGroup {
 		BitField<RDD::PipelineStageBits> src_stages = {};
 		BitField<RDD::PipelineStageBits> dst_stages = {};
@@ -1096,6 +1138,7 @@ private:
 	bool driver_coalesce_compute_passes : 1;
 	bool driver_uses_level_fences : 1;
 	bool driver_compute_batch_transfers : 1;
+	bool driver_coalesce_compute_transfers : 1;
 	WorkaroundsState workarounds_state;
 	TightLocalVector<Frame> frames;
 	uint32_t frame = 0;
@@ -1137,6 +1180,18 @@ private:
 	RecordHandle _add_draw_list_begin(FramebufferCache *p_framebuffer_cache, RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<AttachmentOperation> p_attachment_stencil_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer);
 	void _run_secondary_command_buffer_task(const SecondaryCommandBuffer *p_secondary);
 	void _wait_for_secondary_command_buffer_tasks();
+	_FORCE_INLINE_ bool _is_compute_coalesceable_command(RecordedCommand::Type p_type) const {
+		if (p_type == RecordedCommand::TYPE_COMPUTE_LIST) {
+			return true;
+		}
+		if (driver_coalesce_compute_transfers) {
+			return p_type == RecordedCommand::TYPE_BUFFER_CLEAR_BATCH ||
+					p_type == RecordedCommand::TYPE_BUFFER_UPDATE_BATCH ||
+					p_type == RecordedCommand::TYPE_WAVE_STATUS_GATHER ||
+					p_type == RecordedCommand::TYPE_WAVE_STATUS_GATHER_BATCH;
+		}
+		return false;
+	}
 	bool _level_is_all_compute_lists(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count) const;
 	bool _level_has_draw_list(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count) const;
 	bool _can_coalesce_next_compute_level(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count) const;
@@ -1181,6 +1236,8 @@ public:
 	RecordHandle add_buffer_get_data_batch(VectorView<RecordedBufferBatchCopy> p_copies, VectorView<ResourceTracker *> p_unique_src_trackers);
 	RecordHandle add_buffer_update_batch(VectorView<RecordedBufferBatchCopy> p_copies, VectorView<ResourceTracker *> p_unique_dst_trackers);
 	RecordHandle add_wave_status_gather(RDD::BufferID p_dst_buffer, uint64_t p_dst_slot_byte_offset, uint64_t p_wave_exec_seq, uint32_t p_fault_count, uint32_t p_gate_count, uint32_t p_count_count, VectorView<RDD::WaveStatusGatherDesc> p_gathers, VectorView<ResourceTracker *> p_unique_src_trackers, RDD::WaveCompletionCallback p_completion_callback, void *p_completion_userdata);
+	RecordHandle add_wave_status_gather_batch(VectorView<RDD::WaveStatusGatherBatchItem> p_items, VectorView<RDD::WaveStatusGatherDesc> p_all_gathers, VectorView<ResourceTracker *> p_unique_src_trackers);
+	static bool is_write_usage(ResourceUsage p_usage) { return _is_write_usage(p_usage); }
 	void add_driver_callback(RDD::DriverCallback p_callback, void *p_userdata, VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages);
 	void add_raytracing_list_begin();
 	void add_raytracing_list_bind_pipeline(RDD::RaytracingPipelineID p_pipeline);
@@ -1198,9 +1255,11 @@ public:
 	void add_compute_list_bind_uniform_sets_static(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_set, uint32_t p_first_set_index, uint32_t p_set_count);
 	RecordHandle add_compute_list_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
 	RecordHandle add_compute_list_dispatch_indirect(RDD::BufferID p_buffer, uint32_t p_offset);
+	RecordHandle add_compute_list_particles_external_guard_fused_batch(VectorView<RDD::ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst);
 	void add_compute_list_set_push_constant(RDD::ShaderID p_shader, const void *p_data, uint32_t p_data_size);
 	void add_compute_list_uniform_set_prepare_for_use(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index);
 	void add_compute_list_memory_barrier();
+	void add_compute_list_memory_barrier_compute_only();
 	void add_compute_list_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
 	void add_compute_list_usages(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages);
 	RecordHandle add_compute_list_end();

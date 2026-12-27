@@ -36,6 +36,7 @@ TEST_FORCE_LINK(test_particles_external_guard)
 
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard_indexed144.h"
+#include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
 
 namespace TestParticlesExternalGuard {
 
@@ -100,6 +101,45 @@ TEST_CASE("[ParticlesExternalGuardIndexed144] Default state and fail-closed guar
 		CHECK_FALSE(guard.is_prepared());
 		CHECK(guard.release_pipelines_standalone_rd() == ERR_UNAVAILABLE);
 	}
+}
+
+TEST_CASE("[ExternalOutputOwner] Cross-capture replay survives monotonic fast-refresh view_epoch advance") {
+	using RendererRD::external_output_cross_capture_view_epoch_matches;
+	const RID vp_a = RID::from_uint64(101u);
+	const RID vp_b = RID::from_uint64(202u);
+
+	// Exact view_epoch match succeeds for both SEALED_RECORDED and ADOPTED regardless of fast_refresh.
+	CHECK(external_output_cross_capture_view_epoch_matches(
+			false, false, vp_a, vp_a, 1u, 1u, 7u, 1u, 7u, 1u));
+	CHECK(external_output_cross_capture_view_epoch_matches(
+			true, true, vp_a, vp_a, 1u, 1u, 7u, 1u, 7u, 1u));
+
+	// ADOPTED + fast_refresh_active survives monotonic forward epoch advance on the same viewport + view_id
+	// (e.g., runtime scaling_3d_scale / resize / MSAA / camera switch bumping presentation epoch 1 -> 2).
+	CHECK(external_output_cross_capture_view_epoch_matches(
+			true, true, vp_a, vp_a, 1u, 1u, 7u, 1u, 7u, 2u));
+	CHECK(external_output_cross_capture_view_epoch_matches(
+			true, true, vp_a, vp_a, 1u, 1u, 7u, 1u, 7u, 5u));
+
+	// Non-fast-refresh or non-ADOPTED slots must still require exact view_epoch equality.
+	CHECK_FALSE(external_output_cross_capture_view_epoch_matches(
+			false, true, vp_a, vp_a, 1u, 1u, 7u, 1u, 7u, 2u));
+	CHECK_FALSE(external_output_cross_capture_view_epoch_matches(
+			true, false, vp_a, vp_a, 1u, 1u, 7u, 1u, 7u, 2u));
+
+	// Different viewport, invalid viewport, different view_id, backward epoch, or corrupted slot token fail closed.
+	CHECK_FALSE(external_output_cross_capture_view_epoch_matches(
+			true, true, vp_a, vp_b, 1u, 1u, 7u, 1u, 7u, 2u));
+	CHECK_FALSE(external_output_cross_capture_view_epoch_matches(
+			true, true, RID(), RID(), 1u, 1u, 7u, 1u, 7u, 2u));
+	CHECK_FALSE(external_output_cross_capture_view_epoch_matches(
+			true, true, vp_a, vp_a, 1u, 1u, 7u, 1u, 8u, 2u));
+	CHECK_FALSE(external_output_cross_capture_view_epoch_matches(
+			true, true, vp_a, vp_a, 3u, 3u, 7u, 3u, 7u, 2u));
+	CHECK_FALSE(external_output_cross_capture_view_epoch_matches(
+			true, true, vp_a, vp_a, 2u, 1u, 7u, 1u, 7u, 2u));
+	CHECK_FALSE(external_output_cross_capture_view_epoch_matches(
+			true, true, vp_a, vp_a, 1u, 1u, 7u, 2u, 7u, 2u));
 }
 
 } // namespace TestParticlesExternalGuard

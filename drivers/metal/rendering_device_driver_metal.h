@@ -150,6 +150,10 @@ protected:
 	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 6;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 120;
 #endif
+	// Tight 4 GB iOS clean AOT warm boot (zero newly compiled pipelines): drop
+	// read-only MTLBinaryArchives promptly so they don't overlap scene capture.
+	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES_4GB_IOS_CLEAN = 4;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES_4GB_IOS_CLEAN = 30;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 512;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 64;
 	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 64ull * 1024ull * 1024ull;
@@ -219,6 +223,8 @@ protected:
 	PipelineCacheMode pipeline_cache_mode = PipelineCacheMode::RELEASE_AFTER_WARMUP;
 	Mutex archive_task_mutex;
 	LocalVector<WorkerThreadPool::TaskID> pending_archive_release_tasks;
+	Mutex frag_compressed_shaders_mutex;
+	HashSet<MDRenderShader *> frag_compressed_shaders;
 	// DEV: When true, attempting to create a pipeline will fail if it cannot use the archive.
 	bool archive_fail_on_miss = false;
 
@@ -357,6 +363,60 @@ protected:
 
 	static bool _unspecialized_compute_key(const Ref<RenderingShaderContainerMetal> &p_container, const SHA256Digest &p_library_key, ComputePipelineCacheKey &r_key);
 
+	struct ComputePipelineHeaderKey {
+		SHA256Digest source_hash;
+		uint32_t compressed_hash_lo = 0;
+		uint32_t compressed_hash_hi = 0;
+		uint32_t compressed_size = 0;
+		uint32_t decompressed_size = 0;
+		uint32_t compression_flags = 0;
+		uint32_t source_size = 0;
+		uint32_t library_size = 0;
+		uint32_t requested_flags = 0;
+		uint32_t msl_version = 0;
+		uint32_t compiled_platform = 0;
+		uint32_t compiled_gpu_family = 0;
+		uint32_t profile_min_os_version = 0;
+		uint32_t binary_os_min_version = 0;
+		uint32_t packed_bits = 0;
+		uint32_t argument_buffer_count = 0;
+		uint64_t dynamic_buffer_mask = 0;
+		uint32_t cached_hash = 0;
+
+		bool operator==(const ComputePipelineHeaderKey &p_rhs) const {
+			return cached_hash == p_rhs.cached_hash &&
+					compressed_hash_lo == p_rhs.compressed_hash_lo &&
+					compressed_hash_hi == p_rhs.compressed_hash_hi &&
+					compressed_size == p_rhs.compressed_size &&
+					decompressed_size == p_rhs.decompressed_size &&
+					compression_flags == p_rhs.compression_flags &&
+					source_size == p_rhs.source_size &&
+					library_size == p_rhs.library_size &&
+					requested_flags == p_rhs.requested_flags &&
+					msl_version == p_rhs.msl_version &&
+					compiled_platform == p_rhs.compiled_platform &&
+					compiled_gpu_family == p_rhs.compiled_gpu_family &&
+					profile_min_os_version == p_rhs.profile_min_os_version &&
+					binary_os_min_version == p_rhs.binary_os_min_version &&
+					packed_bits == p_rhs.packed_bits &&
+					argument_buffer_count == p_rhs.argument_buffer_count &&
+					dynamic_buffer_mask == p_rhs.dynamic_buffer_mask &&
+					memcmp(source_hash.data, p_rhs.source_hash.data, sizeof(source_hash.data)) == 0;
+		}
+	};
+
+	struct ComputePipelineHeaderKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const ComputePipelineHeaderKey &p_key) {
+			return p_key.cached_hash;
+		}
+	};
+
+	static bool _unspecialized_compute_header_key(const Ref<RenderingShaderContainerMetal> &p_container,
+			const RenderingShaderContainer::Shader &p_shader,
+			const RenderingShaderContainerMetal::StageData &p_stage_data,
+			bool p_effective_disable,
+			ComputePipelineHeaderKey &r_key);
+
 	struct ComputePipelineCacheKeyHasher {
 		static _FORCE_INLINE_ uint32_t hash(const ComputePipelineCacheKey &p_key) {
 			return p_key.cached_hash;
@@ -379,6 +439,7 @@ protected:
 	uint64_t compute_pso_cache_lru_clock = 0;
 	HashMap<RenderPipelineCacheKey, RenderPipelineCacheEntry, RenderPipelineCacheKeyHasher> render_pso_cache;
 	HashMap<ComputePipelineCacheKey, ComputePipelineCacheEntry, ComputePipelineCacheKeyHasher> compute_pso_cache;
+	HashMap<ComputePipelineHeaderKey, ComputePipelineCacheKey, ComputePipelineHeaderKeyHasher> compute_pso_header_index;
 	HashSet<RenderPipelineCacheKey, RenderPipelineCacheKeyHasher> failed_render_pso_keys;
 	HashSet<ComputePipelineCacheKey, ComputePipelineCacheKeyHasher> failed_compute_pso_keys;
 	HashMap<SHA256Digest, LocalVector<ComputePipelineCacheKey>> compute_pso_keys_by_library;
@@ -537,16 +598,27 @@ public:
 	void encode_imported_resources(MTL::RenderCommandEncoder *p_enc);
 	void encode_imported_resources(MTL::ComputeCommandEncoder *p_enc);
 	MTL::ComputePipelineState *get_scatter_copy_pipeline();
+	MTL::ComputePipelineState *get_scatter_clear_small_pipeline();
+	MTL::ComputePipelineState *get_scatter_clear_bulk_pipeline();
 	MTL::ComputePipelineState *get_status_gather_reduce_pipeline();
+	MTL::ComputePipelineState *get_status_gather_reduce_batch_pipeline();
 
 private:
-	Mutex scatter_copy_pipeline_mutex;
+	void _ensure_scatter_transfer_pipelines_initialized();
+	void _ensure_status_gather_reduce_pipelines_initialized();
+	Mutex scatter_transfer_pipelines_mutex;
 	NS::SharedPtr<MTL::ComputePipelineState> scatter_copy_pipeline;
+	NS::SharedPtr<MTL::ComputePipelineState> scatter_clear_small_pipeline;
+	NS::SharedPtr<MTL::ComputePipelineState> scatter_clear_bulk_pipeline;
 	std::atomic<MTL::ComputePipelineState *> scatter_copy_pipeline_raw{ nullptr };
-	std::atomic<bool> scatter_copy_pipeline_attempted{ false };
+	std::atomic<MTL::ComputePipelineState *> scatter_clear_small_pipeline_raw{ nullptr };
+	std::atomic<MTL::ComputePipelineState *> scatter_clear_bulk_pipeline_raw{ nullptr };
+	std::atomic<bool> scatter_transfer_pipelines_attempted{ false };
 	Mutex status_gather_reduce_pipeline_mutex;
 	NS::SharedPtr<MTL::ComputePipelineState> status_gather_reduce_pipeline;
+	NS::SharedPtr<MTL::ComputePipelineState> status_gather_reduce_batch_pipeline;
 	std::atomic<MTL::ComputePipelineState *> status_gather_reduce_pipeline_raw{ nullptr };
+	std::atomic<MTL::ComputePipelineState *> status_gather_reduce_batch_pipeline_raw{ nullptr };
 	std::atomic<bool> status_gather_reduce_pipeline_attempted{ false };
 
 protected:
@@ -839,8 +911,10 @@ public:
 
 public:
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override final;
+	virtual void command_clear_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears) override final;
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override final;
 	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) override final;
+	virtual bool supports_compute_batch_transfers() const override final;
 	virtual bool command_wave_status_gather(
 			CommandBufferID p_cmd_buffer,
 			BufferID p_dst_status_buffer,
@@ -852,6 +926,10 @@ public:
 			VectorView<WaveStatusGatherDesc> p_gathers,
 			WaveCompletionCallback p_completion_callback,
 			void *p_completion_userdata) override final;
+	virtual bool command_wave_status_gather_batch(
+			CommandBufferID p_cmd_buffer,
+			VectorView<WaveStatusGatherBatchItem> p_items,
+			VectorView<WaveStatusGatherDesc> p_all_gathers) override final;
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) override final;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) override final;
@@ -948,6 +1026,9 @@ public:
 	virtual void pipeline_cache_free() override final;
 	virtual size_t pipeline_cache_query_size() override final;
 	virtual Vector<uint8_t> pipeline_cache_serialize() override final;
+	virtual bool pipeline_cache_has_active_compiles() const override final;
+	virtual bool pipeline_cache_release_ram() override final;
+	virtual uint64_t shader_trim_cached_ir() override final;
 	virtual void pipeline_cache_wait_pending_tasks() override final;
 
 #pragma mark Rendering

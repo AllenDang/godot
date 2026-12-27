@@ -258,6 +258,8 @@ void MDCommandBuffer::_begin() {
 	_cancel_pending_wave_completions();
 	queue_order_wait_value = 0;
 	state_begin = true;
+	_fence_wait_current_level = false;
+	compute.barrier_since_last_compute_write = false;
 	binding_cache.clear();
 	_scratch.reset();
 	inline_render.reset();
@@ -358,6 +360,28 @@ void MDCommandBuffer::pipeline_barrier(BitField<RDD::PipelineStageBits> p_src_st
 		VectorView<RDD::BufferBarrier> p_buffer_barriers,
 		VectorView<RDD::TextureBarrier> p_texture_barriers,
 		VectorView<RDD::AccelerationStructureBarrier> p_acceleration_structure_barriers) {
+	if (type == MDCommandBufferStateType::Compute && compute.encoder) {
+		constexpr uint64_t kComputeOnlyStages =
+				uint64_t(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT) |
+				uint64_t(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT) |
+				uint64_t(RDD::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) |
+				uint64_t(RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+		const bool compute_only = p_texture_barriers.size() == 0 &&
+				p_acceleration_structure_barriers.size() == 0 &&
+				((uint64_t(int64_t(p_src_stages)) & ~kComputeOnlyStages) == 0) &&
+				((uint64_t(int64_t(p_dst_stages)) & ~kComputeOnlyStages) == 0);
+		if (compute_only) {
+			if (compute.wrote_texture_since_barrier) {
+				compute_memory_barrier();
+			} else {
+				_compute_emit_buffer_barrier_if_needed(compute.encoder.get());
+			}
+			return;
+		}
+		_end_compute_dispatch();
+		_fence_wait_current_level = true;
+		return;
+	}
 	// Nothing to do. Ordering between levels is carried by the level fences,
 	// which are driven by command_group_begin/command_group_end. The only live
 	// caller for Metal is the render graph's _group_barriers_for_render_commands;
@@ -508,7 +532,7 @@ void MDCommandBuffer::bind_pipeline(RDD::PipelineID p_pipeline) {
 			const bool both_arg_buffers = compute.pipeline != nullptr &&
 					compute.pipeline->shader->uses_argument_buffers &&
 					cp->shader->uses_argument_buffers;
-			if (compute.pipeline && compute.pipeline->shader != cp->shader) {
+			if (!compute.pipeline || compute.pipeline->shader != cp->shader) {
 				// Push constants belong to the previous shader; RD requires them to be supplied again.
 				compute.dirty.clear_flag(ComputeState::DIRTY_PUSH);
 				push_constant_binding = MetalPushConstantBinding();
@@ -691,6 +715,266 @@ void MDCommandBuffer::clear_buffer(RDD::BufferID p_buffer, uint64_t p_offset, ui
 	blit_enc->fillBuffer(buffer->buffer.get(), NS::Range(p_offset, p_size), 0);
 }
 
+void MDCommandBuffer::clear_buffer_batch(VectorView<RDD::BufferBatchClear> p_clears) {
+	const uint32_t count = p_clears.size();
+	if (count == 0u) {
+		return;
+	}
+	ERR_FAIL_COND(!p_clears.ptr());
+	const bool restore_compute = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
+
+	// Fast path on Metal 3 Barriers mode (Apple Silicon with GPU addresses & heap residency):
+	// Collapse hundreds/thousands of serial blit fillBuffer() calls into 1-2 coalesced uint4
+	// compute dispatches (small <= 1 KiB, bulk > 1 KiB) inside the active compute encoder.
+	if (device_driver->supports_compute_batch_transfers()) {
+		MTL::ComputePipelineState *small_pso = device_driver->get_scatter_clear_small_pipeline();
+		MTL::ComputePipelineState *bulk_pso = device_driver->get_scatter_clear_bulk_pipeline();
+		if (likely(small_pso != nullptr)) {
+			const bool can_use_bulk = (bulk_pso != nullptr && bulk_pso->maxTotalThreadsPerThreadgroup() >= 64u);
+
+			struct ScatterClearDesc {
+				uint64_t dst_addr;
+				uint32_t size_bytes;
+				uint32_t align16;
+			};
+			static_assert(sizeof(ScatterClearDesc) == 16, "ScatterClearDesc must match MSL struct size");
+
+			static constexpr uint64_t SMALL_CLEAR_MAX_BYTES = 1024ull;
+			static constexpr uint64_t SMALL_CLEAR_CHUNK_BYTES = 256ull;
+			static constexpr uint64_t BULK_CLEAR_CHUNK_BYTES = 4096ull;
+			static constexpr uint32_t MAX_SMALL_CLEAR_DESCS = 16384u; // 256 KiB scratch (<= MDRingBuffer::DEFAULT_BUFFER_SIZE)
+			static constexpr uint32_t MAX_BULK_CLEAR_DESCS = 16384u; // 256 KiB scratch, up to 64 MiB bulk clear per batch
+			static_assert(MAX_SMALL_CLEAR_DESCS * sizeof(ScatterClearDesc) <= MDRingBuffer::DEFAULT_BUFFER_SIZE,
+					"Small clear descriptor table must fit in a single MDRingBuffer segment");
+			static_assert(MAX_BULK_CLEAR_DESCS * sizeof(ScatterClearDesc) <= MDRingBuffer::DEFAULT_BUFFER_SIZE,
+					"Bulk clear descriptor table must fit in a single MDRingBuffer segment");
+
+			thread_local LocalVector<ScatterClearDesc> tls_small_descs;
+			thread_local LocalVector<ScatterClearDesc> tls_bulk_descs;
+			thread_local LocalVector<MTL::Buffer *> tls_non_heap_writes;
+			thread_local LocalVector<RDD::BufferBatchClear> tls_fallback;
+
+			tls_small_descs.clear();
+			tls_bulk_descs.clear();
+			tls_non_heap_writes.clear();
+			tls_fallback.clear();
+
+			MTL::Buffer *last_non_heap_write = nullptr;
+			auto record_non_heap_write = [&](MTL::Buffer *p_buf) {
+				if (unlikely(p_buf != last_non_heap_write)) {
+					bool seen = false;
+					for (uint32_t ni = 0; ni < tls_non_heap_writes.size(); ++ni) {
+						if (tls_non_heap_writes[ni] == p_buf) {
+							seen = true;
+							break;
+						}
+					}
+					if (!seen) {
+						tls_non_heap_writes.push_back(p_buf);
+					}
+					last_non_heap_write = p_buf;
+				}
+			};
+
+			for (uint32_t i = 0; i < count; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+				if (i + 4u < count) {
+					const RDD::BufferBatchClear &pf = p_clears[i + 4u];
+					if (likely(pf.buffer.id)) {
+						__builtin_prefetch((const void *)pf.buffer.id, 0, 1);
+					}
+				}
+#endif
+				const RDD::BufferBatchClear &c = p_clears[i];
+				if (unlikely(!c.buffer.id || c.size == 0u)) {
+					continue;
+				}
+				const RDM::BufferInfo *buf_info = (const RDM::BufferInfo *)c.buffer.id;
+				MTL::Buffer *dst_mtl = buf_info->buffer.get();
+				if (unlikely(!dst_mtl)) {
+					continue;
+				}
+				const uint64_t base_addr = buf_info->gpu_address;
+				if (unlikely(base_addr == 0ull || ((base_addr | c.offset | c.size) & 3ull) != 0ull)) {
+					tls_fallback.push_back(c);
+					continue;
+				}
+				const uint64_t dst_addr = base_addr + c.offset;
+				if (c.size <= SMALL_CLEAR_MAX_BYTES || !can_use_bulk) {
+					const uint64_t chunks64 = (c.size - 1ull) / SMALL_CLEAR_CHUNK_BYTES + 1ull;
+					if (unlikely(chunks64 > MAX_SMALL_CLEAR_DESCS || tls_small_descs.size() + uint32_t(chunks64) > MAX_SMALL_CLEAR_DESCS)) {
+						tls_fallback.push_back(c);
+						continue;
+					}
+					if (unlikely(!buf_info->allocation.is_valid())) {
+						record_non_heap_write(dst_mtl);
+					}
+					uint64_t rem = c.size;
+					uint64_t cur = dst_addr;
+					while (rem > 0ull) {
+						const uint64_t step = MIN(rem, SMALL_CLEAR_CHUNK_BYTES);
+						const uint32_t align16 = ((cur & 15ull) == 0ull) ? 1u : 0u;
+						tls_small_descs.push_back({ cur, uint32_t(step), align16 });
+						cur += step;
+						rem -= step;
+					}
+				} else {
+					const uint64_t chunks64 = (c.size - 1ull) / BULK_CLEAR_CHUNK_BYTES + 1ull;
+					if (unlikely(chunks64 > MAX_BULK_CLEAR_DESCS || tls_bulk_descs.size() + uint32_t(chunks64) > MAX_BULK_CLEAR_DESCS)) {
+						tls_fallback.push_back(c);
+						continue;
+					}
+					if (unlikely(!buf_info->allocation.is_valid())) {
+						record_non_heap_write(dst_mtl);
+					}
+					uint64_t rem = c.size;
+					uint64_t cur = dst_addr;
+					while (rem > 0ull) {
+						const uint64_t step = MIN(rem, BULK_CLEAR_CHUNK_BYTES);
+						const uint32_t align16 = ((cur & 15ull) == 0ull) ? 1u : 0u;
+						tls_bulk_descs.push_back({ cur, uint32_t(step), align16 });
+						cur += step;
+						rem -= step;
+					}
+				}
+			}
+
+			const uint32_t small_count = tls_small_descs.size();
+			const uint32_t bulk_count = tls_bulk_descs.size();
+			if (small_count == 0u && bulk_count == 0u && tls_fallback.is_empty()) {
+				return;
+			}
+
+			// Allocate scratch descriptor tables before opening/updating compute residency
+			// so any newly created heap from _scratch.allocate() is made resident before dispatch.
+			MDRingBuffer::Allocation small_alloc;
+			MDRingBuffer::Allocation bulk_alloc;
+			bool scratch_ok = true;
+			if (small_count > 0u) {
+				const uint32_t small_bytes = small_count * uint32_t(sizeof(ScatterClearDesc));
+				small_alloc = _scratch.allocate(small_bytes);
+				if (likely(small_alloc.is_valid())) {
+					memcpy(small_alloc.ptr, tls_small_descs.ptr(), small_bytes);
+				} else {
+					scratch_ok = false;
+				}
+			}
+			if (scratch_ok && bulk_count > 0u) {
+				const uint32_t bulk_bytes = bulk_count * uint32_t(sizeof(ScatterClearDesc));
+				bulk_alloc = _scratch.allocate(bulk_bytes);
+				if (likely(bulk_alloc.is_valid())) {
+					memcpy(bulk_alloc.ptr, tls_bulk_descs.ptr(), bulk_bytes);
+				} else {
+					scratch_ok = false;
+				}
+			}
+
+			if (likely(scratch_ok)) {
+				bool dispatched_compute = false;
+				if (small_count > 0u || bulk_count > 0u) {
+					const bool encoder_was_open = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
+					compute_begin_pass();
+					MTL::ComputeCommandEncoder *enc = compute.encoder.get();
+					if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
+						_encode_residency(enc);
+					}
+					if (unlikely(!tls_non_heap_writes.is_empty())) {
+						enc->useResources((const MTL::Resource *const *)tls_non_heap_writes.ptr(), tls_non_heap_writes.size(), MTL::ResourceUsageWrite);
+					}
+					if (encoder_was_open) {
+						_compute_emit_buffer_barrier_if_needed(enc);
+					}
+
+					if (small_count > 0u) {
+						const uint32_t tg = MIN(64u, uint32_t(small_pso->maxTotalThreadsPerThreadgroup()));
+						enc->setComputePipelineState(small_pso);
+						enc->setBuffer(small_alloc.buffer, small_alloc.offset, 0);
+						enc->setBytes(&small_count, sizeof(uint32_t), 1);
+						enc->dispatchThreadgroups(MTL::Size((small_count + tg - 1u) / tg, 1, 1), MTL::Size(tg, 1, 1));
+						compute.barrier_since_last_compute_write = false;
+					}
+					if (bulk_count > 0u) {
+						// No barrier between scatter_clear_small and scatter_clear_bulk: disjoint targets (and all writes are 0).
+						enc->setComputePipelineState(bulk_pso);
+						enc->setBuffer(bulk_alloc.buffer, bulk_alloc.offset, 0);
+						enc->setBytes(&bulk_count, sizeof(uint32_t), 1);
+						enc->dispatchThreadgroups(MTL::Size(bulk_count, 1, 1), MTL::Size(64, 1, 1));
+						compute.barrier_since_last_compute_write = false;
+					}
+
+					// Ensure all zero-clears are visible to any subsequent copy_buffer_batch or
+					// compute_list reusing this concurrent MTLComputeCommandEncoder.
+					enc->memoryBarrier(MTL::BarrierScopeBuffers);
+					compute.barrier_since_last_compute_write = true;
+
+					compute.pipeline = nullptr;
+					compute.current_pipeline_writes_texture = false;
+					compute.dirty.set_flag(ComputeState::DIRTY_PIPELINE);
+					compute.dirty.clear_flag(ComputeState::DIRTY_PUSH);
+					push_constant_binding = MetalPushConstantBinding();
+					push_constant_data_len = 0;
+					compute.mark_uniforms_dirty();
+					memset(compute.bound_arg_buffers, 0, sizeof(compute.bound_arg_buffers));
+					memset(compute.bound_arg_offsets, 0, sizeof(compute.bound_arg_offsets));
+					compute.last_push_binding = UINT32_MAX;
+					binding_cache.clear();
+					dispatched_compute = true;
+				}
+
+				if (unlikely(!tls_fallback.is_empty())) {
+					MTL::BlitCommandEncoder *blit_enc = nullptr;
+					for (uint32_t i = 0; i < tls_fallback.size(); ++i) {
+						const RDD::BufferBatchClear &c = tls_fallback[i];
+						const RDM::BufferInfo *buf_info = (const RDM::BufferInfo *)c.buffer.id;
+						if (likely(buf_info && buf_info->buffer.get() && c.size > 0u)) {
+							if (unlikely(blit_enc == nullptr)) {
+								if (dispatched_compute || restore_compute) {
+									_end_compute_dispatch();
+									_fence_wait_current_level = true;
+								}
+								blit_enc = _ensure_blit_encoder();
+							}
+							blit_enc->fillBuffer(buf_info->buffer.get(), NS::Range(c.offset, c.size), 0);
+						}
+					}
+					if (restore_compute && blit_enc != nullptr) {
+						_end_blit();
+						_fence_wait_current_level = true;
+						compute_begin_pass();
+					}
+				}
+				return;
+			}
+		}
+	}
+
+	// Batched blit fallback: acquire blit encoder once for all valid clears.
+	MTL::BlitCommandEncoder *blit_enc = nullptr;
+	for (uint32_t i = 0; i < count; ++i) {
+		const RDD::BufferBatchClear &c = p_clears[i];
+		if (unlikely(!c.buffer.id || c.size == 0u)) {
+			continue;
+		}
+		const RDM::BufferInfo *buf_info = (const RDM::BufferInfo *)c.buffer.id;
+		if (unlikely(!buf_info->buffer.get())) {
+			continue;
+		}
+		if (unlikely(blit_enc == nullptr)) {
+			if (restore_compute) {
+				_end_compute_dispatch();
+				_fence_wait_current_level = true;
+			}
+			blit_enc = _ensure_blit_encoder();
+		}
+		blit_enc->fillBuffer(buf_info->buffer.get(), NS::Range(c.offset, c.size), 0);
+	}
+	if (restore_compute && blit_enc != nullptr) {
+		_end_blit();
+		_fence_wait_current_level = true;
+		compute_begin_pass();
+	}
+}
+
 void MDCommandBuffer::clear_depth_stencil_texture(RDD::TextureID p_texture, RDD::TextureLayout p_texture_layout, float p_depth, uint8_t p_stencil, const RDD::TextureSubresourceRange &p_subresources) {
 	MTL::Texture *src_tex = rid::get<RDM::TextureInfo>(p_texture)->texture.get();
 
@@ -843,8 +1127,11 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 	// Fast path on Metal 3 Barriers mode (Apple Silicon with GPU addresses & heap residency):
 	// Collapse hundreds/thousands of small blit copyFromBuffer() calls into 1 GPU compute
 	// scatter/gather dispatch while preserving exact sequential RAW/WAW/WAR semantics.
+	// Also stay in compute when a compute encoder is already open (e.g. right after clear_buffer_batch)
+	// to avoid an unnecessary Compute -> Blit -> Compute encoder switch.
+	const bool encoder_already_compute = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
 	if (sync_mode == RDM::SyncMode::Barriers &&
-			count >= 16u &&
+			(count >= 16u || encoder_already_compute) &&
 			device_driver->get_device_properties().features.supports_gpu_address) {
 		MTL::ComputePipelineState *pso = device_driver->get_scatter_copy_pipeline();
 		if (likely(pso != nullptr)) {
@@ -852,7 +1139,7 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 				uint64_t src_addr;
 				uint64_t dst_addr;
 				uint32_t size_bytes;
-				uint32_t aligned4;
+				uint32_t align_mode;
 			};
 			static_assert(sizeof(ScatterCopyDesc) == 24, "ScatterCopyDesc must match MSL struct size");
 
@@ -1168,8 +1455,9 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 				uint64_t rem = copy_size;
 				while (rem > 0u) {
 					const uint32_t n = rem > MAX_CHUNK_BYTES ? MAX_CHUNK_BYTES : uint32_t(rem);
-					const uint32_t aligned4 = (((s_addr | d_addr | uint64_t(n)) & 3ull) == 0ull) ? 1u : 0u;
-					tls_descs.push_back({ s_addr, d_addr, n, aligned4 });
+					const uint64_t align_bits = s_addr | d_addr | uint64_t(n);
+					const uint32_t align_mode = ((align_bits & 15ull) == 0ull) ? 2u : (((align_bits & 3ull) == 0ull) ? 1u : 0u);
+					tls_descs.push_back({ s_addr, d_addr, n, align_mode });
 					s_addr += n;
 					d_addr += n;
 					rem -= n;
@@ -1194,7 +1482,7 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 					const bool encoder_was_open = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
 					compute_begin_pass();
 					MTL::ComputeCommandEncoder *enc = compute.encoder.get();
-					if (device_driver->get_allocator()->get_heap_generation() != _resident_heaps_generation) {
+					if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
 						_encode_residency(enc);
 					}
 					if (unlikely(!tls_non_heap_reads.is_empty())) {
@@ -1205,26 +1493,34 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 					}
 
 					if (encoder_was_open) {
-						enc->memoryBarrier(MTL::BarrierScopeBuffers);
+						_compute_emit_buffer_barrier_if_needed(enc);
 					}
 					enc->setComputePipelineState(pso);
 					const uint32_t tg = MIN(64u, uint32_t(pso->maxTotalThreadsPerThreadgroup()));
 					for (uint32_t w = 0; w < tls_waves.size(); ++w) {
 						if (w > 0u) {
-							enc->memoryBarrier(MTL::BarrierScopeBuffers);
+							_compute_emit_buffer_barrier_if_needed(enc);
 						}
 						const WaveRange &wr = tls_waves[w];
 						const uint32_t wc = wr.count;
 						enc->setBuffer(alloc.buffer, alloc.offset + wr.start * uint32_t(sizeof(ScatterCopyDesc)), 0);
 						enc->setBytes(&wc, sizeof(uint32_t), 1);
 						enc->dispatchThreadgroups(MTL::Size((wc + tg - 1u) / tg, 1, 1), MTL::Size(tg, 1, 1));
+						compute.barrier_since_last_compute_write = false;
 					}
-					enc->memoryBarrier(MTL::BarrierScopeBuffers);
+					if (!tls_waves.is_empty()) {
+						enc->memoryBarrier(MTL::BarrierScopeBuffers);
+						compute.barrier_since_last_compute_write = true;
+					}
 
 					// Invalidate cached compute state in case compute commands follow in this encoder.
 					compute.pipeline = nullptr;
 					compute.current_pipeline_writes_texture = false;
-					compute.dirty.set_flag(ComputeState::DIRTY_ALL);
+					compute.dirty.set_flag(ComputeState::DIRTY_PIPELINE);
+					compute.dirty.clear_flag(ComputeState::DIRTY_PUSH);
+					push_constant_binding = MetalPushConstantBinding();
+					push_constant_data_len = 0;
+					compute.mark_uniforms_dirty();
 					memset(compute.bound_arg_buffers, 0, sizeof(compute.bound_arg_buffers));
 					memset(compute.bound_arg_offsets, 0, sizeof(compute.bound_arg_offsets));
 					compute.last_push_binding = UINT32_MAX;
@@ -1236,6 +1532,10 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 	}
 
 	// Batched blit fallback: acquire blit encoder once and coalesce adjacent contiguous copies.
+	if (encoder_already_compute) {
+		_end_compute_dispatch();
+		_fence_wait_current_level = true;
+	}
 	MTL::BlitCommandEncoder *enc = _ensure_blit_encoder();
 	uint32_t j = 0;
 	while (j < count) {
@@ -1262,6 +1562,11 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 			++j;
 		}
 		enc->copyFromBuffer(src_buf, merged.src_offset, dst_buf, merged.dst_offset, merged.size);
+	}
+	if (encoder_already_compute) {
+		_end_blit();
+		_fence_wait_current_level = true;
+		compute_begin_pass();
 	}
 }
 
@@ -1356,7 +1661,7 @@ bool MDCommandBuffer::wave_status_gather(
 					const bool encoder_was_open = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
 					compute_begin_pass();
 					MTL::ComputeCommandEncoder *enc = compute.encoder.get();
-					if (device_driver->get_allocator()->get_heap_generation() != _resident_heaps_generation) {
+					if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
 						_encode_residency(enc);
 					}
 					if (unlikely(!tls_non_heap_reads.is_empty())) {
@@ -1366,7 +1671,7 @@ bool MDCommandBuffer::wave_status_gather(
 						enc->useResource(dst_mtl, MTL::ResourceUsageWrite);
 					}
 					if (encoder_was_open) {
-						enc->memoryBarrier(MTL::BarrierScopeBuffers);
+						_compute_emit_buffer_barrier_if_needed(enc);
 					}
 					StatusGatherHeaderParams params;
 					params.wave_exec_seq = p_wave_exec_seq;
@@ -1389,11 +1694,17 @@ bool MDCommandBuffer::wave_status_gather(
 						tg <<= 1u;
 					}
 					enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(tg, 1, 1));
+					compute.barrier_since_last_compute_write = false;
 					enc->memoryBarrier(MTL::BarrierScopeBuffers);
+					compute.barrier_since_last_compute_write = true;
 
 					compute.pipeline = nullptr;
 					compute.current_pipeline_writes_texture = false;
-					compute.dirty.set_flag(ComputeState::DIRTY_ALL);
+					compute.dirty.set_flag(ComputeState::DIRTY_PIPELINE);
+					compute.dirty.clear_flag(ComputeState::DIRTY_PUSH);
+					push_constant_binding = MetalPushConstantBinding();
+					push_constant_data_len = 0;
+					compute.mark_uniforms_dirty();
 					memset(compute.bound_arg_buffers, 0, sizeof(compute.bound_arg_buffers));
 					memset(compute.bound_arg_offsets, 0, sizeof(compute.bound_arg_offsets));
 					compute.last_push_binding = UINT32_MAX;
@@ -1429,6 +1740,277 @@ bool MDCommandBuffer::wave_status_gather(
 		return true;
 	}
 	return false;
+}
+
+bool MDCommandBuffer::wave_status_gather_batch(
+		VectorView<RDD::WaveStatusGatherBatchItem> p_items,
+		VectorView<RDD::WaveStatusGatherDesc> p_all_gathers) {
+	const uint32_t item_count = p_items.size();
+	if (item_count == 0u) {
+		return true;
+	}
+	if (item_count == 1u) {
+		const RDD::WaveStatusGatherBatchItem &item = p_items[0];
+		const RDD::WaveStatusGatherDesc *desc_ptr = (item.desc_count > 0u && item.desc_offset <= p_all_gathers.size() && item.desc_count <= p_all_gathers.size() - item.desc_offset)
+				? (p_all_gathers.ptr() + item.desc_offset)
+				: nullptr;
+		const uint32_t desc_cnt = desc_ptr != nullptr ? item.desc_count : 0u;
+		const bool took = wave_status_gather(
+				item.dst_status_buffer,
+				item.dst_slot_byte_offset,
+				item.wave_exec_seq,
+				item.fault_count,
+				item.gate_count,
+				item.count_count,
+				VectorView<RDD::WaveStatusGatherDesc>(desc_ptr, desc_cnt),
+				item.completion_callback,
+				item.completion_userdata);
+		if (!took && item.completion_callback != nullptr) {
+			item.completion_callback(item.completion_userdata, item.wave_exec_seq, false, false);
+		}
+		return true;
+	}
+
+	thread_local LocalVector<uint8_t> tls_item_gpu_written;
+	tls_item_gpu_written.resize(item_count);
+	memset(tls_item_gpu_written.ptr(), 0, item_count);
+
+	if (sync_mode == RDM::SyncMode::Barriers &&
+			device_driver->get_device_properties().features.supports_gpu_address) {
+		MTL::ComputePipelineState *pso = device_driver->get_status_gather_reduce_batch_pipeline();
+		if (likely(pso != nullptr)) {
+			struct StatusGatherGpuDesc {
+				uint64_t src_addr;
+				uint32_t dst_byte_offset;
+				uint32_t byte_size;
+				uint32_t flags; // bit0=or_fault, bit1=aligned4
+				uint32_t pad0;
+			};
+			struct StatusGatherBatchWaveHeader {
+				uint64_t dst_addr;
+				uint64_t wave_exec_seq;
+				uint32_t desc_offset;
+				uint32_t desc_count;
+				uint32_t fault_count;
+				uint32_t gate_count;
+				uint32_t count_count;
+				uint32_t pad0;
+			};
+			static_assert(sizeof(StatusGatherGpuDesc) == 24, "StatusGatherGpuDesc must match MSL struct size");
+			static_assert(sizeof(StatusGatherBatchWaveHeader) == 40, "StatusGatherBatchWaveHeader must match MSL struct size");
+
+			thread_local LocalVector<StatusGatherBatchWaveHeader> tls_waves;
+			thread_local LocalVector<uint32_t> tls_wave_item_indices;
+			thread_local LocalVector<StatusGatherGpuDesc> tls_descs;
+			thread_local LocalVector<MTL::Buffer *> tls_non_heap_reads;
+			thread_local LocalVector<MTL::Buffer *> tls_non_heap_writes;
+			tls_waves.clear();
+			tls_wave_item_indices.clear();
+			tls_descs.clear();
+			tls_non_heap_reads.clear();
+			tls_non_heap_writes.clear();
+			tls_waves.reserve(item_count);
+			tls_wave_item_indices.reserve(item_count);
+			tls_descs.reserve(p_all_gathers.size());
+
+			MTL::Buffer *last_non_heap_read = nullptr;
+			MTL::Buffer *last_non_heap_write = nullptr;
+			auto record_non_heap = [](LocalVector<MTL::Buffer *> &r_list, MTL::Buffer *&r_last, MTL::Buffer *p_buf) {
+				if (unlikely(p_buf != r_last)) {
+					bool seen = false;
+					for (uint32_t ni = 0; ni < r_list.size(); ++ni) {
+						if (r_list[ni] == p_buf) {
+							seen = true;
+							break;
+						}
+					}
+					if (!seen) {
+						r_list.push_back(p_buf);
+					}
+					r_last = p_buf;
+				}
+			};
+
+			uint32_t max_descs_per_wave = 0u;
+			for (uint32_t wi = 0; wi < item_count; ++wi) {
+				const RDD::WaveStatusGatherBatchItem &item = p_items[wi];
+				if (item.dst_status_buffer.id == 0) {
+					continue;
+				}
+				const RDM::BufferInfo *dst_info = (const RDM::BufferInfo *)item.dst_status_buffer.id;
+				MTL::Buffer *dst_mtl = dst_info ? dst_info->buffer.get() : nullptr;
+				if (unlikely(dst_mtl == nullptr || dst_info->gpu_address == 0u)) {
+					continue;
+				}
+				const uint64_t dst_slot_addr = dst_info->gpu_address + item.dst_slot_byte_offset;
+				if (unlikely((dst_slot_addr & 7ull) != 0ull)) {
+					continue;
+				}
+				if (unlikely(item.desc_count > 0u && (item.desc_offset > p_all_gathers.size() || item.desc_count > p_all_gathers.size() - item.desc_offset))) {
+					continue;
+				}
+				const uint32_t desc_start = tls_descs.size();
+				bool can_gpu_wave = true;
+				for (uint32_t di = 0; di < item.desc_count; ++di) {
+					const RDD::WaveStatusGatherDesc &g = p_all_gathers[item.desc_offset + di];
+					if (unlikely(!g.source.id || g.byte_size == 0u)) {
+						continue;
+					}
+					const RDM::BufferInfo *src_info = (const RDM::BufferInfo *)g.source.id;
+					MTL::Buffer *src_mtl = src_info ? src_info->buffer.get() : nullptr;
+					const uint64_t src_base = src_info ? src_info->gpu_address : 0ull;
+					if (unlikely(!src_mtl || src_base == 0ull)) {
+						can_gpu_wave = false;
+						break;
+					}
+					if (unlikely(!src_info->allocation.is_valid())) {
+						record_non_heap(tls_non_heap_reads, last_non_heap_read, src_mtl);
+					}
+					const uint64_t s_addr = src_base + g.src_byte_offset;
+					const uint32_t aligned4 = (((s_addr | (dst_slot_addr + uint64_t(g.dst_byte_offset)) | uint64_t(g.byte_size)) & 3ull) == 0ull) ? 2u : 0u;
+					const uint32_t flags = (g.or_fault ? 1u : 0u) | aligned4;
+					tls_descs.push_back({ s_addr, g.dst_byte_offset, g.byte_size, flags, 0u });
+				}
+				if (unlikely(!can_gpu_wave)) {
+					tls_descs.resize(desc_start);
+					continue;
+				}
+				if (unlikely(!dst_info->allocation.is_valid())) {
+					record_non_heap(tls_non_heap_writes, last_non_heap_write, dst_mtl);
+				}
+				const uint32_t wave_desc_count = tls_descs.size() - desc_start;
+				if (wave_desc_count > max_descs_per_wave) {
+					max_descs_per_wave = wave_desc_count;
+				}
+				tls_waves.push_back({
+						dst_slot_addr,
+						item.wave_exec_seq,
+						desc_start,
+						wave_desc_count,
+						item.fault_count,
+						item.gate_count,
+						item.count_count,
+						0u,
+				});
+				tls_wave_item_indices.push_back(wi);
+			}
+
+			const uint32_t gpu_wave_count = tls_waves.size();
+			if (gpu_wave_count > 0u) {
+				const uint64_t waves_bytes64 = uint64_t(gpu_wave_count) * uint64_t(sizeof(StatusGatherBatchWaveHeader));
+				const uint32_t total_descs = tls_descs.size();
+				const uint64_t descs_bytes64 = uint64_t(total_descs) * uint64_t(sizeof(StatusGatherGpuDesc));
+				if (likely(waves_bytes64 <= MDRingBuffer::DEFAULT_BUFFER_SIZE &&
+							descs_bytes64 <= MDRingBuffer::DEFAULT_BUFFER_SIZE)) {
+					MDRingBuffer::Allocation waves_alloc = _scratch.allocate(uint32_t(waves_bytes64));
+					MDRingBuffer::Allocation descs_alloc;
+					bool alloc_ok = waves_alloc.is_valid();
+					if (likely(alloc_ok)) {
+						memcpy(waves_alloc.ptr, tls_waves.ptr(), size_t(waves_bytes64));
+						if (total_descs > 0u) {
+							descs_alloc = _scratch.allocate(uint32_t(descs_bytes64));
+							alloc_ok = descs_alloc.is_valid();
+							if (likely(alloc_ok)) {
+								memcpy(descs_alloc.ptr, tls_descs.ptr(), size_t(descs_bytes64));
+							}
+						}
+					}
+					if (likely(alloc_ok)) {
+						const bool encoder_was_open = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
+						compute_begin_pass();
+						MTL::ComputeCommandEncoder *enc = compute.encoder.get();
+						if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
+							_encode_residency(enc);
+						}
+						if (unlikely(!tls_non_heap_reads.is_empty())) {
+							enc->useResources((const MTL::Resource *const *)tls_non_heap_reads.ptr(), tls_non_heap_reads.size(), MTL::ResourceUsageRead);
+						}
+						if (unlikely(!tls_non_heap_writes.is_empty())) {
+							enc->useResources((const MTL::Resource *const *)tls_non_heap_writes.ptr(), tls_non_heap_writes.size(), MTL::ResourceUsageWrite);
+						}
+						if (encoder_was_open) {
+							_compute_emit_buffer_barrier_if_needed(enc);
+						}
+
+						enc->setComputePipelineState(pso);
+						enc->setBuffer(waves_alloc.buffer, waves_alloc.offset, 0);
+						if (total_descs > 0u) {
+							enc->setBuffer(descs_alloc.buffer, descs_alloc.offset, 1);
+						} else {
+							enc->setBuffer(waves_alloc.buffer, waves_alloc.offset, 1);
+						}
+						enc->setBytes(&gpu_wave_count, sizeof(uint32_t), 2);
+
+						const uint32_t max_tg = MIN(256u, uint32_t(pso->maxTotalThreadsPerThreadgroup()));
+						uint32_t target_tg = 32u;
+						while (target_tg < max_descs_per_wave && (target_tg << 1u) <= max_tg) {
+							target_tg <<= 1u;
+						}
+						uint32_t tg = 1u;
+						while ((tg << 1u) <= MIN(target_tg, max_tg)) {
+							tg <<= 1u;
+						}
+						enc->dispatchThreadgroups(MTL::Size(gpu_wave_count, 1, 1), MTL::Size(tg, 1, 1));
+						compute.barrier_since_last_compute_write = false;
+						enc->memoryBarrier(MTL::BarrierScopeBuffers);
+						compute.barrier_since_last_compute_write = true;
+
+						compute.pipeline = nullptr;
+						compute.current_pipeline_writes_texture = false;
+						compute.dirty.set_flag(ComputeState::DIRTY_PIPELINE);
+						compute.dirty.clear_flag(ComputeState::DIRTY_PUSH);
+						push_constant_binding = MetalPushConstantBinding();
+						push_constant_data_len = 0;
+						compute.mark_uniforms_dirty();
+						memset(compute.bound_arg_buffers, 0, sizeof(compute.bound_arg_buffers));
+						memset(compute.bound_arg_offsets, 0, sizeof(compute.bound_arg_offsets));
+						compute.last_push_binding = UINT32_MAX;
+						binding_cache.clear();
+
+						for (uint32_t k = 0; k < gpu_wave_count; ++k) {
+							tls_item_gpu_written[tls_wave_item_indices[k]] = 1u;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Fallback copy path for any item whose status gather did not run on GPU.
+	thread_local LocalVector<RDD::BufferBatchCopy> tls_fallback_copies;
+	tls_fallback_copies.clear();
+	for (uint32_t wi = 0; wi < item_count; ++wi) {
+		if (tls_item_gpu_written[wi] != 0u) {
+			continue;
+		}
+		const RDD::WaveStatusGatherBatchItem &item = p_items[wi];
+		if (item.dst_status_buffer.id == 0 || item.desc_count == 0u ||
+				item.desc_offset > p_all_gathers.size() || item.desc_count > p_all_gathers.size() - item.desc_offset) {
+			continue;
+		}
+		for (uint32_t di = 0; di < item.desc_count; ++di) {
+			const RDD::WaveStatusGatherDesc &g = p_all_gathers[item.desc_offset + di];
+			if (!g.source.id || g.byte_size == 0u) {
+				continue;
+			}
+			RDD::BufferBatchCopy c;
+			c.source = g.source;
+			c.destination = item.dst_status_buffer;
+			c.region = { g.src_byte_offset, item.dst_slot_byte_offset + uint64_t(g.dst_byte_offset), uint64_t(g.byte_size) };
+			tls_fallback_copies.push_back(c);
+		}
+	}
+	if (!tls_fallback_copies.is_empty()) {
+		copy_buffer_batch(VectorView(tls_fallback_copies.ptr(), tls_fallback_copies.size()));
+	}
+
+	for (uint32_t wi = 0; wi < item_count; ++wi) {
+		const RDD::WaveStatusGatherBatchItem &item = p_items[wi];
+		if (item.completion_callback != nullptr) {
+			pending_wave_completions.push_back({ item.completion_callback, item.completion_userdata, item.wave_exec_seq, tls_item_gpu_written[wi] != 0u });
+		}
+	}
+	return true;
 }
 
 void MDCommandBuffer::copy_texture(RDD::TextureID p_src_texture, RDD::TextureID p_dst_texture, VectorView<RDD::TextureCopyRegion> p_regions) {
@@ -2556,6 +3138,7 @@ void MDCommandBuffer::ComputeState::end_encoding() {
 
 	encoder->endEncoding();
 	encoder.reset();
+	barrier_since_last_compute_write = false;
 }
 
 #pragma mark - Compute
@@ -2567,6 +3150,7 @@ void MDCommandBuffer::compute_begin_pass() {
 		_end_inline_render();
 	} else if (type == MDCommandBufferStateType::Blit) {
 		_end_blit();
+		_fence_wait_current_level = true;
 	}
 
 	type = MDCommandBufferStateType::Compute;
@@ -2574,6 +3158,8 @@ void MDCommandBuffer::compute_begin_pass() {
 		compute.encoder = NS::RetainPtr(command_buffer()->computeCommandEncoder(MTL::DispatchTypeConcurrent));
 		_encode_residency(compute.encoder.get());
 		_fence_wait(compute.encoder.get());
+		// Fresh encoder has waited on prior level fence and issued 0 dispatches so far.
+		compute.barrier_since_last_compute_write = true;
 	}
 }
 
@@ -2584,13 +3170,26 @@ void MDCommandBuffer::compute_end_pass() {
 }
 
 void MDCommandBuffer::compute_memory_barrier() {
+	if (type == MDCommandBufferStateType::Blit) {
+		_end_blit();
+		_fence_wait_current_level = true;
+		compute_begin_pass();
+		return;
+	}
+	if (type == MDCommandBufferStateType::None) {
+		return;
+	}
 	DEV_ASSERT(type == MDCommandBufferStateType::Compute);
 	if (compute.encoder) {
+		if (!compute.wrote_texture_since_barrier && compute.barrier_since_last_compute_write) {
+			return;
+		}
 		const MTL::BarrierScope scope = compute.wrote_texture_since_barrier
 				? (MTL::BarrierScopeBuffers | MTL::BarrierScopeTextures)
 				: MTL::BarrierScopeBuffers;
 		compute.encoder->memoryBarrier(scope);
 		compute.wrote_texture_since_barrier = false;
+		compute.barrier_since_last_compute_write = true;
 	}
 }
 
@@ -2600,6 +3199,7 @@ void MDCommandBuffer::_compute_set_dirty_state() {
 			compute.encoder = NS::RetainPtr(command_buffer()->computeCommandEncoder(MTL::DispatchTypeConcurrent));
 			_encode_residency(compute.encoder.get());
 			_fence_wait(compute.encoder.get());
+			compute.barrier_since_last_compute_write = true;
 		}
 		compute.encoder->setComputePipelineState(compute.pipeline->state.get());
 	}
@@ -2752,6 +3352,7 @@ void MDCommandBuffer::ComputeState::reset() {
 	last_push_len = 0;
 	current_pipeline_writes_texture = false;
 	wrote_texture_since_barrier = false;
+	barrier_since_last_compute_write = false;
 	resource_tracker.reset();
 }
 
@@ -2801,6 +3402,7 @@ void MDCommandBuffer::compute_dispatch(uint32_t p_x_groups, uint32_t p_y_groups,
 
 	MTL::ComputeCommandEncoder *enc = compute.encoder.get();
 	enc->dispatchThreadgroups(size, compute.pipeline->compute_state.local);
+	compute.barrier_since_last_compute_write = false;
 	if (compute.current_pipeline_writes_texture) {
 		compute.wrote_texture_since_barrier = true;
 	}
@@ -2815,6 +3417,7 @@ void MDCommandBuffer::compute_dispatch_indirect(RDD::BufferID p_indirect_buffer,
 
 	MTL::ComputeCommandEncoder *enc = compute.encoder.get();
 	enc->dispatchThreadgroups(indirectBuffer->buffer.get(), p_offset, compute.pipeline->compute_state.local);
+	compute.barrier_since_last_compute_write = false;
 	if (compute.current_pipeline_writes_texture) {
 		compute.wrote_texture_since_barrier = true;
 	}

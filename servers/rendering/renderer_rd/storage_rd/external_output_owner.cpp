@@ -152,6 +152,8 @@ Error ExternalOutputOwner::validate_native_selection(const ExternalOutputConfig 
 
 void ExternalOutputOwner::Slot::release_fast_refresh_resources(RenderingDevice *p_rd) {
 	fast_refresh_active = false;
+	last_fast_refresh_begin_batch_gen = 0;
+	last_fast_refresh_end_batch_gen = 0;
 	for (uint32_t b = 0; b < 2; ++b) {
 		fast_refresh_source_count_rid[b] = 0;
 		for (uint32_t g = 0; g < 4; ++g) {
@@ -1543,9 +1545,13 @@ Error ExternalOutputOwner::acquire_camera_view(const ExternalSurfaceSelection &p
 					slot.request.common.current_camera_token.view_id != camera_token.view_id) {
 				continue;
 			}
-			if (views[view_idx].epoch != slot.request.view_epoch ||
-					slot.request.view_epoch != camera_token.view_epoch ||
-					slot.request.common.current_camera_token.view_epoch != camera_token.view_epoch) {
+			if (!external_output_cross_capture_view_epoch_matches(
+						slot.fast_refresh_active, slot.state == LeaseState::ADOPTED,
+						slot.scene_cull_viewport, camera_source->get_viewport(),
+						views[view_idx].epoch, slot.request.view_epoch,
+						slot.request.common.current_camera_token.view_id,
+						slot.request.common.current_camera_token.view_epoch,
+						camera_token.view_id, camera_token.view_epoch)) {
 				epoch_mismatch_skip_count.fetch_add(1, std::memory_order_relaxed);
 				continue;
 			}
