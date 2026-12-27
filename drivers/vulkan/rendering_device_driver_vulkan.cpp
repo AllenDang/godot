@@ -8746,7 +8746,7 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 		memcpy(decoded_spirv.ptrw(), smolv_input, decoded_spirv.size());
 	}
 
-	const bool use_respv = (RESPV_ENABLED == 1) && !shader_container_format.get_debug_info_enabled();
+	const bool use_respv = (RESPV_ENABLED == 1) && !adreno_8xx_disable_respv_workaround && !shader_container_format.get_debug_info_enabled();
 	if (use_respv) {
 		const bool inline_data = (RESPV_ONLY_INLINE_SHADERS_WITH_SPEC_CONSTANTS == 0);
 		respv::Shader respv_shader(decoded_spirv.ptr(), decoded_spirv.size(), inline_data);
@@ -8793,7 +8793,11 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 			VkDescriptorSetLayoutBinding b = {};
 			b.binding = uniform.binding;
 			b.descriptorCount = 1;
-			b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+			for (uint32_t k = 0; k < SHADER_STAGE_MAX; k++) {
+				if ((uniform.stages.has_flag(ShaderStage(1U << k)))) {
+					b.stageFlags |= RD_STAGE_TO_VK_SHADER_STAGE_BITS[k];
+				}
+			}
 			switch (uniform.type) {
 				case UNIFORM_TYPE_SAMPLER:
 					b.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
@@ -8866,7 +8870,12 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 
 	VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
 	if (ok) {
-		const VkShaderStageFlags pc_stages = shader_refl.push_constant_size > 0 ? VK_SHADER_STAGE_COMPUTE_BIT : 0;
+		VkShaderStageFlags pc_stages = 0;
+		for (uint32_t i = 0; i < SHADER_STAGE_MAX; i++) {
+			if (shader_refl.push_constant_stages.has_flag((ShaderStage)(1 << i))) {
+				pc_stages |= RD_STAGE_TO_VK_SHADER_STAGE_BITS[i];
+			}
+		}
 		if (_acquire_pipeline_layout(set_layouts.ptr(), set_layouts.size(), pc_stages, shader_refl.push_constant_size, pipeline_layout) != VK_SUCCESS) {
 			ok = false;
 		}
