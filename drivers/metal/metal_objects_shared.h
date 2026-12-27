@@ -822,6 +822,31 @@ public:
 		(void)p_completion_userdata;
 		return false;
 	}
+	virtual bool wave_status_gather_batch(
+			VectorView<RDD::WaveStatusGatherBatchItem> p_items,
+			VectorView<RDD::WaveStatusGatherDesc> p_all_gathers) {
+		for (uint32_t i = 0; i < p_items.size(); ++i) {
+			const RDD::WaveStatusGatherBatchItem &item = p_items[i];
+			const RDD::WaveStatusGatherDesc *desc_ptr = (item.desc_count > 0u && item.desc_offset <= p_all_gathers.size() && item.desc_count <= p_all_gathers.size() - item.desc_offset)
+					? (p_all_gathers.ptr() + item.desc_offset)
+					: nullptr;
+			const uint32_t desc_cnt = desc_ptr != nullptr ? item.desc_count : 0u;
+			const bool took = wave_status_gather(
+					item.dst_status_buffer,
+					item.dst_slot_byte_offset,
+					item.wave_exec_seq,
+					item.fault_count,
+					item.gate_count,
+					item.count_count,
+					VectorView<RDD::WaveStatusGatherDesc>(desc_ptr, desc_cnt),
+					item.completion_callback,
+					item.completion_userdata);
+			if (!took && item.completion_callback != nullptr) {
+				item.completion_callback(item.completion_userdata, item.wave_exec_seq, false, false);
+			}
+		}
+		return true;
+	}
 	virtual void copy_texture(RDD::TextureID p_src_texture, RDD::TextureID p_dst_texture, VectorView<RDD::TextureCopyRegion> p_regions) = 0;
 	virtual void copy_buffer_to_texture(RDD::BufferID p_src_buffer, RDD::TextureID p_dst_texture, VectorView<RDD::BufferTextureCopyRegion> p_regions) = 0;
 	virtual void copy_texture_to_buffer(RDD::TextureID p_src_texture, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferTextureCopyRegion> p_regions) = 0;

@@ -601,9 +601,11 @@ public:
 	MTL::ComputePipelineState *get_scatter_clear_small_pipeline();
 	MTL::ComputePipelineState *get_scatter_clear_bulk_pipeline();
 	MTL::ComputePipelineState *get_status_gather_reduce_pipeline();
+	MTL::ComputePipelineState *get_status_gather_reduce_batch_pipeline();
 
 private:
 	void _ensure_scatter_transfer_pipelines_initialized();
+	void _ensure_status_gather_reduce_pipelines_initialized();
 	Mutex scatter_transfer_pipelines_mutex;
 	NS::SharedPtr<MTL::ComputePipelineState> scatter_copy_pipeline;
 	NS::SharedPtr<MTL::ComputePipelineState> scatter_clear_small_pipeline;
@@ -614,7 +616,9 @@ private:
 	std::atomic<bool> scatter_transfer_pipelines_attempted{ false };
 	Mutex status_gather_reduce_pipeline_mutex;
 	NS::SharedPtr<MTL::ComputePipelineState> status_gather_reduce_pipeline;
+	NS::SharedPtr<MTL::ComputePipelineState> status_gather_reduce_batch_pipeline;
 	std::atomic<MTL::ComputePipelineState *> status_gather_reduce_pipeline_raw{ nullptr };
+	std::atomic<MTL::ComputePipelineState *> status_gather_reduce_batch_pipeline_raw{ nullptr };
 	std::atomic<bool> status_gather_reduce_pipeline_attempted{ false };
 
 protected:
@@ -922,6 +926,10 @@ public:
 			VectorView<WaveStatusGatherDesc> p_gathers,
 			WaveCompletionCallback p_completion_callback,
 			void *p_completion_userdata) override final;
+	virtual bool command_wave_status_gather_batch(
+			CommandBufferID p_cmd_buffer,
+			VectorView<WaveStatusGatherBatchItem> p_items,
+			VectorView<WaveStatusGatherDesc> p_all_gathers) override final;
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) override final;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) override final;

@@ -30,6 +30,8 @@
 
 #include "rendering_device_graph.h"
 
+#include "core/os/os.h"
+
 #define PRINT_RENDER_GRAPH 0
 #define FORCE_FULL_ACCESS_BITS 0
 #define PRINT_RESOURCE_TRACKER_TOTAL 0
@@ -52,6 +54,7 @@ RenderingDeviceGraph::RenderingDeviceGraph() {
 	driver_coalesce_compute_passes = false;
 	driver_uses_level_fences = false;
 	driver_compute_batch_transfers = false;
+	driver_coalesce_compute_transfers = false;
 }
 
 RenderingDeviceGraph::~RenderingDeviceGraph() {
@@ -68,17 +71,43 @@ void RenderingDeviceGraph::_cancel_pending_wave_status_commands() {
 			continue;
 		}
 		const uint32_t off = command_data_offsets[cmd_idx];
-		if (off + sizeof(RecordedWaveStatusGatherCommand) > command_data.size()) {
+		if (off + sizeof(RecordedCommand) > command_data.size()) {
 			continue;
 		}
-		RecordedWaveStatusGatherCommand *cmd = reinterpret_cast<RecordedWaveStatusGatherCommand *>(&command_data[off]);
-		if (cmd->type == RecordedCommand::TYPE_WAVE_STATUS_GATHER && cmd->completion_callback != nullptr) {
-			RDD::WaveCompletionCallback cb = cmd->completion_callback;
-			void *ud = cmd->completion_userdata;
-			const uint64_t seq = cmd->wave_exec_seq;
-			cmd->completion_callback = nullptr;
-			cmd->completion_userdata = nullptr;
-			cb(ud, seq, false, false);
+		RecordedCommand *base = reinterpret_cast<RecordedCommand *>(&command_data[off]);
+		if (base->type == RecordedCommand::TYPE_WAVE_STATUS_GATHER) {
+			if (off + sizeof(RecordedWaveStatusGatherCommand) > command_data.size()) {
+				continue;
+			}
+			RecordedWaveStatusGatherCommand *cmd = static_cast<RecordedWaveStatusGatherCommand *>(base);
+			if (cmd->completion_callback != nullptr) {
+				RDD::WaveCompletionCallback cb = cmd->completion_callback;
+				void *ud = cmd->completion_userdata;
+				const uint64_t seq = cmd->wave_exec_seq;
+				cmd->completion_callback = nullptr;
+				cmd->completion_userdata = nullptr;
+				cb(ud, seq, false, false);
+			}
+		} else if (base->type == RecordedCommand::TYPE_WAVE_STATUS_GATHER_BATCH) {
+			if (off + sizeof(RecordedWaveStatusGatherBatchCommand) > command_data.size()) {
+				continue;
+			}
+			RecordedWaveStatusGatherBatchCommand *cmd = static_cast<RecordedWaveStatusGatherBatchCommand *>(base);
+			const size_t items_end = size_t(off) + sizeof(RecordedWaveStatusGatherBatchCommand) + size_t(cmd->items_count) * sizeof(RDD::WaveStatusGatherBatchItem);
+			if (items_end > command_data.size()) {
+				continue;
+			}
+			RDD::WaveStatusGatherBatchItem *items = cmd->items();
+			for (uint32_t j = 0; j < cmd->items_count; ++j) {
+				if (items[j].completion_callback != nullptr) {
+					RDD::WaveCompletionCallback cb = items[j].completion_callback;
+					void *ud = items[j].completion_userdata;
+					const uint64_t seq = items[j].wave_exec_seq;
+					items[j].completion_callback = nullptr;
+					items[j].completion_userdata = nullptr;
+					cb(ud, seq, false, false);
+				}
+			}
 		}
 	}
 	pending_wave_status_commands.clear();
@@ -2018,7 +2047,7 @@ bool RenderingDeviceGraph::_level_is_all_compute_lists(const RecordedCommandSort
 	for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
 		const uint32_t command_index = p_sorted_commands[i].index;
 		const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[command_index]]);
-		if (command->type != RecordedCommand::TYPE_COMPUTE_LIST) {
+		if (!_is_compute_coalesceable_command(command->type)) {
 			return false;
 		}
 	}
@@ -2033,6 +2062,7 @@ bool RenderingDeviceGraph::_can_coalesce_next_compute_level(const RecordedComman
 			uint64_t(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT) |
 			uint64_t(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT) |
 			uint64_t(RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+	const bool check_prev_stages = !(driver_uses_level_fences && driver_coalesce_compute_transfers);
 	for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
 		const uint32_t command_index = p_sorted_commands[i].index;
 		const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[command_index]]);
@@ -2042,7 +2072,9 @@ bool RenderingDeviceGraph::_can_coalesce_next_compute_level(const RecordedComman
 		// Vulkan has no encoder boundary synchronizing prior copy/graphics passes; if any command
 		// in the next level depends on non-compute stages (e.g. TRANSFER/COPY or GRAPHICS), do not
 		// drop the full pipeline barrier in favor of a compute-only memory barrier.
-		if ((int64_t(command->previous_stages) & ~int64_t(kComputeCoalesceAllowedPrevStages)) != 0) {
+		// On Metal 3 with level fences, any prior frame or closed encoder stage was already
+		// synchronized when the active compute encoder opened via waitForFence + queue order.
+		if (check_prev_stages && (int64_t(command->previous_stages) & ~int64_t(kComputeCoalesceAllowedPrevStages)) != 0) {
 			return false;
 		}
 	}
@@ -2091,7 +2123,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 		}
 		_run_label_command_change(r_command_buffer, command->label_index, p_level, false, true, &p_sorted_commands[i], p_sorted_commands_count - i, r_current_label_index, r_current_label_level);
 
-		if (command->type != RecordedCommand::TYPE_COMPUTE_LIST && r_compute_pass_open) {
+		if (!_is_compute_coalesceable_command(command->type) && r_compute_pass_open) {
 			driver->command_end_compute_pass(r_command_buffer);
 			r_compute_pass_open = false;
 		}
@@ -2114,6 +2146,10 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				driver->command_clear_buffer(r_command_buffer, buffer_clear_command->buffer, buffer_clear_command->offset, buffer_clear_command->size);
 			} break;
 			case RecordedCommand::TYPE_BUFFER_CLEAR_BATCH: {
+				if (driver_coalesce_compute_transfers && !r_compute_pass_open) {
+					driver->command_begin_compute_pass(r_command_buffer);
+					r_compute_pass_open = true;
+				}
 				const RecordedBufferClearBatchCommand *batch_command = reinterpret_cast<const RecordedBufferClearBatchCommand *>(command);
 				const RecordedBufferBatchClear *batch_clears = batch_command->clears();
 				const uint32_t count = batch_command->clears_count;
@@ -2149,6 +2185,10 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 			} break;
 			case RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH:
 			case RecordedCommand::TYPE_BUFFER_UPDATE_BATCH: {
+				if (command->type == RecordedCommand::TYPE_BUFFER_UPDATE_BATCH && driver_coalesce_compute_transfers && !r_compute_pass_open) {
+					driver->command_begin_compute_pass(r_command_buffer);
+					r_compute_pass_open = true;
+				}
 				const RecordedBufferBatchCommand *batch_command = reinterpret_cast<const RecordedBufferBatchCommand *>(command);
 				const RecordedBufferBatchCopy *batch_copies = batch_command->copies();
 				const uint32_t count = batch_command->copies_count;
@@ -2162,6 +2202,10 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				driver_callback_command->callback(driver, r_command_buffer, driver_callback_command->userdata);
 			} break;
 			case RecordedCommand::TYPE_WAVE_STATUS_GATHER: {
+				if (driver_coalesce_compute_transfers && !r_compute_pass_open) {
+					driver->command_begin_compute_pass(r_command_buffer);
+					r_compute_pass_open = true;
+				}
 				RecordedWaveStatusGatherCommand *gather_command = reinterpret_cast<RecordedWaveStatusGatherCommand *>(&command_data[command_data_offset]);
 				RDD::WaveCompletionCallback cb = gather_command->completion_callback;
 				void *ud = gather_command->completion_userdata;
@@ -2184,6 +2228,40 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				}
 				if (!driver_took_cb && cb != nullptr) {
 					cb(ud, seq, false, false);
+				}
+			} break;
+			case RecordedCommand::TYPE_WAVE_STATUS_GATHER_BATCH: {
+				if (driver_coalesce_compute_transfers && !r_compute_pass_open) {
+					driver->command_begin_compute_pass(r_command_buffer);
+					r_compute_pass_open = true;
+				}
+				RecordedWaveStatusGatherBatchCommand *batch_command = reinterpret_cast<RecordedWaveStatusGatherBatchCommand *>(&command_data[command_data_offset]);
+				const uint32_t item_count = batch_command->items_count;
+				thread_local LocalVector<RDD::WaveStatusGatherBatchItem> tls_exec_items;
+				tls_exec_items.resize(item_count);
+				RDD::WaveStatusGatherBatchItem *recorded_items = batch_command->items();
+				bool any_cb = false;
+				for (uint32_t j = 0; j < item_count; ++j) {
+					tls_exec_items[j] = recorded_items[j];
+					if (recorded_items[j].completion_callback != nullptr) {
+						any_cb = true;
+						recorded_items[j].completion_callback = nullptr;
+						recorded_items[j].completion_userdata = nullptr;
+					}
+				}
+				const bool driver_took_cbs = driver->command_wave_status_gather_batch(
+						r_command_buffer,
+						VectorView<RDD::WaveStatusGatherBatchItem>(tls_exec_items.ptr(), item_count),
+						VectorView<RDD::WaveStatusGatherDesc>(batch_command->gathers(), batch_command->gathers_count));
+				if (driver_took_cbs || any_cb || batch_command->gathers_count > 0) {
+					workarounds_state.cb_has_buffer_readback = true;
+				}
+				if (!driver_took_cbs) {
+					for (uint32_t j = 0; j < item_count; ++j) {
+						if (tls_exec_items[j].completion_callback != nullptr) {
+							tls_exec_items[j].completion_callback(tls_exec_items[j].completion_userdata, tls_exec_items[j].wave_exec_seq, false, false);
+						}
+					}
 				}
 			} break;
 			case RecordedCommand::TYPE_RAYTRACING_LIST: {
@@ -2443,6 +2521,7 @@ void RenderingDeviceGraph::_run_label_command_change(RDD::CommandBufferID p_comm
 					case RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH:
 					case RecordedCommand::TYPE_BUFFER_UPDATE_BATCH:
 					case RecordedCommand::TYPE_WAVE_STATUS_GATHER:
+					case RecordedCommand::TYPE_WAVE_STATUS_GATHER_BATCH:
 					case RecordedCommand::TYPE_TEXTURE_CLEAR_COLOR:
 					case RecordedCommand::TYPE_TEXTURE_CLEAR_DEPTH_STENCIL:
 					case RecordedCommand::TYPE_TEXTURE_COPY:
@@ -2661,6 +2740,10 @@ void RenderingDeviceGraph::_print_render_commands(const RecordedCommandSort *p_s
 			case RecordedCommand::TYPE_WAVE_STATUS_GATHER: {
 				const RecordedWaveStatusGatherCommand *gather_command = reinterpret_cast<const RecordedWaveStatusGatherCommand *>(command);
 				print_line(command_index, "LEVEL", command_level, "WAVE STATUS GATHER ITEMS", gather_command->gathers_count);
+			} break;
+			case RecordedCommand::TYPE_WAVE_STATUS_GATHER_BATCH: {
+				const RecordedWaveStatusGatherBatchCommand *batch_command = reinterpret_cast<const RecordedWaveStatusGatherBatchCommand *>(command);
+				print_line(command_index, "LEVEL", command_level, "WAVE STATUS GATHER BATCH WAVES", batch_command->items_count, "ITEMS", batch_command->gathers_count);
 			} break;
 			case RecordedCommand::TYPE_COMPUTE_LIST: {
 				const RecordedComputeListCommand *compute_list_command = reinterpret_cast<const RecordedComputeListCommand *>(command);
@@ -2945,6 +3028,8 @@ void RenderingDeviceGraph::initialize(RDD *p_driver, RenderPassCreationFunction 
 	driver_coalesce_compute_passes = driver->api_trait_get(RDD::API_TRAIT_COALESCE_COMPUTE_PASSES);
 	driver_uses_level_fences = driver->api_trait_get(RDD::API_TRAIT_LEVEL_FENCE_SYNCHRONIZATION);
 	driver_compute_batch_transfers = driver->supports_compute_batch_transfers();
+	static const bool disable_rdg_compute_coalesce = (OS::get_singleton() != nullptr && OS::get_singleton()->get_environment("ANGE_VFX_DISABLE_RDG_COMPUTE_COALESCE") == "1");
+	driver_coalesce_compute_transfers = driver_coalesce_compute_passes && driver_uses_level_fences && driver_compute_batch_transfers && !disable_rdg_compute_coalesce;
 }
 
 void RenderingDeviceGraph::finalize() {
@@ -3275,6 +3360,51 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_wave_status_gather(
 		command->gathers()[i] = p_gathers[i];
 	}
 	if (p_completion_callback != nullptr) {
+		pending_wave_status_commands.push_back(uint32_t(command_index));
+	}
+	if (p_unique_src_trackers.size() > 0) {
+		const ResourceUsage read_usage = driver_compute_batch_transfers ? RESOURCE_USAGE_STORAGE_BUFFER_READ : RESOURCE_USAGE_COPY_FROM;
+		thread_local LocalVector<ResourceUsage> tls_read_usages;
+		if (tls_read_usages.size() < p_unique_src_trackers.size() || tls_read_usages[0] != read_usage) {
+			tls_read_usages.resize(p_unique_src_trackers.size());
+			for (uint32_t i = 0; i < tls_read_usages.size(); ++i) {
+				tls_read_usages[i] = read_usage;
+			}
+		}
+		_add_command_to_graph(const_cast<ResourceTracker **>(p_unique_src_trackers.ptr()), tls_read_usages.ptr(), p_unique_src_trackers.size(), command_index, command);
+	} else {
+		_add_command_to_graph(nullptr, nullptr, 0, command_index, command);
+	}
+	return { graph_instance, uint64_t(tracking_frame), 1, uint32_t(command_index), 0 };
+}
+
+RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_wave_status_gather_batch(
+		VectorView<RDD::WaveStatusGatherBatchItem> p_items,
+		VectorView<RDD::WaveStatusGatherDesc> p_all_gathers,
+		VectorView<ResourceTracker *> p_unique_src_trackers) {
+	if (p_items.size() == 0) {
+		return RecordHandle();
+	}
+	const size_t items_bytes = size_t(p_items.size()) * sizeof(RDD::WaveStatusGatherBatchItem);
+	const size_t gathers_bytes = size_t(p_all_gathers.size()) * sizeof(RDD::WaveStatusGatherDesc);
+	const uint64_t command_size = sizeof(RecordedWaveStatusGatherBatchCommand) + items_bytes + gathers_bytes;
+	int32_t command_index;
+	RecordedWaveStatusGatherBatchCommand *command = static_cast<RecordedWaveStatusGatherBatchCommand *>(_allocate_command(command_size, command_index));
+	command->type = RecordedCommand::TYPE_WAVE_STATUS_GATHER_BATCH;
+	command->self_stages = driver_compute_batch_transfers ? BitField<RDD::PipelineStageBits>(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT) : BitField<RDD::PipelineStageBits>(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT | RDD::PIPELINE_STAGE_COPY_BIT);
+	command->items_count = p_items.size();
+	command->gathers_count = p_all_gathers.size();
+	bool any_cb = false;
+	for (uint32_t i = 0; i < p_items.size(); ++i) {
+		command->items()[i] = p_items[i];
+		if (p_items[i].completion_callback != nullptr) {
+			any_cb = true;
+		}
+	}
+	for (uint32_t i = 0; i < p_all_gathers.size(); ++i) {
+		command->gathers()[i] = p_all_gathers[i];
+	}
+	if (any_cb) {
 		pending_wave_status_commands.push_back(uint32_t(command_index));
 	}
 	if (p_unique_src_trackers.size() > 0) {
@@ -4391,6 +4521,7 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 			2, // TYPE_CAPTURE_TIMESTAMP
 			5, // TYPE_DRIVER_CALLBACK
 			1, // TYPE_WAVE_STATUS_GATHER
+			1, // TYPE_WAVE_STATUS_GATHER_BATCH
 		};
 		static_assert(std_size(PriorityTable) == RecordedCommand::TYPE_MAX, "PriorityTable must have one entry per RecordedCommand::Type");
 
@@ -4410,7 +4541,7 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 			for (uint32_t i = 0; i < command_count; i++) {
 				if (command_degrees[i] == 0) {
 					const RecordedCommand &cmd = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[i]]);
-					if (cmd.type == RecordedCommand::TYPE_COMPUTE_LIST) {
+					if (_is_compute_coalesceable_command(cmd.type)) {
 						ready_compute.push_back(i);
 					} else {
 						ready_other.push_back(i);
@@ -4452,7 +4583,7 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 						command_degree--;
 						if (command_degree == 0) {
 							const RecordedCommand &adj_cmd = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[command_list_node.command_index]]);
-							if (adj_cmd.type == RecordedCommand::TYPE_COMPUTE_LIST) {
+							if (_is_compute_coalesceable_command(adj_cmd.type)) {
 								ready_compute.push_back(command_list_node.command_index);
 							} else {
 								ready_other.push_back(command_list_node.command_index);

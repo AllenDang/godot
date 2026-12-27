@@ -379,6 +379,12 @@ private:
 	void _compute_set_dirty_state();
 	void _compute_bind_uniform_sets();
 	void _bind_uniforms_argument_buffers_compute(MDUniformSet *p_set, MDShader *p_shader, uint32_t p_set_index, uint32_t p_dynamic_offsets);
+	_FORCE_INLINE_ void _compute_emit_buffer_barrier_if_needed(MTL::ComputeCommandEncoder *p_enc) {
+		if (!compute.barrier_since_last_compute_write) {
+			p_enc->memoryBarrier(MTL::BarrierScopeBuffers);
+			compute.barrier_since_last_compute_write = true;
+		}
+	}
 
 protected:
 	void mark_push_constants_dirty() override;
@@ -572,6 +578,7 @@ public:
 		uint8_t last_push_data[MAX_PUSH_CONSTANT_SIZE] = {};
 		bool current_pipeline_writes_texture = false;
 		bool wrote_texture_since_barrier = false;
+		bool barrier_since_last_compute_write = false;
 
 		_FORCE_INLINE_ void reset();
 		void end_encoding();
@@ -693,6 +700,9 @@ public:
 			VectorView<RDD::WaveStatusGatherDesc> p_gathers,
 			RDD::WaveCompletionCallback p_completion_callback,
 			void *p_completion_userdata) override;
+	bool wave_status_gather_batch(
+			VectorView<RDD::WaveStatusGatherBatchItem> p_items,
+			VectorView<RDD::WaveStatusGatherDesc> p_all_gathers) override;
 	void copy_texture(RDD::TextureID p_src_texture, RDD::TextureID p_dst_texture, VectorView<RDD::TextureCopyRegion> p_regions) override;
 	void copy_buffer_to_texture(RDD::BufferID p_src_buffer, RDD::TextureID p_dst_texture, VectorView<RDD::BufferTextureCopyRegion> p_regions) override;
 	void copy_texture_to_buffer(RDD::TextureID p_src_texture, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferTextureCopyRegion> p_regions) override;
