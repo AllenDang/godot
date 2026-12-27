@@ -3345,9 +3345,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 						item.desc_offset = tls_deferred_gather_descs.size();
 						item.desc_count = bank.status_gathers.size();
 						if (item.desc_count > 0u) {
-							const uint32_t old_sz = tls_deferred_gather_descs.size();
-							tls_deferred_gather_descs.resize_uninitialized(old_sz + item.desc_count);
-							std::memcpy(tls_deferred_gather_descs.ptr() + old_sz, bank.status_gathers.ptr(), size_t(item.desc_count) * sizeof(RDD::WaveStatusGatherDesc));
+							tls_deferred_gather_descs.reserve(tls_deferred_gather_descs.size() + item.desc_count);
+							for (uint32_t di = 0; di < item.desc_count; ++di) {
+								tls_deferred_gather_descs.push_back(bank.status_gathers[di]);
+							}
 						}
 						if (wave->status_ring_buf.id != 0) {
 							tls_deferred_dst_bufs.insert(wave->status_ring_buf.id);
