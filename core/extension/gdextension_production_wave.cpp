@@ -1828,6 +1828,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			bank.set_patch_offsets.reserve(est_sets + (est_sets >> 1));
 		}
 		LocalVector<RDD::UniformSetID> run_ids;
+		const RDD::DriverWorkarounds workarounds = rd->driver != nullptr ? rd->driver->get_driver_workarounds() : RDD::DriverWorkarounds();
+		const bool keep_pipeline_across_levels = (rd->driver != nullptr &&
+				workarounds.max_barriers_per_command_buffer == 0 &&
+				workarounds.max_dispatches_per_command_buffer == 0);
 		uint32_t prev_level = UINT32_MAX;
 		RDD::PipelineID last_pipeline;
 		for (uint32_t k = 0; k < bank_disps.size(); ++k) {
@@ -1850,10 +1854,16 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					bank.compute_list.emit_memory_barrier_compute_only();
 				}
 				++bank.barrier_count;
-				// Reset pipeline tracking across wave-level boundaries so the first dispatch of
-				// the next level always emits TYPE_BIND_PIPELINE (+ uniform sets + push constants),
-				// keeping every wave level self-contained across intra-list VkCommandBuffer splits.
-				last_pipeline = RDD::PipelineID();
+				// Reset pipeline tracking across wave-level boundaries on backends that may
+				// split command buffers intra-list (max_barriers_per_command_buffer > 0 or
+				// max_dispatches_per_command_buffer > 0) so every wave level starts
+				// self-contained. Backends without intra-list command buffer splits preserve
+				// the bound compute pipeline across in-place compute memory barriers, so
+				// consecutive levels sharing a pipeline can skip the redundant
+				// TYPE_BIND_PIPELINE instruction.
+				if (!keep_pipeline_across_levels) {
+					last_pipeline = RDD::PipelineID();
+				}
 			}
 			prev_level = pd.level;
 

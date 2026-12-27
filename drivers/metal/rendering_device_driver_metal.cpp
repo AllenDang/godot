@@ -2709,6 +2709,21 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 
 		cs->local = MTL::Size(refl.compute_local_size[0], refl.compute_local_size[1], refl.compute_local_size[2]);
 		cs->has_specialization_constants = !refl.specialization_constants.is_empty();
+		bool writes_tex = false;
+		for (uint32_t s = 0; s < uint32_t(cs->sets.size()) && !writes_tex; ++s) {
+			const LocalVector<UniformInfo> &set_uniforms = cs->sets[s].uniforms;
+			for (uint32_t u = 0; u < set_uniforms.size(); ++u) {
+				const UniformInfo &ui = set_uniforms[u];
+				if ((ui.usage & MTL::ResourceUsageWrite) != 0 &&
+						(ui.dataType == MTL::DataTypeTexture ||
+								ui.slot.texture != UINT32_MAX ||
+								ui.arg_buffer.texture != UINT32_MAX)) {
+					writes_tex = true;
+					break;
+				}
+			}
+		}
+		cs->writes_texture = writes_tex;
 		if (prewarmed_state || (cs->kernel && cs->kernel->get_cache_key() != nullptr)) {
 			cs->library_key = prewarmed_state ? prewarmed_key : *cs->kernel->get_cache_key();
 			cs->cached_unspecialized_pso = std::move(prewarmed_state);
@@ -3041,7 +3056,7 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 			if (unified_shared && _arg_buffer_arena.allocate(shader_set.buffer_size, allocator, base_hazard_tracking, _enable_debug_labels, arena_buf, arena_off, arena_bucket, arena_chunk)) {
 				if (shader_set.buffer_sizes.resource_count != 0 &&
 						!shader_set.buffer_sizes.write_address(arg_buffer_data.ptrw(), arena_buf->gpuAddress(), arena_off)) {
-					_arg_buffer_arena.release(arena_bucket, arena_chunk, arena_off);
+					_arg_buffer_arena.release(arena_bucket, arena_chunk, arena_off, next_native_call_serial.load(std::memory_order_acquire));
 					memdelete(set);
 					ERR_FAIL_V_MSG(UniformSetID(), "Metal buffer-size table address overflow.");
 				}
@@ -3143,18 +3158,33 @@ bool RenderingDeviceDriverMetal::MDArgBufferArena::allocate(uint32_t p_size, Met
 	if (!fl.is_empty()) {
 		const FreeSlot slot = fl[fl.size() - 1];
 		fl.remove_at(fl.size() - 1);
-		r_buffer = chunks[slot.chunk_index].buffer.buffer.get();
+		Chunk &c = chunks[slot.chunk_index];
+		DEV_ASSERT(c.buffer.buffer.get() != nullptr);
+		c.live_count++;
+		c.empty_epoch = 0;
+		c.empty_serial = 0;
+		r_buffer = c.buffer.buffer.get();
 		r_offset = slot.offset;
 		r_bucket = bucket;
 		r_chunk = slot.chunk_index;
 		return true;
 	}
 
+	uint32_t reuse_idx = UINT32_MAX;
 	for (uint32_t ci = 0; ci < chunks.size(); ci++) {
 		Chunk &c = chunks[ci];
+		if (!c.buffer.buffer) {
+			if (reuse_idx == UINT32_MAX) {
+				reuse_idx = ci;
+			}
+			continue;
+		}
 		const uint32_t aligned_head = round_up_to_alignment(c.head, min_align);
-		if (aligned_head + slot_size <= CHUNK_SIZE) {
+		if (aligned_head <= c.capacity && slot_size <= c.capacity - aligned_head) {
 			c.head = aligned_head + slot_size;
+			c.live_count++;
+			c.empty_epoch = 0;
+			c.empty_serial = 0;
 			r_buffer = c.buffer.buffer.get();
 			r_offset = aligned_head;
 			r_bucket = bucket;
@@ -3163,13 +3193,15 @@ bool RenderingDeviceDriverMetal::MDArgBufferArena::allocate(uint32_t p_size, Met
 		}
 	}
 
-	if (chunks.size() >= UINT16_MAX) {
+	if (reuse_idx == UINT32_MAX && chunks.size() >= UINT16_MAX) {
 		r_bucket = UINT16_MAX;
 		return false;
 	}
 
+	const uint32_t aligned_needed = round_up_to_alignment(slot_size, min_align);
+	const uint32_t alloc_chunk_size = MAX(chunk_size, aligned_needed);
 	Chunk new_chunk;
-	new_chunk.buffer = p_allocator->new_buffer(CHUNK_SIZE, p_base_hazard_tracking | MTL::ResourceStorageModeShared | MTL::ResourceCPUCacheModeWriteCombined);
+	new_chunk.buffer = p_allocator->new_buffer(alloc_chunk_size, p_base_hazard_tracking | MTL::ResourceStorageModeShared | MTL::ResourceCPUCacheModeWriteCombined);
 	if (!new_chunk.buffer.buffer) {
 		r_bucket = UINT16_MAX;
 		return false;
@@ -3178,8 +3210,18 @@ bool RenderingDeviceDriverMetal::MDArgBufferArena::allocate(uint32_t p_size, Met
 		new_chunk.buffer.buffer->setLabel(MTLSTR("Argument Buffer Arena"));
 	}
 	new_chunk.head = slot_size;
-	const uint16_t chunk_idx = static_cast<uint16_t>(chunks.size());
-	chunks.push_back(std::move(new_chunk));
+	new_chunk.capacity = alloc_chunk_size;
+	new_chunk.live_count = 1;
+	new_chunk.empty_epoch = 0;
+	new_chunk.empty_serial = 0;
+	uint16_t chunk_idx = 0;
+	if (reuse_idx != UINT32_MAX) {
+		chunk_idx = static_cast<uint16_t>(reuse_idx);
+		chunks[reuse_idx] = std::move(new_chunk);
+	} else {
+		chunk_idx = static_cast<uint16_t>(chunks.size());
+		chunks.push_back(std::move(new_chunk));
+	}
 	r_buffer = chunks[chunk_idx].buffer.buffer.get();
 	r_offset = 0;
 	r_bucket = bucket;
@@ -3187,12 +3229,119 @@ bool RenderingDeviceDriverMetal::MDArgBufferArena::allocate(uint32_t p_size, Met
 	return true;
 }
 
-void RenderingDeviceDriverMetal::MDArgBufferArena::release(uint16_t p_bucket, uint16_t p_chunk, uint32_t p_offset) {
+void RenderingDeviceDriverMetal::MDArgBufferArena::release(uint16_t p_bucket, uint16_t p_chunk, uint32_t p_offset, uint64_t p_current_serial) {
 	if (p_bucket >= BUCKET_COUNT) {
 		return;
 	}
 	MutexLock lock(mutex);
-	free_lists[p_bucket].push_back({ p_chunk, p_offset });
+	if (p_chunk < chunks.size() && chunks[p_chunk].buffer.buffer) {
+		Chunk &c = chunks[p_chunk];
+		if (c.live_count > 0) {
+			c.live_count--;
+		}
+		if (c.live_count == 0) {
+			c.empty_epoch = idle_epoch;
+			c.empty_serial = p_current_serial;
+		}
+		free_lists[p_bucket].push_back({ p_chunk, p_offset });
+	}
+}
+
+void RenderingDeviceDriverMetal::MDArgBufferArena::trim_idle(MetalAllocator *p_allocator, uint64_t p_min_idle_epochs, uint64_t p_min_inflight_serial, uint64_t p_snapshot_next_serial, bool p_all_gpu_idle) {
+	LocalVector<MetalBuffer> to_free;
+	{
+		MutexLock lock(mutex);
+		const uint64_t epoch = ++idle_epoch;
+		if (p_allocator == nullptr || chunks.is_empty()) {
+			return;
+		}
+		LocalVector<uint8_t> reclaimed;
+		bool any_reclaimed = false;
+		for (uint32_t ci = 0; ci < chunks.size(); ci++) {
+			Chunk &c = chunks[ci];
+			if (!c.buffer.buffer || c.live_count != 0) {
+				continue;
+			}
+			if (epoch < c.empty_epoch || (epoch - c.empty_epoch) < p_min_idle_epochs) {
+				continue;
+			}
+			// Reject any chunk emptied after the GPU-state snapshot was taken (TOCTOU guard)
+			// or while any command buffer submitted up to and including the frame when this
+			// chunk became empty could still be in flight on the GPU.
+			if (c.empty_serial > p_snapshot_next_serial) {
+				continue;
+			}
+			if (!p_all_gpu_idle && p_min_inflight_serial <= c.empty_serial) {
+				continue;
+			}
+			if (!any_reclaimed) {
+				reclaimed.resize_initialized(chunks.size());
+				any_reclaimed = true;
+			}
+			reclaimed[ci] = 1;
+			to_free.push_back(std::move(c.buffer));
+			c.buffer = MetalBuffer();
+			c.head = 0;
+			c.capacity = 0;
+			c.empty_epoch = 0;
+			c.empty_serial = 0;
+		}
+		if (any_reclaimed) {
+			for (uint32_t b = 0; b < BUCKET_COUNT; b++) {
+				LocalVector<FreeSlot> &fl = free_lists[b];
+				uint32_t write_idx = 0;
+				for (uint32_t i = 0; i < fl.size(); i++) {
+					const FreeSlot &slot = fl[i];
+					if (slot.chunk_index < reclaimed.size() && reclaimed[slot.chunk_index] != 0) {
+						continue;
+					}
+					if (write_idx != i) {
+						fl[write_idx] = slot;
+					}
+					write_idx++;
+				}
+				fl.resize(write_idx);
+			}
+		}
+	}
+	if (!to_free.is_empty()) {
+		NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		for (MetalBuffer &buf : to_free) {
+			p_allocator->free_buffer(buf);
+		}
+	}
+}
+
+void RenderingDeviceDriverMetal::_trim_arg_buffer_arena_idle() {
+	if (allocator == nullptr) {
+		return;
+	}
+	uint64_t snapshot_next_serial = 0;
+	uint64_t min_inflight_serial = 0;
+	bool all_gpu_idle = false;
+	{
+		MutexLock lock(completion_records_mutex);
+		if (open_command_buffers.load(std::memory_order_acquire) != 0u ||
+				submitting_command_buffers.load(std::memory_order_acquire) != 0u) {
+			// Skip trimming and do not advance idle_epoch while any command buffer is
+			// open/recording or mid-submission (between serial reservation and
+			// completion-record registration).
+			return;
+		}
+		snapshot_next_serial = next_native_call_serial.load(std::memory_order_acquire);
+		min_inflight_serial = snapshot_next_serial;
+		all_gpu_idle = true;
+		for (const CompletionRecord *record : completion_records) {
+			if (record != nullptr && !record->completed.load(std::memory_order_acquire)) {
+				all_gpu_idle = false;
+				if (record->serial < min_inflight_serial) {
+					min_inflight_serial = record->serial;
+				}
+			}
+		}
+	}
+	const uint64_t min_idle_epochs = tight_4gb_ios ? 2u : MAX(uint64_t(_frame_count) + 1u, 4u);
+	_arg_buffer_arena.trim_idle(allocator, min_idle_epochs, min_inflight_serial, snapshot_next_serial, all_gpu_idle);
 }
 
 void RenderingDeviceDriverMetal::MDArgBufferArena::clear(MetalAllocator *p_allocator) {
@@ -3202,7 +3351,9 @@ void RenderingDeviceDriverMetal::MDArgBufferArena::clear(MetalAllocator *p_alloc
 	}
 	if (p_allocator != nullptr) {
 		for (uint32_t i = 0; i < chunks.size(); i++) {
-			p_allocator->free_buffer(chunks[i].buffer);
+			if (chunks[i].buffer.buffer) {
+				p_allocator->free_buffer(chunks[i].buffer);
+			}
 		}
 	}
 	chunks.clear();
@@ -3212,7 +3363,7 @@ void RenderingDeviceDriverMetal::uniform_set_free(UniformSetID p_uniform_set) {
 	NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	MDUniformSet *obj = (MDUniformSet *)p_uniform_set.id;
 	if (obj->arg_arena_bucket != UINT16_MAX) {
-		_arg_buffer_arena.release(obj->arg_arena_bucket, obj->arg_arena_chunk, obj->arg_buffer_offset);
+		_arg_buffer_arena.release(obj->arg_arena_bucket, obj->arg_arena_chunk, obj->arg_buffer_offset, next_native_call_serial.load(std::memory_order_acquire));
 	} else if (obj->arg_buffer.buffer) {
 		allocator->free_buffer(obj->arg_buffer);
 	}
@@ -6739,6 +6890,7 @@ void RenderingDeviceDriverMetal::_tick_local_idle_maintenance() {
 	_ios_maybe_relief_after_cold_pso_burst(tick_frame);
 #endif
 	if (allocator != nullptr) {
+		_trim_arg_buffer_arena_idle();
 		allocator->trim_idle();
 	}
 }
@@ -8559,6 +8711,7 @@ void RenderingDeviceDriverMetal::begin_segment(uint32_t p_frame_index, uint32_t 
 #endif
 	}
 	if (allocator != nullptr && (is_local_rendering_device() || effective_frame != prev_segment_frame || effective_frame == 0u)) {
+		_trim_arg_buffer_arena_idle();
 		allocator->trim_idle();
 	}
 	if (!is_local_rendering_device() && advanced_real_frame) {
@@ -9865,6 +10018,13 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 
 	device_properties = memnew(MetalDeviceProperties(device));
 	_arg_buffer_arena.min_align = MAX(64u, (uint32_t)device_properties->limits.minUniformBufferOffsetAlignment);
+#if defined(IOS_ENABLED)
+	_arg_buffer_arena.chunk_size = tight_4gb_ios ? MDArgBufferArena::IOS_4GB_CHUNK_SIZE : MDArgBufferArena::IOS_CHUNK_SIZE;
+#elif defined(APPLE_EMBEDDED_ENABLED)
+	_arg_buffer_arena.chunk_size = MDArgBufferArena::IOS_CHUNK_SIZE;
+#else
+	_arg_buffer_arena.chunk_size = MDArgBufferArena::DEFAULT_CHUNK_SIZE;
+#endif
 	pixel_formats = memnew(PixelFormats(device, device_properties->features));
 	device_profile = device_profile_from_properties(device_properties);
 	resource_cache = std::make_unique<MDResourceCache>(device, *pixel_formats, device_properties->limits.maxPerStageBufferCount);

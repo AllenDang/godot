@@ -347,6 +347,7 @@ private:
 	NS::SharedPtr<MTL::CommandBuffer> commandBuffer;
 	uint64_t queue_order_wait_value = 0;
 	bool state_begin = false;
+	bool tracked_open = false;
 
 	MTL::CommandBuffer *command_buffer();
 

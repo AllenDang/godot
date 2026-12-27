@@ -347,6 +347,17 @@ uint32_t RenderingDeviceDriverMetal::qualification_native_call_bound_for_profile
 	return _qualification_native_call_bound_for_profile_impl(p_main_slots, p_worker_slots, p_frames, false);
 }
 Error RenderingDeviceDriverMetal::_execute_and_present_common(CommandQueueID queue, VectorView<SemaphoreID> waits, VectorView<CommandBufferID> commands, VectorView<SemaphoreID> signals, FenceID fence_id, VectorView<SwapChainID> swaps, bool barriers) {
+	struct SubmittingGuard {
+		std::atomic<uint32_t> &counter;
+		explicit SubmittingGuard(std::atomic<uint32_t> &p_counter) :
+				counter(p_counter) {
+			counter.fetch_add(1u, std::memory_order_acq_rel);
+		}
+		~SubmittingGuard() {
+			counter.fetch_sub(1u, std::memory_order_acq_rel);
+		}
+	} submitting_guard(submitting_command_buffers);
+
 	QueueCallReport report;
 	report.present_attempted = swaps.size() > 0;
 	if (commands.size() == 0) {

@@ -155,7 +155,12 @@ struct API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) MDCached
 /// When the current buffer is exhausted, a new buffer is allocated.
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) MDRingBuffer {
 public:
+#if defined(IOS_ENABLED)
+	static constexpr uint32_t DEFAULT_BUFFER_SIZE = 128 * 1024;
+#else
 	static constexpr uint32_t DEFAULT_BUFFER_SIZE = 512 * 1024;
+#endif
+	static constexpr uint32_t MAX_SINGLE_ALLOCATION_SIZE = 4u * 1024u * 1024u;
 	static constexpr uint32_t MIN_BLOCK_SIZE = 16;
 	static constexpr uint32_t ALIGNMENT = 16;
 	static constexpr uint32_t IDLE_RESET_SHRINK_THRESHOLD = 4;
@@ -177,12 +182,17 @@ private:
 	uint32_t current_segment = 0;
 	uint32_t buffer_size = DEFAULT_BUFFER_SIZE;
 	uint32_t idle_resets = 0;
+	uint32_t oversized_idle_resets = 0;
 	uint32_t max_used_during_idle = 1;
 
-	_FORCE_INLINE_ uint32_t alloc_segment() {
-		MetalBuffer segment = allocator->new_buffer(buffer_size, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked);
+	_FORCE_INLINE_ uint32_t alloc_segment(uint32_t p_min_size = 0) {
+		const uint32_t seg_size = MAX(buffer_size, p_min_size);
+		MetalBuffer segment = allocator->new_buffer(seg_size, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked);
 		MTL::Buffer *buffer = segment.buffer.get();
-		segments.push_back(segment);
+		if (unlikely(buffer == nullptr)) {
+			return UINT32_MAX;
+		}
+		segments.push_back(std::move(segment));
 		cached_buffers.push_back(MDCachedBuffer(buffer));
 		heads.push_back(0);
 
@@ -208,21 +218,29 @@ public:
 	/// Allocates a block of memory from the ring buffer.
 	/// Returns an Allocation with the pointer, buffer, and offset.
 	_FORCE_INLINE_ Allocation allocate(uint32_t p_size) {
+		if (unlikely(p_size > UINT32_MAX - (ALIGNMENT - 1))) {
+			return Allocation{};
+		}
 		p_size = MAX(p_size, MIN_BLOCK_SIZE);
 		p_size = (p_size + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
 
 		if (cached_buffers.is_empty()) {
-			alloc_segment();
+			const uint32_t seg = alloc_segment(p_size);
+			if (unlikely(seg == UINT32_MAX)) {
+				return Allocation{};
+			}
+			current_segment = seg;
 		}
 
 		uint32_t aligned_head = (heads[current_segment] + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
 
-		if (aligned_head + p_size > buffer_size) {
+		if (aligned_head > cached_buffers[current_segment].length ||
+				p_size > cached_buffers[current_segment].length - aligned_head) {
 			// Current segment exhausted, try to find one with space or allocate new.
 			bool found = false;
 			for (uint32_t i = 0; i < cached_buffers.size(); i++) {
 				uint32_t ah = (heads[i] + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
-				if (ah + p_size <= buffer_size) {
+				if (ah <= cached_buffers[i].length && p_size <= cached_buffers[i].length - ah) {
 					current_segment = i;
 					aligned_head = ah;
 					found = true;
@@ -231,7 +249,11 @@ public:
 			}
 
 			if (!found) {
-				current_segment = alloc_segment();
+				const uint32_t seg = alloc_segment(p_size);
+				if (unlikely(seg == UINT32_MAX)) {
+					return Allocation{};
+				}
+				current_segment = seg;
 				aligned_head = 0;
 			}
 		}
@@ -280,6 +302,43 @@ public:
 		} else {
 			idle_resets = 0;
 			max_used_during_idle = 1;
+		}
+		bool has_oversized = false;
+		bool any_oversized_needed = false;
+		for (uint32_t i = 0; i < cached_buffers.size(); i++) {
+			if (cached_buffers[i].length > buffer_size) {
+				has_oversized = true;
+				if (heads[i] > buffer_size) {
+					any_oversized_needed = true;
+					break;
+				}
+			}
+		}
+		if (has_oversized && !any_oversized_needed) {
+			oversized_idle_resets++;
+			if (oversized_idle_resets >= IDLE_RESET_SHRINK_THRESHOLD) {
+				uint32_t write_idx = 0;
+				for (uint32_t i = 0; i < segments.size(); i++) {
+					if (cached_buffers[i].length > buffer_size) {
+						if (allocator != nullptr) {
+							allocator->free_buffer(segments[i]);
+						}
+					} else {
+						if (write_idx != i) {
+							segments[write_idx] = std::move(segments[i]);
+							cached_buffers[write_idx] = cached_buffers[i];
+							heads[write_idx] = heads[i];
+						}
+						write_idx++;
+					}
+				}
+				segments.resize(write_idx);
+				cached_buffers.resize(write_idx);
+				heads.resize(write_idx);
+				oversized_idle_resets = 0;
+			}
+		} else {
+			oversized_idle_resets = 0;
 		}
 		for (uint32_t &head : heads) {
 			head = 0;
@@ -1079,6 +1138,7 @@ public:
 	std::shared_ptr<MDLibrary> kernel;
 	bool has_specialization_constants = false;
 	bool has_library_key = false;
+	bool writes_texture = false;
 	SHA256Digest library_key = {};
 	NS::SharedPtr<MTL::ComputePipelineState> cached_unspecialized_pso;
 
