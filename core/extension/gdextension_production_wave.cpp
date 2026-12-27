@@ -32,6 +32,7 @@
 
 #include "core/extension/gdextension_qualification_internal.h"
 #include "core/extension/gdextension_scene_late_depth.h"
+#include "core/os/os.h"
 #include "core/os/thread.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_device.h"
@@ -3218,6 +3219,58 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 #endif
 
 		// Cmd 2 & Cmd 3: Emit each wave's precompiled compute list and StatusRing gather in exact order.
+		// When compute batch transfers are supported (and not disabled via kill-switch), defer
+		// hazard-free StatusRing gathers across waves in this group and emit ONE batched gather.
+		static const bool disable_batch_status_gather =
+				(OS::get_singleton() != nullptr && OS::get_singleton()->get_environment("ANGE_VFX_DISABLE_METAL_BATCH_STATUS_GATHER") == "1");
+		const bool allow_batch_status_gather = !disable_batch_status_gather &&
+				tls_pending_waves.size() > 1u &&
+				rd->driver != nullptr &&
+				rd->driver->supports_compute_batch_transfers();
+
+		thread_local LocalVector<RDD::WaveStatusGatherBatchItem> tls_deferred_gather_items;
+		thread_local LocalVector<RDD::WaveStatusGatherDesc> tls_deferred_gather_descs;
+		thread_local LocalVector<RDG::ResourceTracker *> tls_deferred_src_trackers;
+		thread_local HashSet<RDG::ResourceTracker *> tls_deferred_src_tracker_set;
+		thread_local HashSet<uint64_t> tls_deferred_dst_bufs;
+		tls_deferred_gather_items.clear();
+		tls_deferred_gather_descs.clear();
+		tls_deferred_src_trackers.clear();
+		tls_deferred_src_tracker_set.clear();
+		tls_deferred_dst_bufs.clear();
+
+		auto flush_deferred_gathers = [&]() {
+			const uint32_t n = tls_deferred_gather_items.size();
+			if (n == 0u) {
+				return;
+			}
+			if (n == 1u) {
+				const RDD::WaveStatusGatherBatchItem &it = tls_deferred_gather_items[0];
+				const RDD::WaveStatusGatherDesc *desc_ptr = (it.desc_count > 0u) ? (tls_deferred_gather_descs.ptr() + it.desc_offset) : nullptr;
+				rd->draw_graph.add_wave_status_gather(
+						it.dst_status_buffer,
+						it.dst_slot_byte_offset,
+						it.wave_exec_seq,
+						it.fault_count,
+						it.gate_count,
+						it.count_count,
+						VectorView<RDD::WaveStatusGatherDesc>(desc_ptr, it.desc_count),
+						VectorView<RDG::ResourceTracker *>(tls_deferred_src_trackers.ptr(), tls_deferred_src_trackers.size()),
+						it.completion_callback,
+						it.completion_userdata);
+			} else {
+				rd->draw_graph.add_wave_status_gather_batch(
+						VectorView<RDD::WaveStatusGatherBatchItem>(tls_deferred_gather_items.ptr(), n),
+						VectorView<RDD::WaveStatusGatherDesc>(tls_deferred_gather_descs.ptr(), tls_deferred_gather_descs.size()),
+						VectorView<RDG::ResourceTracker *>(tls_deferred_src_trackers.ptr(), tls_deferred_src_trackers.size()));
+			}
+			tls_deferred_gather_items.clear();
+			tls_deferred_gather_descs.clear();
+			tls_deferred_src_trackers.clear();
+			tls_deferred_src_tracker_set.clear();
+			tls_deferred_dst_bufs.clear();
+		};
+
 		for (uint32_t wi = 0; wi < tls_pending_waves.size(); ++wi) {
 			const PendingWaveExec &pw = tls_pending_waves[wi];
 			const AngeProductionWaveExecuteInputV1 &in = p_input->inputs[pw.input_index];
@@ -3226,6 +3279,32 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 			const CompiledProductionWave::BankPlan &bank = wave->banks[pw.parity_bank];
 
 			if (bank.dispatch_count > 0u) {
+				// Hazard check: if this wave writes any buffer currently awaited by a deferred
+				// StatusRing gather from an earlier wave, flush deferred gathers before this wave runs.
+				if (!tls_deferred_src_tracker_set.is_empty()) {
+					bool write_hazard = false;
+					const uint32_t cl_tr_count = bank.compute_list.trackers.size();
+					for (uint32_t ti = 0; ti < cl_tr_count; ++ti) {
+						RDG::ResourceTracker *tr = bank.compute_list.trackers[ti];
+						if (tr && RDG::is_write_usage(bank.compute_list.usages[ti]) && tls_deferred_src_tracker_set.has(tr)) {
+							write_hazard = true;
+							break;
+						}
+					}
+					if (!write_hazard && pw.extra_count > 0u) {
+						for (uint32_t ti = 0; ti < pw.extra_count; ++ti) {
+							RDG::ResourceTracker *tr = tls_batch_extra_trackers[pw.extra_begin + ti];
+							if (tr && RDG::is_write_usage(tls_batch_extra_usages[pw.extra_begin + ti]) && tls_deferred_src_tracker_set.has(tr)) {
+								write_hazard = true;
+								break;
+							}
+						}
+					}
+					if (write_hazard) {
+						flush_deferred_gathers();
+					}
+				}
+
 				const RDG::PrecompiledComputeListPatch *patch_ptr = pw.patches_count > 0u ? (tls_batch_patches.ptr() + pw.patches_begin) : nullptr;
 				RDG::ResourceTracker *const *extra_tr_ptr = pw.extra_count > 0u ? (tls_batch_extra_trackers.ptr() + pw.extra_begin) : nullptr;
 				const RDG::ResourceUsage *extra_us_ptr = pw.extra_count > 0u ? (tls_batch_extra_usages.ptr() + pw.extra_begin) : nullptr;
@@ -3245,31 +3324,72 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 				ticket->parity_bank = pw.parity_bank;
 				ticket->has_status_ring = wave->status_ring_enabled;
 
-				if (wave->status_ring_enabled) {
-					const uint64_t status_slot_off = uint64_t(pw.ring_slot) * uint64_t(wave->status_slot_stride);
-					rd->draw_graph.add_wave_status_gather(
-							wave->status_ring_buf,
-							status_slot_off,
-							in.wave_exec_seq,
-							wave->shared_state->bank_fault_count[pw.parity_bank],
-							wave->shared_state->bank_gate_count[pw.parity_bank],
-							wave->shared_state->bank_count_count[pw.parity_bank],
-							VectorView(bank.status_gathers.ptr(), bank.status_gathers.size()),
-							VectorView(bank.status_src_trackers.ptr(), bank.status_src_trackers.size()),
-							&wave_completion_callback,
-							ticket);
+				const bool untrackable_status_src = wave->status_ring_enabled &&
+						!bank.status_gathers.is_empty() &&
+						bank.status_src_trackers.is_empty();
+				if (allow_batch_status_gather && !untrackable_status_src) {
+					if (wave->status_ring_enabled && wave->status_ring_buf.id != 0 &&
+							tls_deferred_dst_bufs.has(wave->status_ring_buf.id)) {
+						flush_deferred_gathers();
+					}
+					RDD::WaveStatusGatherBatchItem item;
+					item.wave_exec_seq = in.wave_exec_seq;
+					item.completion_callback = &wave_completion_callback;
+					item.completion_userdata = ticket;
+					if (wave->status_ring_enabled) {
+						item.dst_status_buffer = wave->status_ring_buf;
+						item.dst_slot_byte_offset = uint64_t(pw.ring_slot) * uint64_t(wave->status_slot_stride);
+						item.fault_count = wave->shared_state->bank_fault_count[pw.parity_bank];
+						item.gate_count = wave->shared_state->bank_gate_count[pw.parity_bank];
+						item.count_count = wave->shared_state->bank_count_count[pw.parity_bank];
+						item.desc_offset = tls_deferred_gather_descs.size();
+						item.desc_count = bank.status_gathers.size();
+						if (item.desc_count > 0u) {
+							tls_deferred_gather_descs.reserve(tls_deferred_gather_descs.size() + item.desc_count);
+							for (uint32_t di = 0; di < item.desc_count; ++di) {
+								tls_deferred_gather_descs.push_back(bank.status_gathers[di]);
+							}
+						}
+						if (wave->status_ring_buf.id != 0) {
+							tls_deferred_dst_bufs.insert(wave->status_ring_buf.id);
+						}
+						for (uint32_t ti = 0; ti < bank.status_src_trackers.size(); ++ti) {
+							RDG::ResourceTracker *tr = bank.status_src_trackers[ti];
+							if (tr && !tls_deferred_src_tracker_set.has(tr)) {
+								tls_deferred_src_tracker_set.insert(tr);
+								tls_deferred_src_trackers.push_back(tr);
+							}
+						}
+					}
+					tls_deferred_gather_items.push_back(item);
 				} else {
-					rd->draw_graph.add_wave_status_gather(
-							RDD::BufferID(),
-							0u,
-							in.wave_exec_seq,
-							0u,
-							0u,
-							0u,
-							VectorView<RDD::WaveStatusGatherDesc>(),
-							VectorView<RDG::ResourceTracker *>(),
-							&wave_completion_callback,
-							ticket);
+					flush_deferred_gathers();
+					if (wave->status_ring_enabled) {
+						const uint64_t status_slot_off = uint64_t(pw.ring_slot) * uint64_t(wave->status_slot_stride);
+						rd->draw_graph.add_wave_status_gather(
+								wave->status_ring_buf,
+								status_slot_off,
+								in.wave_exec_seq,
+								wave->shared_state->bank_fault_count[pw.parity_bank],
+								wave->shared_state->bank_gate_count[pw.parity_bank],
+								wave->shared_state->bank_count_count[pw.parity_bank],
+								VectorView(bank.status_gathers.ptr(), bank.status_gathers.size()),
+								VectorView(bank.status_src_trackers.ptr(), bank.status_src_trackers.size()),
+								&wave_completion_callback,
+								ticket);
+					} else {
+						rd->draw_graph.add_wave_status_gather(
+								RDD::BufferID(),
+								0u,
+								in.wave_exec_seq,
+								0u,
+								0u,
+								0u,
+								VectorView<RDD::WaveStatusGatherDesc>(),
+								VectorView<RDG::ResourceTracker *>(),
+								&wave_completion_callback,
+								ticket);
+					}
 				}
 			}
 
@@ -3285,6 +3405,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 			res->scatter_copies_recorded = tls_scatter_counts[wi];
 			res->status = wave_result(OK);
 		}
+		flush_deferred_gathers();
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
 		if (emit_t2_ts && any_dispatches && uint32_t(rd->frame) < rd->frames.size() &&
 				rd->frames[rd->frame].timestamp_count < rd->max_timestamp_query_elements) {

@@ -205,6 +205,7 @@ public:
 			TYPE_CAPTURE_TIMESTAMP,
 			TYPE_DRIVER_CALLBACK,
 			TYPE_WAVE_STATUS_GATHER,
+			TYPE_WAVE_STATUS_GATHER_BATCH,
 			TYPE_MAX
 		};
 
@@ -601,6 +602,29 @@ private:
 			return reinterpret_cast<const RDD::WaveStatusGatherDesc *>(&this[1]);
 		}
 	};
+
+	struct RecordedWaveStatusGatherBatchCommand : RecordedCommand {
+		uint32_t items_count = 0;
+		uint32_t gathers_count = 0;
+
+		_FORCE_INLINE_ RDD::WaveStatusGatherBatchItem *items() {
+			return reinterpret_cast<RDD::WaveStatusGatherBatchItem *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ const RDD::WaveStatusGatherBatchItem *items() const {
+			return reinterpret_cast<const RDD::WaveStatusGatherBatchItem *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ RDD::WaveStatusGatherDesc *gathers() {
+			return reinterpret_cast<RDD::WaveStatusGatherDesc *>(&items()[items_count]);
+		}
+
+		_FORCE_INLINE_ const RDD::WaveStatusGatherDesc *gathers() const {
+			return reinterpret_cast<const RDD::WaveStatusGatherDesc *>(&items()[items_count]);
+		}
+	};
+	static_assert(sizeof(RecordedWaveStatusGatherBatchCommand) % alignof(RDD::WaveStatusGatherBatchItem) == 0, "RecordedWaveStatusGatherBatchCommand must align items");
+	static_assert(sizeof(RDD::WaveStatusGatherBatchItem) % alignof(RDD::WaveStatusGatherDesc) == 0, "WaveStatusGatherBatchItem must align gathers");
 
 	struct RecordedRaytracingListCommand : RecordedCommand {
 		uint32_t instruction_data_size = 0;
@@ -1114,6 +1138,7 @@ private:
 	bool driver_coalesce_compute_passes : 1;
 	bool driver_uses_level_fences : 1;
 	bool driver_compute_batch_transfers : 1;
+	bool driver_coalesce_compute_transfers : 1;
 	WorkaroundsState workarounds_state;
 	TightLocalVector<Frame> frames;
 	uint32_t frame = 0;
@@ -1155,6 +1180,18 @@ private:
 	RecordHandle _add_draw_list_begin(FramebufferCache *p_framebuffer_cache, RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<AttachmentOperation> p_attachment_stencil_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer);
 	void _run_secondary_command_buffer_task(const SecondaryCommandBuffer *p_secondary);
 	void _wait_for_secondary_command_buffer_tasks();
+	_FORCE_INLINE_ bool _is_compute_coalesceable_command(RecordedCommand::Type p_type) const {
+		if (p_type == RecordedCommand::TYPE_COMPUTE_LIST) {
+			return true;
+		}
+		if (driver_coalesce_compute_transfers) {
+			return p_type == RecordedCommand::TYPE_BUFFER_CLEAR_BATCH ||
+					p_type == RecordedCommand::TYPE_BUFFER_UPDATE_BATCH ||
+					p_type == RecordedCommand::TYPE_WAVE_STATUS_GATHER ||
+					p_type == RecordedCommand::TYPE_WAVE_STATUS_GATHER_BATCH;
+		}
+		return false;
+	}
 	bool _level_is_all_compute_lists(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count) const;
 	bool _level_has_draw_list(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count) const;
 	bool _can_coalesce_next_compute_level(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count) const;
@@ -1199,6 +1236,8 @@ public:
 	RecordHandle add_buffer_get_data_batch(VectorView<RecordedBufferBatchCopy> p_copies, VectorView<ResourceTracker *> p_unique_src_trackers);
 	RecordHandle add_buffer_update_batch(VectorView<RecordedBufferBatchCopy> p_copies, VectorView<ResourceTracker *> p_unique_dst_trackers);
 	RecordHandle add_wave_status_gather(RDD::BufferID p_dst_buffer, uint64_t p_dst_slot_byte_offset, uint64_t p_wave_exec_seq, uint32_t p_fault_count, uint32_t p_gate_count, uint32_t p_count_count, VectorView<RDD::WaveStatusGatherDesc> p_gathers, VectorView<ResourceTracker *> p_unique_src_trackers, RDD::WaveCompletionCallback p_completion_callback, void *p_completion_userdata);
+	RecordHandle add_wave_status_gather_batch(VectorView<RDD::WaveStatusGatherBatchItem> p_items, VectorView<RDD::WaveStatusGatherDesc> p_all_gathers, VectorView<ResourceTracker *> p_unique_src_trackers);
+	static bool is_write_usage(ResourceUsage p_usage) { return _is_write_usage(p_usage); }
 	void add_driver_callback(RDD::DriverCallback p_callback, void *p_userdata, VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages);
 	void add_raytracing_list_begin();
 	void add_raytracing_list_bind_pipeline(RDD::RaytracingPipelineID p_pipeline);

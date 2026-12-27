@@ -870,6 +870,22 @@ public:
 		uint32_t or_fault = 0;
 	};
 
+	typedef void (*WaveCompletionCallback)(void *p_userdata, uint64_t p_exec_seq, bool p_succeeded, bool p_gpu_header_written);
+
+	struct WaveStatusGatherBatchItem {
+		BufferID dst_status_buffer;
+		uint64_t dst_slot_byte_offset = 0;
+		uint64_t wave_exec_seq = 0;
+		uint32_t fault_count = 0;
+		uint32_t gate_count = 0;
+		uint32_t count_count = 0;
+		uint32_t desc_offset = 0;
+		uint32_t desc_count = 0;
+		uint32_t reserved = 0;
+		WaveCompletionCallback completion_callback = nullptr;
+		void *completion_userdata = nullptr;
+	};
+
 	struct ParticlesExternalGuardFusedDesc {
 		static constexpr uint32_t FLAG_INDEXED144 = 1u << 0;
 		static constexpr uint32_t FLAG_INSTANCE64 = 1u << 1;
@@ -901,8 +917,6 @@ public:
 		uint32_t reserved = 0;
 	};
 	static_assert(sizeof(ParticlesExternalGuardFusedDesc) == 144, "ParticlesExternalGuardFusedDesc must be 144 bytes");
-
-	typedef void (*WaveCompletionCallback)(void *p_userdata, uint64_t p_exec_seq, bool p_succeeded, bool p_gpu_header_written);
 
 	struct TextureCopyRegion {
 		TextureSubresourceLayers src_subresources;
@@ -946,6 +960,12 @@ public:
 			VectorView<WaveStatusGatherDesc> p_gathers,
 			WaveCompletionCallback p_completion_callback,
 			void *p_completion_userdata);
+	// Batched wave status gather across multiple waves in a single dispatch on Metal 3.
+	// Returns true iff every non-null item.completion_callback has been handled/owned by the driver.
+	virtual bool command_wave_status_gather_batch(
+			CommandBufferID p_cmd_buffer,
+			VectorView<WaveStatusGatherBatchItem> p_items,
+			VectorView<WaveStatusGatherDesc> p_all_gathers);
 	// Non-blocking poll for drivers whose wave completion callbacks are fence-backed (e.g. Vulkan).
 	virtual void poll_wave_completions() {}
 	// Returns true when batched buffer clear/copy/status-gather commands execute in

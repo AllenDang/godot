@@ -556,6 +556,7 @@ void MDCommandBufferBase::advance_sync_level() {
 		return;
 	}
 	_fence_level_dirty = false;
+	_fence_wait_current_level = false;
 	_fence_level++;
 }
 
