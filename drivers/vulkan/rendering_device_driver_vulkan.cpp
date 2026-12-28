@@ -1988,29 +1988,29 @@ Error RenderingDeviceDriverVulkan::_initialize_pipeline_cache() {
 	return OK;
 }
 
-static PFN_vkGetBufferDeviceAddress _get_buffer_device_address_fn(VkDevice p_device, const RenderingContextDriverVulkan::Functions &p_functions) {
+static PFN_vkGetBufferDeviceAddress _get_buffer_device_address_fn(VkDevice p_device, uint32_t p_api_version, const RenderingContextDriverVulkan::Functions &p_functions) {
+	if (p_device != VK_NULL_HANDLE && p_functions.GetDeviceProcAddr != nullptr) {
+		if (p_api_version >= VK_API_VERSION_1_2) {
+			PFN_vkGetBufferDeviceAddress fn = PFN_vkGetBufferDeviceAddress(p_functions.GetDeviceProcAddr(p_device, "vkGetBufferDeviceAddress"));
+			if (fn != nullptr) {
+				return fn;
+			}
+		}
+		PFN_vkGetBufferDeviceAddress fn = PFN_vkGetBufferDeviceAddress(p_functions.GetDeviceProcAddr(p_device, "vkGetBufferDeviceAddressKHR"));
+		if (fn != nullptr) {
+			return fn;
+		}
+	}
 #ifdef USE_VOLK
-	if (vkGetBufferDeviceAddress != nullptr) {
+	if (p_api_version >= VK_API_VERSION_1_2 && vkGetBufferDeviceAddress != nullptr) {
 		return vkGetBufferDeviceAddress;
 	}
 	if (vkGetBufferDeviceAddressKHR != nullptr) {
 		return vkGetBufferDeviceAddressKHR;
 	}
-	if (p_device != VK_NULL_HANDLE && p_functions.GetDeviceProcAddr != nullptr) {
-		PFN_vkGetBufferDeviceAddress fn = PFN_vkGetBufferDeviceAddress(p_functions.GetDeviceProcAddr(p_device, "vkGetBufferDeviceAddress"));
-		if (fn != nullptr) {
-			return fn;
-		}
-		fn = PFN_vkGetBufferDeviceAddress(p_functions.GetDeviceProcAddr(p_device, "vkGetBufferDeviceAddressKHR"));
-		if (fn != nullptr) {
-			return fn;
-		}
-	}
 	return nullptr;
 #else
-	(void)p_device;
-	(void)p_functions;
-	return vkGetBufferDeviceAddress;
+	return p_api_version >= VK_API_VERSION_1_2 ? vkGetBufferDeviceAddress : nullptr;
 #endif
 }
 
@@ -5293,9 +5293,9 @@ void RenderingDeviceDriverVulkan::_probe_bda_transfer_capability() {
 	const NativeDrainDiagnostic::EnvironmentValue disable_bda_env_val("ANGE_VFX_DISABLE_VULKAN_BDA");
 	const char *disable_bda_env = disable_bda_env_val.get();
 	const bool disabled_env = (disable_bda_env != nullptr && disable_bda_env[0] == '1' && disable_bda_env[1] == '\0');
-	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, context_driver->functions_get());
-	const bool has_get_bda = (get_bda_fn != nullptr);
 	const uint32_t api_ver = physical_device_properties.apiVersion;
+	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, api_ver, context_driver->functions_get());
+	const bool has_get_bda = (get_bda_fn != nullptr);
 	const bool has_bda_api = (api_ver >= VK_API_VERSION_1_2) || enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
 	bda_transfer_capable = !disabled_env && buffer_device_address_support && has_bda_api && has_get_bda;
 }
@@ -5320,10 +5320,10 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 	const NativeDrainDiagnostic::EnvironmentValue disable_bda_env_val("ANGE_VFX_DISABLE_VULKAN_BDA");
 	const char *disable_bda_env = disable_bda_env_val.get();
 	const bool disabled_env = (disable_bda_env != nullptr && disable_bda_env[0] == '1' && disable_bda_env[1] == '\0');
-	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, context_driver->functions_get());
+	const uint32_t api_ver = physical_device_properties.apiVersion;
+	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, api_ver, context_driver->functions_get());
 	const bool has_get_bda = (get_bda_fn != nullptr);
 	const bool has_int64 = (requested_device_features.shaderInt64 == VK_TRUE);
-	const uint32_t api_ver = physical_device_properties.apiVersion;
 
 	auto log_boot_status = [&](const char *p_fail_stage, VkResult p_fail_res) {
 		if (p_fail_stage != nullptr) {
@@ -5932,7 +5932,7 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	create_info.size = p_size;
 	create_info.usage = p_usage & ~BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT;
-	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, context_driver->functions_get());
+	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, physical_device_properties.apiVersion, context_driver->functions_get());
 	const bool has_bda_api = (physical_device_properties.apiVersion >= VK_API_VERSION_1_2) ||
 			enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
 	const bool want_bda = buffer_device_address_support &&
@@ -14123,7 +14123,7 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 		return PipelineID();
 	}
 
-	ERR_FAIL_COND_V_MSG(err, PipelineID(), vformat("Couldn't create Vulkan graphics pipelines (VkResult error %d).", err));
+	ERR_FAIL_COND_V_MSG(err, PipelineID(), vformat("Couldn't create Vulkan graphics pipelines (VkResult error %d) for shader '%s'.", err, shader_info->name));
 
 	if (pipeline_cache_control_support && !warm_cache_hit) {
 		prewarm_dirty_pipelines.fetch_add(1u, std::memory_order_release);
