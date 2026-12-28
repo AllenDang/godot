@@ -2043,11 +2043,7 @@ Error ParticlesStorage::particles_external_generated_surfaces_for_view(RID p_par
 					break;
 				}
 			}
-			if (cand_slot.state == ExternalOutputOwner::LeaseState::ADOPTED) {
-				if (!has_ready_row) {
-					continue;
-				}
-			} else if (!has_ready_row &&
+			if (!has_ready_row &&
 					!cand_slot.original_registry->production_output_slot_cross_capture_preparable(
 							cand_slot.original_pin, cand_slot.original_request, *rd)) {
 				continue;

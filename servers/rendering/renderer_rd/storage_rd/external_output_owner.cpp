@@ -1489,7 +1489,7 @@ Error ExternalOutputOwner::acquire_camera_view(const ExternalSurfaceSelection &p
 			continue;
 		}
 		const auto &slot = slots[s];
-		if ((slot.state != LeaseState::SEALED_RECORDED && slot.state != LeaseState::ADOPTED) || slot.publication_closed || slot.pass_uses_closed) {
+		if ((slot.state != LeaseState::SEALED_RECORDED && slot.state != LeaseState::ADOPTED) || slot.publication_closed || slot.pass_uses_closed || !slot.guard_resources_ready) {
 			continue;
 		}
 		const uint32_t view_idx = s / config.max_inflight;
@@ -1534,7 +1534,7 @@ Error ExternalOutputOwner::acquire_camera_view(const ExternalSurfaceSelection &p
 				continue;
 			}
 			const auto &slot = slots[s];
-			if ((slot.state != LeaseState::SEALED_RECORDED && slot.state != LeaseState::ADOPTED) || slot.publication_closed || slot.pass_uses_closed) {
+			if ((slot.state != LeaseState::SEALED_RECORDED && slot.state != LeaseState::ADOPTED) || slot.publication_closed || slot.pass_uses_closed || !slot.guard_resources_ready) {
 				continue;
 			}
 			const uint32_t view_idx = s / config.max_inflight;

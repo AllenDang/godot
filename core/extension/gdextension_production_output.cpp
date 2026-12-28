@@ -482,15 +482,21 @@ Error Registry::production_output_preparation_validate_locked(ProductionOutputPi
 		const auto &invocation = capture->get_invocation();
 		// Cross-capture staged preparation: a SEALED_RECORDED or ADOPTED slot whose
 		// original capture belonged to an earlier present_seq of the SAME live
-		// viewport/view_id/view_epoch may prepare a new pass tuple on a later frame,
+		// viewport/view_id may prepare a new pass tuple on a later frame (matching
+		// external_output_cross_capture_view_epoch_matches when ADOPTED + fast_refresh_active),
 		// while same-capture calls remain strictly checked below.
+		const bool cross_capture_epoch_ok = viewport &&
+				(viewport->presentation_key.view_epoch == key.view_epoch ||
+						(slot.state == RendererRD::ExternalOutputOwner::LeaseState::ADOPTED &&
+								slot.fast_refresh_active &&
+								key.view_epoch <= viewport->presentation_key.view_epoch));
 		const bool cross_capture_same_view = !adopted_replay_reuse &&
 				viewport && viewport->presentation_registered &&
 				viewport->captured_camera_data_valid && viewport->captured_camera.is_valid() &&
 				viewport->captured_camera != capture &&
 				viewport->captured_camera->get_viewport() == capture->get_viewport() &&
 				viewport->presentation_key.view_id == key.view_id &&
-				viewport->presentation_key.view_epoch == key.view_epoch;
+				cross_capture_epoch_ok;
 		const bool allow_cross_capture_prep = adopted_replay_reuse || cross_capture_same_view;
 		if (!allow_cross_capture_prep &&
 				(!request.native_stage_budget.deadline_micros ||
@@ -499,27 +505,29 @@ Error Registry::production_output_preparation_validate_locked(ProductionOutputPi
 			return ERR_BUSY;
 		}
 		if (allow_cross_capture_prep) {
-			if (!viewport || !viewport->presentation_registered ||
+			if (!viewport ||
 					viewport->presentation_key.view_id != key.view_id ||
-					viewport->camera != invocation.camera ||
 					viewport->view_count != invocation.view_count || viewport->use_xr != invocation.use_xr) {
 				return ERR_UNAUTHORIZED;
 			}
-			if (viewport->presentation_key.view_epoch != key.view_epoch ||
+			if (!viewport->presentation_registered ||
+					viewport->camera != invocation.camera ||
+					(!cross_capture_epoch_ok && viewport->presentation_key.view_epoch != key.view_epoch) ||
 					viewport->render_buffers != invocation.render_buffers ||
 					viewport->render_target != invocation.render_target) {
-				// Transient viewport epoch / render-buffer recreation (e.g. screenshot or resize):
+				// Transient viewport invalidation / camera swap / epoch or render-buffer recreation:
 				// release the unselected bank row cleanly without raising an authorization error.
 				return ERR_BUSY;
 			}
 		} else {
-			if (!viewport || !viewport->presentation_registered ||
+			if (!viewport ||
 					viewport->presentation_key.view_id != key.view_id ||
-					viewport->camera != invocation.camera ||
 					viewport->view_count != invocation.view_count || viewport->use_xr != invocation.use_xr) {
 				return ERR_UNAUTHORIZED;
 			}
-			if (!viewport->captured_camera_data_valid || viewport->captured_camera != capture ||
+			if (!viewport->presentation_registered ||
+					viewport->camera != invocation.camera ||
+					!viewport->captured_camera_data_valid || viewport->captured_camera != capture ||
 					viewport->current_camera_token != capture->get_token() ||
 					viewport->presentation_key.view_epoch != key.view_epoch ||
 					viewport->presentation_key.present_seq != key.present_seq ||
