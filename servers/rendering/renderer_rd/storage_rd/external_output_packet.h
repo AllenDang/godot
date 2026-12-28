@@ -40,8 +40,10 @@ class RenderDataRD;
 namespace RendererSceneRenderImplementation {
 class RenderForwardClustered;
 class RenderForwardMobile;
+class RenderAngeUnified;
 class SceneShaderForwardClustered;
 class SceneShaderForwardMobile;
+class SceneShaderAngeUnified;
 #ifdef TESTS_ENABLED
 class TestClusteredNativePassSelection;
 class TestMobileNativePassSelection;
@@ -64,7 +66,8 @@ enum class ExternalPacketPass : uint8_t { OPAQUE,
 // Exact native pipeline requirements. No hash alone authenticates a selection.
 struct ExternalPacketPipelineRequest {
 	enum class Backend : uint8_t { CLUSTERED,
-		MOBILE };
+		MOBILE,
+		ANGE_UNIFIED };
 	Backend backend = Backend::CLUSTERED;
 	ExternalPacketPass pass = ExternalPacketPass::OPAQUE;
 	RenderingDevice::FramebufferFormatID framebuffer_format = 0;
@@ -98,6 +101,7 @@ class ExternalSurfaceSelection {
 #endif
 	friend class RendererSceneRenderImplementation::RenderForwardClustered;
 	friend class RendererSceneRenderImplementation::RenderForwardMobile;
+	friend class RendererSceneRenderImplementation::RenderAngeUnified;
 	friend class ParticlesStorage;
 	friend class ExternalOutputOwner;
 	friend class ::RenderingDevice;
@@ -294,9 +298,11 @@ class ExternalPipelinePreparation {
 	friend class ::RenderingDevice;
 	friend class RendererSceneRenderImplementation::SceneShaderForwardClustered;
 	friend class RendererSceneRenderImplementation::SceneShaderForwardMobile;
+	friend class RendererSceneRenderImplementation::SceneShaderAngeUnified;
 	friend class ExternalOutputOwner;
 	friend class RendererSceneRenderImplementation::RenderForwardClustered;
 	friend class RendererSceneRenderImplementation::RenderForwardMobile;
+	friend class RendererSceneRenderImplementation::RenderAngeUnified;
 	ExternalOutputOwner *owner = nullptr;
 	uint64_t serial = 0, generation = 0;
 	uint32_t owner_slot = UINT32_MAX, owner_surface = UINT32_MAX;

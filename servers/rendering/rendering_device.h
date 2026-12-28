@@ -122,6 +122,7 @@ class ProductionUseCell;
 namespace RendererSceneRenderImplementation {
 class RenderForwardMobile;
 class RenderForwardClustered;
+class RenderAngeUnified;
 } //namespace RendererSceneRenderImplementation
 class RenderingDevice : public RenderingDeviceCommons {
 #if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
@@ -165,6 +166,7 @@ private:
 	friend class RendererRD::NativeMaterialRecipeRoster;
 	friend class RendererSceneRenderImplementation::RenderForwardMobile;
 	friend class RendererSceneRenderImplementation::RenderForwardClustered;
+	friend class RendererSceneRenderImplementation::RenderAngeUnified;
 #ifdef TESTS_ENABLED
 	friend class TestExternalOutputAccess;
 	friend class TestIndexed144DeviceAccess;
@@ -183,6 +185,7 @@ private:
 	friend class TestVertexArrayRangeAccess;
 	friend class TestExternalOutputPrefixAccess;
 	friend class TestQualificationAckAccess;
+	friend class TestParticleP0DeviceAccess;
 	friend class TestQualificationStagingAccess;
 	friend class TestQualificationTicketAccess;
 	friend class TestRecordSourceAccess;
@@ -246,6 +249,7 @@ private:
 #endif
 	uint32_t test_buffer_update_fault_hits = 0;
 	uint32_t test_compute_dispatch_count = 0;
+	uint32_t test_ensure_recording_ready_calls = 0;
 #endif
 	void _finalize_on_rendering_server_thread();
 
@@ -2281,6 +2285,11 @@ private:
 	void _production_disposal_returned(GDExtensionDeviceExit::ProductionDisposalUse *&);
 	Error _native_disposal_preflight() const;
 	RID _storage_buffer_create_internal(uint32_t p_bytes, Span<uint8_t> p_data, BitField<StorageBufferUsage> p_usage, BitField<BufferCreationBits> p_creation_bits, const NativeDisposalWitness *p_native_disposal);
+	RID _vertex_buffer_create_internal(uint32_t p_size_bytes, Span<uint8_t> p_data, BitField<BufferCreationBits> p_creation_bits, const NativeDisposalWitness *p_native_disposal);
+	RID _index_buffer_create_internal(uint32_t p_index_count, IndexBufferFormat p_format, Span<uint8_t> p_data, bool p_use_restart_indices, BitField<BufferCreationBits> p_creation_bits, const NativeDisposalWitness *p_native_disposal);
+#ifdef TESTS_ENABLED
+	Error _test_native_immutable_visit_related_locked(RID p_rid, NativeClosureMode p_mode, Vector<RID> &r_visited);
+#endif
 	// Disposal observations only: neither content holds nor recording/completion authority.
 	Error _native_disposal_sampler_create(const SamplerState &p_state, RID &r_rid, NativeDisposalWitness &r_witness);
 	Error _native_disposal_depth_texture_create(uint32_t p_width, uint32_t p_height, RID &r_rid, NativeDisposalWitness &r_witness);
@@ -2493,8 +2502,13 @@ private:
 
 	bool pipeline_cache_enabled = false;
 	size_t pipeline_cache_size = 0;
-	uint64_t pipeline_cache_dirty_pipelines = 0;
+	std::atomic<uint64_t> pipeline_cache_dirty_pipelines{ 0 };
+	uint64_t pipeline_cache_saving_dirty_pipelines = 0;
+	size_t pipeline_cache_saving_target_size = 0;
+	bool pipeline_cache_saving_was_explicit_flush = false;
 	bool pipeline_cache_sync_saving = false;
+	std::atomic<bool> pipeline_cache_save_in_flight{ false };
+	std::atomic<bool> pipeline_cache_async_flush_requested{ false };
 #if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	bool pipeline_cache_ram_released = false;
 	std::atomic<bool> pipeline_cache_ever_released_ram{ false };
@@ -2503,6 +2517,7 @@ private:
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 
 	Vector<uint8_t> _load_pipeline_cache();
+	bool _dispatch_pipeline_cache_save_async_locked(size_t p_target_size, bool p_explicit_flush);
 	static void _save_pipeline_cache(void *p_data);
 
 	struct ComputePipeline {
@@ -2566,8 +2581,10 @@ public:
 	bool raytracing_pipeline_is_valid(RID p_pipeline);
 
 	void update_pipeline_cache(bool p_closing = false, bool p_force_sync_flush = false);
+	Error flush_pipeline_cache_async();
 	void flush_and_stall_for_background();
 	void wait_pipeline_cache_pending_tasks();
+	bool wait_pipeline_cache_pending_tasks_bounded(uint32_t p_timeout_ms);
 	bool release_transition_memory(bool p_flush_pipeline_cache = true, bool p_release_pipeline_cache_ram = true, bool p_purge_compiler_heap = true, bool p_trim_cached_shader_ir = false);
 	static bool should_skip_post_release_pipeline_cache_save(bool p_ever_released_ram, bool p_ram_released, uint64_t p_dirty_pipelines);
 	static bool should_skip_post_release_pipeline_cache_overwrite(bool p_ever_released_ram, uint64_t p_new_blob_bytes, uint64_t p_existing_file_bytes);

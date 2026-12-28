@@ -251,6 +251,7 @@ struct QualificationTicket {
 	RDG::RecordHandle capture, body;
 	uint32_t frame_refs = 0, readback_copies_joined = 0, accepted_rt_refs = 0;
 	uint32_t live_ticket_index = UINT32_MAX;
+	uint32_t ticket_slot = UINT32_MAX;
 	bool prepared = false, recorded = false, recording = false, queued = false, acknowledged = false, queue_ref_credit = false, unacknowledged_tracked = false;
 	std::atomic<bool> admission_closed{ false };
 	bool stop_requested = false, continuation_pending = false;
@@ -538,12 +539,21 @@ struct Registry::QualificationBridge {
 	// Origins, including collected cold entries, retain their independent
 	// finite session credit until bridge close; physical refunds do not reset it.
 	static constexpr uint32_t STORAGE_HISTORY_CAPACITY = STORAGE_CHILD_CAPACITY * 4;
-	// Live-window uninstalled-frontier FIFO lookback cap (B-021.2): bounds retired
-	// storage origin maps/buckets under dynamic spawn/destroy churn while preserving
-	// recent-frame replay/diagnostic lookback and full qualification tests.
+	// Live-window uninstalled-frontier FIFO lookback caps (B-021.2): bound retired
+	// origin maps/buckets under dynamic spawn/destroy churn while preserving
+	// recent-frame replay/diagnostic lookback and full headless qualification tests.
 	static constexpr uint32_t STORAGE_LIVE_RETIRED_CAP = 4096;
+	static constexpr uint32_t UNIT_LIVE_RETIRED_CAP = 4096;
+	static constexpr uint32_t RASTER_LIVE_RETIRED_CAP = 4096;
+	static constexpr uint32_t SCENE_DEPTH_LIVE_RETIRED_CAP = 1024;
+	static constexpr uint32_t RESOURCE_LIVE_RETIRED_CAP = 4096;
+	static constexpr uint32_t TICKET_LIVE_RETIRED_CAP = 8192;
+	static constexpr uint32_t MAX_ACKNOWLEDGED_TICKET_ORIGINS = TICKET_CAPACITY;
+	bool has_live_swapchain(const RenderingDevice *p_rd) const {
+		return p_rd && !p_rd->screen_swap_chains.is_empty();
+	}
 	uint32_t storage_retired_cap_for(const RenderingDevice *p_rd) const {
-		return (!storage_frontiers && p_rd && !p_rd->screen_swap_chains.is_empty()) ? STORAGE_LIVE_RETIRED_CAP : UINT32_MAX;
+		return (!storage_frontiers && has_live_swapchain(p_rd)) ? STORAGE_LIVE_RETIRED_CAP : UINT32_MAX;
 	}
 	// Preserve the legacy SceneDepth envelope; size NativeUnit hot/cold capacity for multi-system Full preparation.
 	static constexpr uint32_t SCENE_DEPTH_HISTORY_CAPACITY = CHILD_CAPACITY * 10;
@@ -626,7 +636,7 @@ struct Registry::QualificationBridge {
 		Error maintenance_error = OK;
 		bool creating = true, retiring = false, queued = false, acknowledged = false, cleanup_serial_reserved = false, queue_ref_credit = false, unacknowledged_tracked = false;
 	};
-	void collect_retired_children_locked(uint32_t p_max_retired_storage = UINT32_MAX);
+	void collect_retired_children_locked(uint32_t p_max_retired_storage = UINT32_MAX, bool p_live_swapchain = false);
 	// Additive TESTS_ENABLED diagnostics; callers hold Registry::mutex.
 	void trace_storage_child(Storage &child, const char *stage);
 	// Read-only component accounting under Registry::mutex. These observations
@@ -788,6 +798,91 @@ struct Registry::QualificationBridge {
 	LocalVector<UniformSet *> live_sets;
 	LocalVector<uint32_t> set_free_slots;
 	uint32_t set_next_fresh_slot = 0;
+	uint32_t resource_acknowledged_count = 0;
+	struct ResourceOriginKey {
+		GDExtensionQualificationSourceV1 source = {};
+		uint64_t create_attempt = 0;
+		bool operator==(const ResourceOriginKey &p_other) const {
+			return create_attempt == p_other.create_attempt &&
+					source.session_serial == p_other.source.session_serial &&
+					source.generation == p_other.source.generation &&
+					memcmp(source.digest, p_other.source.digest, sizeof(source.digest)) == 0;
+		}
+	};
+	struct ResourceOriginKeyHasher {
+		static uint32_t hash(const ResourceOriginKey &p_key) {
+			uint32_t h = hash_murmur3_one_64(p_key.create_attempt);
+			h = hash_murmur3_one_64(p_key.source.session_serial, h);
+			h = hash_murmur3_one_64(p_key.source.generation, h);
+			uint64_t words[4] = {};
+			memcpy(words, p_key.source.digest, sizeof(words));
+			for (uint32_t i = 0; i < 4; ++i) {
+				h = hash_murmur3_one_64(words[i], h);
+			}
+			return hash_fmix32(h);
+		}
+	};
+	struct SetOriginKey {
+		uint64_t create_attempt = 0;
+		uint64_t ticket_serial = 0;
+		uint64_t unit_serial = 0;
+		uint32_t shader_set = 0;
+		bool operator==(const SetOriginKey &p_other) const {
+			return create_attempt == p_other.create_attempt &&
+					ticket_serial == p_other.ticket_serial &&
+					unit_serial == p_other.unit_serial &&
+					shader_set == p_other.shader_set;
+		}
+	};
+	struct SetOriginKeyHasher {
+		static uint32_t hash(const SetOriginKey &p_key) {
+			uint32_t h = hash_murmur3_one_64(p_key.create_attempt);
+			h = hash_murmur3_one_64(p_key.ticket_serial, h);
+			h = hash_murmur3_one_64(p_key.unit_serial, h);
+			h = hash_murmur3_one_32(p_key.shader_set, h);
+			return hash_fmix32(h);
+		}
+	};
+	struct RetiredSetOrigin {
+		GDExtensionQualificationSetCreateV1 origin = {};
+		LocalVector<GDExtensionQualificationUniformBindingV1> bindings;
+	};
+	template <typename Key, typename KeyHasher, typename Entry>
+	struct RetiredOriginFifo {
+		HashMap<Key, Entry, KeyHasher> map;
+		LocalVector<Key> fifo;
+		uint32_t fifo_head = 0;
+
+		void insert(const Key &p_key, Entry &&p_entry, uint32_t p_cap) {
+			if (!map.has(p_key)) {
+				fifo.push_back(p_key);
+			}
+			map[p_key] = std::move(p_entry);
+			trim(p_cap);
+		}
+		void trim(uint32_t p_cap) {
+			if (p_cap == UINT32_MAX) {
+				return;
+			}
+			while (map.size() > p_cap && fifo_head < fifo.size()) {
+				map.erase(fifo[fifo_head++]);
+			}
+			if (fifo_head > 0 && (fifo_head >= fifo.size() || (fifo_head >= 1024u && fifo_head * 2u >= fifo.size()))) {
+				const uint32_t rem = fifo.size() - fifo_head;
+				for (uint32_t i = 0; i < rem; ++i) {
+					fifo[i] = fifo[fifo_head + i];
+				}
+				fifo.resize(rem);
+				fifo_head = 0;
+			}
+		}
+		const Entry *find(const Key &p_key) const {
+			return map.getptr(p_key);
+		}
+	};
+	RetiredOriginFifo<ResourceOriginKey, ResourceOriginKeyHasher, GDExtensionQualificationTextureCreateV1> retired_texture_origins;
+	RetiredOriginFifo<ResourceOriginKey, ResourceOriginKeyHasher, GDExtensionQualificationSamplerCreateV1> retired_sampler_origins;
+	RetiredOriginFifo<SetOriginKey, SetOriginKeyHasher, RetiredSetOrigin> retired_set_origins;
 	// O(1) unacknowledged child counter across all 7 bridge child arrays (BUG-149D).
 	// Always mutated under Registry::mutex. Eliminates 270,848-pointer sweep in
 	// qualification_trim_cleanup_ref_credits_locked.
@@ -815,6 +910,9 @@ struct Registry::QualificationBridge {
 	};
 	HashMap<uint64_t, uint32_t> ticket_slot_by_serial;
 	HashMap<TicketOriginKey, uint32_t, TicketOriginKeyHasher> ticket_slot_by_origin;
+	HashMap<TicketOriginKey, uint8_t, TicketOriginKeyHasher> acknowledged_ticket_origins;
+	LocalVector<TicketOriginKey> acknowledged_ticket_origin_fifo;
+	uint32_t acknowledged_ticket_origin_fifo_head = 0;
 	LocalVector<uint32_t> ticket_free_slots;
 	uint32_t ticket_next_fresh_slot = 0;
 
@@ -908,6 +1006,7 @@ struct Registry::QualificationBridge {
 			ticket_next_fresh_slot = p_slot + 1;
 		}
 		tickets[p_slot] = p_ticket;
+		p_ticket->ticket_slot = p_slot;
 		p_ticket->live_ticket_index = live_tickets.size();
 		live_tickets.push_back(p_ticket);
 		if (p_ticket->serial) {
@@ -959,6 +1058,40 @@ struct Registry::QualificationBridge {
 				ticket_free_slots.push_back(p_slot);
 			}
 		}
+		p_ticket->ticket_slot = UINT32_MAX;
+	}
+	void trim_acknowledged_ticket_origins_locked(uint32_t p_cap) {
+		const uint32_t effective_cap = MIN(p_cap, MAX_ACKNOWLEDGED_TICKET_ORIGINS);
+		while (acknowledged_ticket_origins.size() > effective_cap && acknowledged_ticket_origin_fifo_head < acknowledged_ticket_origin_fifo.size()) {
+			acknowledged_ticket_origins.erase(acknowledged_ticket_origin_fifo[acknowledged_ticket_origin_fifo_head++]);
+		}
+		if (acknowledged_ticket_origin_fifo_head > 0 &&
+				(acknowledged_ticket_origin_fifo_head >= acknowledged_ticket_origin_fifo.size() ||
+						(acknowledged_ticket_origin_fifo_head >= 1024u && acknowledged_ticket_origin_fifo_head * 2u >= acknowledged_ticket_origin_fifo.size()))) {
+			const uint32_t rem = acknowledged_ticket_origin_fifo.size() - acknowledged_ticket_origin_fifo_head;
+			for (uint32_t i = 0; i < rem; ++i) {
+				acknowledged_ticket_origin_fifo[i] = acknowledged_ticket_origin_fifo[acknowledged_ticket_origin_fifo_head + i];
+			}
+			acknowledged_ticket_origin_fifo.resize(rem);
+			acknowledged_ticket_origin_fifo_head = 0;
+		}
+	}
+	void record_acknowledged_ticket_origin_locked(const QualificationTicket *p_ticket, uint32_t p_cap = MAX_ACKNOWLEDGED_TICKET_ORIGINS) {
+		if (!p_ticket) {
+			return;
+		}
+		const TicketOriginKey key = ticket_origin_key(p_ticket);
+		if (key.record_generation || key.request_nonce) {
+			if (!acknowledged_ticket_origins.has(key)) {
+				acknowledged_ticket_origin_fifo.push_back(key);
+			}
+			acknowledged_ticket_origins.insert(key, 1);
+			trim_acknowledged_ticket_origins_locked(p_cap);
+		}
+	}
+	bool has_acknowledged_ticket_origin_locked(bool p_system_scalar, uint64_t p_record_generation, uint64_t p_request_nonce) const {
+		const TicketOriginKey key{ p_record_generation, p_request_nonce, p_system_scalar };
+		return acknowledged_ticket_origins.has(key);
 	}
 	void acknowledge_ticket_locked(QualificationTicket *p_ticket) {
 		acknowledge_child_locked(p_ticket);
@@ -1386,6 +1519,9 @@ struct Registry::QualificationBridge {
 				resources_by_serial.erase(p_child->serial);
 			}
 		}
+		if (p_child->acknowledged && resource_acknowledged_count) {
+			--resource_acknowledged_count;
+		}
 		if (p_array.is_allocated(p_slot) && p_array[p_slot] == p_child) {
 			p_array[p_slot] = nullptr;
 			if (p_slot + 1 == r_next_fresh_slot) {
@@ -1544,8 +1680,10 @@ struct Registry::QualificationBridge {
 	PagedSlotArray<UniformSet *, RESOURCE_CAPACITY, 256> sets;
 	PagedSlotArray<NativeUnit *, UNIT_CHILD_CAPACITY, 256> units;
 };
-inline void Registry::QualificationBridge::collect_retired_children_locked(uint32_t p_max_retired_storage) {
+inline void Registry::QualificationBridge::collect_retired_children_locked(uint32_t p_max_retired_storage, bool p_live_swapchain) {
 	auto *bridge = this;
+	const bool live_window = p_live_swapchain || p_max_retired_storage != UINT32_MAX;
+	const uint32_t resource_retired_cap = live_window ? RESOURCE_LIVE_RETIRED_CAP : UINT32_MAX;
 	// Registry::mutex excludes original forward/reverse ticket-pin writers.
 	// Native ACK alone is insufficient: a retired ticket can still retain this
 	// exact metadata address until its original release unlinks both directions.
@@ -1578,6 +1716,27 @@ inline void Registry::QualificationBridge::collect_retired_children_locked(uint3
 #endif
 		return false;
 	};
+	const auto referenced_resource = [&](const QualificationResource *child) {
+		if (referenced(child->physical)) {
+			return true;
+		}
+		if (child->kind == 1) {
+			for (const auto *ticket : bridge->live_tickets) {
+				if (ticket && ticket->texture_uploads.has(const_cast<QualificationResource *>(child))) {
+					return true;
+				}
+			}
+#ifdef TESTS_ENABLED
+			for (uint32_t i = 0; i < 2; ++i) {
+				const auto *ticket = bridge->tickets.get_const(i);
+				if (ticket && ticket->live_ticket_index == UINT32_MAX && ticket->texture_uploads.has(const_cast<QualificationResource *>(child))) {
+					return true;
+				}
+			}
+#endif
+		}
+		return false;
+	};
 	const auto returned = [](const QualificationPhysicalReturn &cell) {
 		return cell.rid ? cell.use_closed.load() && cell.enqueued && cell.free_event && cell.free_event == cell.reserved_event && !cell.event_capacity_reserved : !cell.event_capacity_reserved;
 	};
@@ -1587,6 +1746,9 @@ inline void Registry::QualificationBridge::collect_retired_children_locked(uint3
 			continue;
 		}
 		bridge->scene_depth_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial, qualification_scene_depth_origin_hash(child->origin));
+		if (live_window && bridge->scene_depth_origins.retired_count() > SCENE_DEPTH_LIVE_RETIRED_CAP) {
+			bridge->scene_depth_origins.reclaim_oldest_retired(SCENE_DEPTH_LIVE_RETIRED_CAP);
+		}
 		memdelete(child);
 		child = nullptr;
 	}
@@ -1636,6 +1798,53 @@ inline void Registry::QualificationBridge::collect_retired_children_locked(uint3
 		}
 	}
 #endif
+	auto can_collect_resource = [&](QualificationResource *child) -> bool {
+		if (!child || !child->acknowledged || child->creating || child->queued || child->queue_ref_credit || child->cleanup_serial_reserved || child->accepted_rt_refs || child->maintenance_error != OK ||
+				bridge->any_rt_occupied_matching([&](const QualificationRtCell &p_cell) { return p_cell.cleanup_child_serial == child->serial || p_cell.resource_refs.has(child); }) ||
+				referenced_resource(child)) {
+			return false;
+		}
+		{
+			MutexLock lock(child->physical.mutex);
+			if (!returned(child->physical)) {
+				return false;
+			}
+		}
+		return true;
+	};
+	if (bridge->resource_acknowledged_count > 0) {
+		for (uint32_t i = bridge->live_textures.size(); i-- > 0;) {
+			auto *child = bridge->live_textures[i];
+			if (can_collect_resource(child)) {
+				const ResourceOriginKey key{ child->source, child->origin.create_attempt };
+				bridge->retired_texture_origins.insert(key, GDExtensionQualificationTextureCreateV1(child->origin), resource_retired_cap);
+				const uint32_t slot = child->resource_slot;
+				bridge->unindex_texture_slot_locked(slot, child);
+				memdelete(child);
+			}
+		}
+		for (uint32_t i = bridge->live_samplers.size(); i-- > 0;) {
+			auto *child = bridge->live_samplers[i];
+			if (can_collect_resource(child)) {
+				const ResourceOriginKey key{ child->source, child->origin.create_attempt };
+				bridge->retired_sampler_origins.insert(key, GDExtensionQualificationSamplerCreateV1(child->origin), resource_retired_cap);
+				const uint32_t slot = child->resource_slot;
+				bridge->unindex_sampler_slot_locked(slot, child);
+				memdelete(child);
+			}
+		}
+		for (uint32_t i = bridge->live_sets.size(); i-- > 0;) {
+			auto *child = bridge->live_sets[i];
+			if (can_collect_resource(child)) {
+				const SetOriginKey key{ child->origin.create_attempt, child->origin.ticket.handle_serial, child->origin.unit.handle_serial, child->origin.shader_set };
+				RetiredSetOrigin archived{ child->origin, std::move(child->bindings) };
+				bridge->retired_set_origins.insert(key, std::move(archived), resource_retired_cap);
+				const uint32_t slot = child->resource_slot;
+				bridge->unindex_set_slot_locked(slot, child);
+				memdelete(child);
+			}
+		}
+	}
 	auto try_collect_unit = [&](NativeUnit *child) -> bool {
 		if (!child || !child->acknowledged || child->history_index == UINT32_MAX || bridge->any_rt_occupied_matching([&](const QualificationRtCell &p_cell) { return p_cell.cleanup_child_serial == child->serial; }) || child->creating || child->queued || child->queue_ref_credit || child->cleanup_serial_reserved || child->maintenance_error != OK || child->accepted_rt_refs || referenced(child->shader) || referenced(child->pipeline) || (child->raster && referenced(child->raster->framebuffer))) {
 			return false;
@@ -1655,9 +1864,15 @@ inline void Registry::QualificationBridge::collect_retired_children_locked(uint3
 				}
 			}
 			bridge->raster_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial, qualification_raster_origin_hash(child->raster->origin));
+			if (live_window && bridge->raster_origins.retired_count() > RASTER_LIVE_RETIRED_CAP) {
+				bridge->raster_origins.reclaim_oldest_retired(RASTER_LIVE_RETIRED_CAP);
+			}
 			memdelete(child->raster);
 		} else {
 			bridge->unit_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial, qualification_unit_origin_hash(child->origin));
+			if (live_window && bridge->unit_origins.retired_count() > UNIT_LIVE_RETIRED_CAP) {
+				bridge->unit_origins.reclaim_oldest_retired(UNIT_LIVE_RETIRED_CAP);
+			}
 		}
 		return true;
 	};
@@ -1683,6 +1898,21 @@ inline void Registry::QualificationBridge::collect_retired_children_locked(uint3
 		}
 	}
 #endif
+	if (live_window) {
+		if (bridge->unit_origins.retired_count() > UNIT_LIVE_RETIRED_CAP) {
+			bridge->unit_origins.reclaim_oldest_retired(UNIT_LIVE_RETIRED_CAP);
+		}
+		if (bridge->raster_origins.retired_count() > RASTER_LIVE_RETIRED_CAP) {
+			bridge->raster_origins.reclaim_oldest_retired(RASTER_LIVE_RETIRED_CAP);
+		}
+		if (bridge->scene_depth_origins.retired_count() > SCENE_DEPTH_LIVE_RETIRED_CAP) {
+			bridge->scene_depth_origins.reclaim_oldest_retired(SCENE_DEPTH_LIVE_RETIRED_CAP);
+		}
+		bridge->retired_texture_origins.trim(RESOURCE_LIVE_RETIRED_CAP);
+		bridge->retired_sampler_origins.trim(RESOURCE_LIVE_RETIRED_CAP);
+		bridge->retired_set_origins.trim(RESOURCE_LIVE_RETIRED_CAP);
+		bridge->trim_acknowledged_ticket_origins_locked(TICKET_LIVE_RETIRED_CAP);
+	}
 }
 
 inline Registry::QualificationBridge::ChildMetadataStats Registry::QualificationBridge::child_metadata_stats() const {

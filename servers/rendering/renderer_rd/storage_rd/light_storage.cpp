@@ -1472,13 +1472,13 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 							ld.cos_spot_angle,
 							ld.inv_spot_attenuation);
 
-					frame_particle_spot_lights.push_back({ world_pos, radius, buf_idx, sort_weight, false });
+					frame_particle_spot_lights.push_back({ world_pos, radius, buf_idx, sort_weight, false, 1, vol_fog > 0.0f });
 					const Vector3 up = (Math::abs(world_dir.y) < 0.99f) ? Vector3(0.0f, 1.0f, 0.0f) : Vector3(1.0f, 0.0f, 0.0f);
 					const Basis spot_basis = Basis::looking_at(world_dir, up);
 					const float outer_deg = Math::rad_to_deg(ParticleLightRecord64::decode_cone_angle_rad(prec.get_outer_cone_q16()));
 					RendererSceneRenderRD::get_singleton()->setup_added_light(RSE::LIGHT_SPOT, Transform3D(spot_basis, world_pos), radius, outer_deg, Vector2());
 				} else {
-					frame_particle_omni_lights.push_back({ world_pos, radius, buf_idx, sort_weight, false });
+					frame_particle_omni_lights.push_back({ world_pos, radius, buf_idx, sort_weight, false, 1, vol_fog > 0.0f });
 					RendererSceneRenderRD::get_singleton()->setup_added_light(RSE::LIGHT_OMNI, Transform3D(Basis(), world_pos), radius, 0.0f, Vector2());
 				}
 				r_positional_light_count++;
@@ -1532,7 +1532,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					const Vector3 center = gb.world_bounds.get_center();
 					const float bound_radius = MAX(0.001f, gb.world_bounds.size.length() * 0.5f);
 					const float base_weight = gb.is_gpu_topk ? 10000.0f : MAX(0.01f, bound_radius * bound_radius);
-					frame_particle_omni_lights.push_back({ center, bound_radius, gb.first_buffer_index, base_weight, gb.is_gpu_topk, gb.count });
+					frame_particle_omni_lights.push_back({ center, bound_radius, gb.first_buffer_index, base_weight, gb.is_gpu_topk, gb.count, true });
 				}
 			}
 			if (gpu_res.reserved_spot > 0u) {
@@ -1546,7 +1546,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					const Vector3 center = gb.world_bounds.get_center();
 					const float bound_radius = MAX(0.001f, gb.world_bounds.size.length() * 0.5f);
 					const float base_weight = gb.is_gpu_topk ? 10000.0f : MAX(0.01f, bound_radius * bound_radius);
-					frame_particle_spot_lights.push_back({ center, bound_radius, gb.first_buffer_index, base_weight, gb.is_gpu_topk, gb.count });
+					frame_particle_spot_lights.push_back({ center, bound_radius, gb.first_buffer_index, base_weight, gb.is_gpu_topk, gb.count, true });
 				}
 			}
 		}

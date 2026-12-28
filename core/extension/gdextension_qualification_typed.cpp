@@ -117,6 +117,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_texture_create(GDExtens
 		if (q->library_generation != records[b->library].snapshot.library_generation) {
 			return result(ERR_INVALID_DATA, 17);
 		}
+		if (b->resource_acknowledged_count > 0) {
+			b->collect_retired_children_locked(b->storage_retired_cap_for(rd), b->has_live_swapchain(rd));
+		}
 		QualificationBridge::Texture *old = nullptr;
 		b->any_texture_locked([&](QualificationBridge::Texture *candidate) {
 			if (candidate->origin.create_attempt == q->create_attempt && same_source(candidate->source, q->source)) {
@@ -140,6 +143,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_texture_create(GDExtens
 			}
 			*out = old->backing;
 			return result(OK);
+		}
+		if (const auto *archived = b->retired_texture_origins.find({ q->source, q->create_attempt })) {
+			return memcmp(archived, q, sizeof(*q)) ? result(ERR_INVALID_DATA, 16) : result(ERR_DOES_NOT_EXIST, 17);
 		}
 		slot = b->allocate_texture_slot_locked();
 		if (slot == QualificationBridge::RESOURCE_CAPACITY) {
@@ -221,6 +227,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_sampler_create(GDExtens
 		if (q->library_generation != records[b->library].snapshot.library_generation) {
 			return result(ERR_INVALID_DATA, 17);
 		}
+		if (b->resource_acknowledged_count > 0) {
+			b->collect_retired_children_locked(b->storage_retired_cap_for(rd), b->has_live_swapchain(rd));
+		}
 		QualificationBridge::Sampler *old = nullptr;
 		b->any_sampler_locked([&](QualificationBridge::Sampler *candidate) {
 			if (candidate->origin.create_attempt == q->create_attempt && same_source(candidate->source, q->source)) {
@@ -244,6 +253,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_sampler_create(GDExtens
 			}
 			*out = old->backing;
 			return result(OK);
+		}
+		if (const auto *archived = b->retired_sampler_origins.find({ q->source, q->create_attempt })) {
+			return memcmp(archived, q, sizeof(*q)) ? result(ERR_INVALID_DATA, 16) : result(ERR_DOES_NOT_EXIST, 17);
 		}
 		slot = b->allocate_sampler_slot_locked();
 		if (slot == QualificationBridge::RESOURCE_CAPACITY) {
@@ -319,6 +331,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_set_create(GDExtensionQ
 		if (!ticket->prepared || !ticket->multi_readback || ticket->admission_closed || ticket->recorded || ticket->recording || q->source.session_serial != ticket->preparation.qualification_session_serial || q->source.generation != ticket->preparation.record_generation || q->library_generation != ticket->preparation.library_generation) {
 			return result(ERR_INVALID_DATA, 16);
 		}
+		if (b->resource_acknowledged_count > 0) {
+			b->collect_retired_children_locked(b->storage_retired_cap_for(rd), b->has_live_swapchain(rd));
+		}
 		QualificationBridge::UniformSet *old = nullptr;
 		b->any_set_locked([&](QualificationBridge::UniformSet *candidate) {
 			if (candidate->origin.create_attempt == q->create_attempt && candidate->origin.ticket.handle_serial == q->ticket.handle_serial && candidate->origin.unit.handle_serial == q->unit.handle_serial && candidate->origin.shader_set == q->shader_set) {
@@ -342,6 +357,12 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_set_create(GDExtensionQ
 			}
 			*out = old->backing;
 			return result(OK);
+		}
+		if (const auto *archived = b->retired_set_origins.find({ q->create_attempt, q->ticket.handle_serial, q->unit.handle_serial, q->shader_set })) {
+			if (memcmp(&archived->origin, q, sizeof(*q)) || archived->bindings.size() != count || memcmp(archived->bindings.ptr(), bindings, count * sizeof(*bindings))) {
+				return result(ERR_INVALID_DATA, 16);
+			}
+			return result(ERR_DOES_NOT_EXIST, 17);
 		}
 		QualificationBridge::NativeUnit *unit = nullptr;
 		if (q->unit.registry_instance == instance) {
@@ -964,19 +985,26 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_resource_retire_release
 		return result(e, 17);
 	}
 	const auto &r = c->report;
-	MutexLock physical_lock(c->physical.mutex);
-	if (!abi(r.abi) || r.resource.registry_instance != instance || r.resource.handle_serial != c->serial || r.kind != c->kind || c->physical.bridge != b->serial || c->physical.child != c->serial || c->physical.rid != c->rid || c->physical.serial != c->object_serial || !c->physical.use_closed.load() || !c->physical.enqueued || !c->physical.reserved_event || c->physical.free_event != c->physical.reserved_event || !r.frame_epoch || r.frame_slot == UINT32_MAX || !revision || revision != r.revision || !c->retiring || c->creating || c->queued || c->accepted_rt_refs || c->maintenance_error != OK || r.state != 1 || r.return_status != 1 || r.reason || r.native_error || r.native_code || r.rid != c->rid || r.object_serial != c->object_serial || r.retire_operation != c->retirement.retire_operation || r.dependency_serial != c->dependency_serial || r.frame_slot != c->physical.frame_slot || r.frame_epoch != c->physical.frame_epoch || !r.event_seq || r.event_seq != c->physical.free_event || c->physical.dependent_children.load() || !c->physical.uses.is_empty() || c->physical.production_uses) {
-		return result(ERR_BUSY, 16);
+	{
+		MutexLock physical_lock(c->physical.mutex);
+		if (!abi(r.abi) || r.resource.registry_instance != instance || r.resource.handle_serial != c->serial || r.kind != c->kind || c->physical.bridge != b->serial || c->physical.child != c->serial || c->physical.rid != c->rid || c->physical.serial != c->object_serial || !c->physical.use_closed.load() || !c->physical.enqueued || !c->physical.reserved_event || c->physical.free_event != c->physical.reserved_event || !r.frame_epoch || r.frame_slot == UINT32_MAX || !revision || revision != r.revision || !c->retiring || c->creating || c->queued || c->accepted_rt_refs || c->maintenance_error != OK || r.state != 1 || r.return_status != 1 || r.reason || r.native_error || r.native_code || r.rid != c->rid || r.object_serial != c->object_serial || r.retire_operation != c->retirement.retire_operation || r.dependency_serial != c->dependency_serial || r.frame_slot != c->physical.frame_slot || r.frame_epoch != c->physical.frame_epoch || !r.event_seq || r.event_seq != c->physical.free_event || c->physical.dependent_children.load() || !c->physical.uses.is_empty() || c->physical.production_uses) {
+			return result(ERR_BUSY, 16);
+		}
 	}
 	if (c->cleanup_serial_reserved) {
 		CRASH_COND(!qualification_cleanup_serial_reservations);
 		--qualification_cleanup_serial_reservations;
 		c->cleanup_serial_reserved = false;
 	}
+	if (c->kind == 1) {
+		static_cast<QualificationBridge::Texture *>(c)->upload.segments.reset();
+	}
 	b->acknowledge_child_locked(c);
+	++b->resource_acknowledged_count;
 	--b->children;
 	--records[b->library].private_refs;
 	qualification_trim_cleanup_ref_credits_locked(b);
+	b->collect_retired_children_locked(b->storage_retired_cap_for(rd), b->has_live_swapchain(rd));
 	return result(OK);
 }
 Error Registry::qualification_rt_resource_refs_locked(QualificationBridge *b, const GDExtensionQualificationRtRequestV1 &h, const uint8_t *bytes, const uint8_t *payload, LocalVector<QualificationResource *> &refs) {

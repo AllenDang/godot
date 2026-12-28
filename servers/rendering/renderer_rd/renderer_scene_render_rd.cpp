@@ -2731,7 +2731,7 @@ void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, cons
 	}
 
 	const bool wants_normal = collision_scene->has_pending_depth_snapshot_normal_request(viewport, frame_number);
-	const RID src_normal = wants_normal ? _render_buffers_get_normal_texture(rb) : RID();
+	const RID src_normal = wants_normal ? _render_buffers_get_particle_collision_normal_texture(rb) : RID();
 
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
 	// Mobile v24.1: Half-resolution collision depth snapshot (4x less bandwidth & VRAM;

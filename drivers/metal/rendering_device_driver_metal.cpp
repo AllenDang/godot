@@ -4012,6 +4012,8 @@ struct AppleColdPsoReliefGuard {
 #endif
 
 #if defined(IOS_ENABLED)
+static std::atomic<bool> s_ios_relief_inflight{ false };
+
 static uint64_t _ios_query_phys_footprint_bytes() {
 	task_vm_info_data_t vm_info = {};
 	mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -4023,6 +4025,7 @@ static uint64_t _ios_query_phys_footprint_bytes() {
 
 static void _ios_async_malloc_relief_cb(void *) {
 	malloc_zone_pressure_relief(nullptr, 0);
+	s_ios_relief_inflight.store(false, std::memory_order_release);
 }
 
 void RenderingDeviceDriverMetal::_ios_record_cold_pso_compile() {
@@ -4050,7 +4053,7 @@ void RenderingDeviceDriverMetal::_ios_maybe_relief_after_archive_release(bool p_
 
 void RenderingDeviceDriverMetal::_ios_maybe_relief_after_cold_pso_burst(uint32_t p_current_frame) {
 	if (archive_tearing_down.load(std::memory_order_acquire) ||
-			ios_post_warmup_relief_done.load(std::memory_order_acquire)) {
+			s_ios_relief_inflight.load(std::memory_order_acquire)) {
 		return;
 	}
 	const uint32_t burst_count = ios_cold_pso_burst_count.load(std::memory_order_acquire);
@@ -4084,7 +4087,8 @@ void RenderingDeviceDriverMetal::_ios_maybe_relief_after_cold_pso_burst(uint32_t
 	if (_ios_query_phys_footprint_bytes() <= emergency_threshold) {
 		return;
 	}
-	if (!ios_post_warmup_relief_done.exchange(true, std::memory_order_acq_rel)) {
+	if (!s_ios_relief_inflight.exchange(true, std::memory_order_acq_rel)) {
+		ios_post_warmup_relief_done.store(true, std::memory_order_relaxed);
 		dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), nullptr, &_ios_async_malloc_relief_cb);
 	}
 }
@@ -9284,7 +9288,9 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 	DEV_ASSERT(p_context_driver != nullptr);
 #if defined(IOS_ENABLED)
 	MTL::Device *ctx_device = p_context_driver ? p_context_driver->get_metal_device() : nullptr;
-	tight_4gb_ios = (ctx_device != nullptr && ctx_device->recommendedMaxWorkingSetSize() <= (3ull << 30));
+	// Cover both 4 GB and 6 GB iPhones (<= 4.5 GiB recommendedMaxWorkingSetSize,
+	// e.g. iPhone 13 Pro) while keeping 8 GB+ iPhone 15/16 Pro & iPad Pro in PERSIST mode.
+	tight_4gb_ios = (ctx_device != nullptr && ctx_device->recommendedMaxWorkingSetSize() <= (4608ull << 20));
 	if (tight_4gb_ios) {
 		archive_max_bytes = ARCHIVE_MAX_BYTES_4GB_IOS;
 		compute_archive_max_disk_bytes = ARCHIVE_MAX_BYTES_4GB_IOS;
@@ -9302,11 +9308,11 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 	} else if (cache_env == "release_after_warmup") {
 		pipeline_cache_mode = PipelineCacheMode::RELEASE_AFTER_WARMUP;
 	} else {
-		// Default interactive windowed Metal sessions (including 6 GB / 8 GB iOS) to PERSIST
+		// Default interactive windowed Metal sessions (including 8 GB+ iOS) to PERSIST
 		// so shipped AOT archives stay active across Hub -> 3D world transitions and world-load
 		// PSOs persist to disk (bounded by ARCHIVE_MAX_DISK_BYTES / COMPUTE_ARCHIVE_MAX_DISK_BYTES).
-		// Keep RELEASE_AFTER_WARMUP on tight 4 GB iOS devices (where keeping MTL::BinaryArchive
-		// heaps resident risks Jetsam) and on headless/automated `ange test` runs.
+		// Keep RELEASE_AFTER_WARMUP on tight 4 GB / 6 GB iOS devices (where keeping MTL::BinaryArchive
+		// heaps resident across multi-wave VFX updates risks Jetsam) and on headless/automated `ange test` runs.
 		bool is_automated_or_headless =
 				!OS::get_singleton()->get_environment("ANGE_TEST_RESULTS_JSONL").is_empty() ||
 				!OS::get_singleton()->get_environment("ANGE_TEST_MODE").is_empty();

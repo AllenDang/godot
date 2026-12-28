@@ -55,6 +55,7 @@ class ExternalConsumedColorProofLease;
 } //namespace RendererRD
 template <class T>
 class Ref;
+class RefCounted;
 class StringName;
 struct Transform3D;
 struct AABB;
@@ -1194,7 +1195,7 @@ private:
 	bool production_output_guard_matches_locked(const ProductionRequest &, const ProductionResourceSlot &, RenderingDevice &) const;
 	Error production_output_guard_bind_locked(ProductionRequest &, ProductionResourceSlot &, RenderingDevice &);
 	Error production_output_view_retain_locked(const RendererRD::ExternalPacketViewLease &, RendererRD::ExternalPacketViewLease &, RenderingDevice &);
-	Error production_output_view_return_locked(RendererRD::ExternalPacketViewLease &);
+	Error production_output_view_return_locked(RendererRD::ExternalPacketViewLease &, Ref<RefCounted> &);
 	bool production_output_source_matches_locked(const ProductionRequest &, const ProductionActionCell &, RenderingDevice &) const;
 	bool production_output_alias_matches_locked(const ProductionRequest &, const ProductionResourceSlot &, RenderingDevice &) const;
 	Error production_output_alias_bind_locked(ProductionRequest &, ProductionActionCell &, uint32_t, const ProductionOutputPin &, uint64_t, uint32_t, const NativeDisposalWitness &, RenderingDevice &);
@@ -1463,7 +1464,7 @@ public:
 	GDExtensionDeviceSessionResultV1 output_consumed_borrow_v2(GDExtensionProductionRequestRefV1, const GDExtensionOutputConsumedSelectorV2 *, const GDExtensionProductionServiceBudgetV1 *, GDExtensionOutputConsumedBorrowResultV2 *);
 	GDExtensionDeviceSessionResultV1 output_consumed_read_v2(GDExtensionProductionRequestRefV1, const GDExtensionOutputConsumedProofRefV2 *, GDExtensionOutputConsumedProofV2 *);
 	GDExtensionDeviceSessionResultV1 output_consumed_return_v2(GDExtensionProductionRequestRefV1, const GDExtensionOutputConsumedProofRefV2 *, const GDExtensionProductionServiceBudgetV1 *, GDExtensionProductionReportV2 *);
-	Error output_consumed_service_locked(ProductionRequest &, RenderingDevice &);
+	Error output_consumed_service_locked(ProductionRequest &, RenderingDevice &, Ref<RefCounted> &);
 	Error output_consumed_control_v2(GDExtensionProductionRequestRefV1, uint32_t, uint64_t, const GDExtensionOutputConsumedProofRefV2 *, const GDExtensionProductionServiceBudgetV1 &, uint64_t &);
 
 	GDExtensionDeviceSessionResultV1 production_prepare_output_plan(GDExtensionProductionRequestRefV1, const GDExtensionProductionOutputPlanV1 *);

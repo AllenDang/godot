@@ -35,6 +35,7 @@
 #include "core/io/native_drain_diagnostic.h"
 #include "core/os/os.h"
 #include "servers/rendering/native_output_cull.h"
+#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard_indexed144.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
@@ -441,6 +442,7 @@ Error Registry::production_output_preparation_validate_locked(ProductionOutputPi
 	}
 	if (staged_return) {
 		using Backend = RendererRD::ExternalPacketPipelineRequest::Backend;
+		using RendererSceneRenderImplementation::RenderAngeUnified;
 		using RendererSceneRenderImplementation::RenderForwardClustered;
 		using RendererSceneRenderImplementation::RenderForwardMobile;
 		auto *compositor = RendererCompositorRD::get_singleton();
@@ -449,13 +451,20 @@ Error Registry::production_output_preparation_validate_locked(ProductionOutputPi
 		// The live compositor owns the scene selected after any backend fallback.
 		const bool backend_matches = scene &&
 				((backend == Backend::MOBILE && scene == RenderForwardMobile::get_singleton()) ||
-						(backend == Backend::CLUSTERED && scene == RenderForwardClustered::get_singleton()));
+						(backend == Backend::CLUSTERED && scene == RenderForwardClustered::get_singleton()) ||
+						(backend == Backend::ANGE_UNIFIED && scene == RenderAngeUnified::get_singleton()));
 		const auto &capture = action.preinput_camera_source;
 		const uint64_t seal_ordinal = action.output_plan.seal_action_ordinal;
+		const bool adopted_replay_reuse = retained_tuple &&
+				slot.state == RendererRD::ExternalOutputOwner::LeaseState::ADOPTED &&
+				preparation->tuple_state == RendererRD::ExternalPipelinePreparation::TupleState::READY &&
+				preparation->finish_complete && preparation->pipeline_sealed;
+		const auto &view_camera = owner.view_cells[selected_view->view_cell].camera_source;
 		if (!packet || slot.publication_closed || !slot.guard_resources_ready || !action.output_plan_prepared || !action.output_guard_complete ||
 				action.output_camera_pending || action.preinput_camera_returned || seal_ordinal <= action_ordinal || seal_ordinal >= request.action_count ||
 				!backend_matches || selected_view->flattened_surface != surface_ordinal ||
-				capture.is_null() || capture != slot.native_camera_source || capture != owner.view_cells[selected_view->view_cell].camera_source ||
+				capture.is_null() || capture != slot.native_camera_source ||
+				(!adopted_replay_reuse && capture != view_camera) ||
 				capture->get_viewport() != action.camera_ready_viewport) {
 			return ERR_UNAUTHORIZED;
 		}
@@ -467,21 +476,67 @@ Error Registry::production_output_preparation_validate_locked(ProductionOutputPi
 				!seal.original_append.operation_bound || !same_original_operation_identity(seal.original_append.operation, operation)) {
 			return ERR_UNAUTHORIZED;
 		}
-		if (!request.native_stage_budget.deadline_micros ||
-				(!production_native_stage_budget_is_latched_locked(request) && OS::get_singleton()->get_ticks_usec() >= request.native_stage_budget.deadline_micros)) {
-			return ERR_BUSY;
-		}
 		// Compare the already cached Ref without creating a new camera source.
 		const auto *viewport = RSG::viewport ? RSG::viewport->viewport_owner.get_or_null(capture->get_viewport()) : nullptr;
 		const auto &key = capture->get_presentation_key();
 		const auto &invocation = capture->get_invocation();
-		if (!viewport || !viewport->presentation_registered || !viewport->captured_camera_data_valid || viewport->captured_camera != capture ||
-				viewport->current_camera_token != capture->get_token() || viewport->presentation_key.view_id != key.view_id ||
-				viewport->presentation_key.view_epoch != key.view_epoch || viewport->presentation_key.present_seq != key.present_seq ||
-				viewport->camera != invocation.camera || viewport->render_buffers != invocation.render_buffers || viewport->render_target != invocation.render_target ||
-				viewport->size != invocation.target_size || viewport->internal_size != invocation.internal_size ||
-				viewport->view_count != invocation.view_count || viewport->use_xr != invocation.use_xr) {
-			return ERR_UNAUTHORIZED;
+		// Cross-capture staged preparation: a SEALED_RECORDED or ADOPTED slot whose
+		// original capture belonged to an earlier present_seq of the SAME live
+		// viewport/view_id may prepare a new pass tuple on a later frame (matching
+		// external_output_cross_capture_view_epoch_matches when ADOPTED + fast_refresh_active),
+		// while same-capture calls remain strictly checked below.
+		const bool cross_capture_epoch_ok = viewport &&
+				(viewport->presentation_key.view_epoch == key.view_epoch ||
+						(slot.state == RendererRD::ExternalOutputOwner::LeaseState::ADOPTED &&
+								slot.fast_refresh_active &&
+								key.view_epoch <= viewport->presentation_key.view_epoch));
+		const bool cross_capture_same_view = !adopted_replay_reuse &&
+				viewport && viewport->presentation_registered &&
+				viewport->captured_camera_data_valid && viewport->captured_camera.is_valid() &&
+				viewport->captured_camera != capture &&
+				viewport->captured_camera->get_viewport() == capture->get_viewport() &&
+				viewport->presentation_key.view_id == key.view_id &&
+				cross_capture_epoch_ok;
+		const bool allow_cross_capture_prep = adopted_replay_reuse || cross_capture_same_view;
+		if (!allow_cross_capture_prep &&
+				(!request.native_stage_budget.deadline_micros ||
+						(!production_native_stage_budget_is_latched_locked(request) &&
+								OS::get_singleton()->get_ticks_usec() >= request.native_stage_budget.deadline_micros))) {
+			return ERR_BUSY;
+		}
+		if (allow_cross_capture_prep) {
+			if (!viewport ||
+					viewport->presentation_key.view_id != key.view_id ||
+					viewport->view_count != invocation.view_count || viewport->use_xr != invocation.use_xr) {
+				return ERR_UNAUTHORIZED;
+			}
+			if (!viewport->presentation_registered ||
+					viewport->camera != invocation.camera ||
+					(!cross_capture_epoch_ok && viewport->presentation_key.view_epoch != key.view_epoch) ||
+					viewport->render_buffers != invocation.render_buffers ||
+					viewport->render_target != invocation.render_target) {
+				// Transient viewport invalidation / camera swap / epoch or render-buffer recreation:
+				// release the unselected bank row cleanly without raising an authorization error.
+				return ERR_BUSY;
+			}
+		} else {
+			if (!viewport ||
+					viewport->presentation_key.view_id != key.view_id ||
+					viewport->view_count != invocation.view_count || viewport->use_xr != invocation.use_xr) {
+				return ERR_UNAUTHORIZED;
+			}
+			if (!viewport->presentation_registered ||
+					viewport->camera != invocation.camera ||
+					!viewport->captured_camera_data_valid || viewport->captured_camera != capture ||
+					viewport->current_camera_token != capture->get_token() ||
+					viewport->presentation_key.view_epoch != key.view_epoch ||
+					viewport->presentation_key.present_seq != key.present_seq ||
+					viewport->render_buffers != invocation.render_buffers ||
+					viewport->render_target != invocation.render_target ||
+					viewport->size != invocation.target_size ||
+					viewport->internal_size != invocation.internal_size) {
+				return ERR_BUSY;
+			}
 		}
 	}
 	if (retained_tuple) {
@@ -922,7 +977,7 @@ Error Registry::production_output_view_retain_locked(const RendererRD::ExternalP
 	return OK;
 }
 
-Error Registry::production_output_view_return_locked(RendererRD::ExternalPacketViewLease &view) {
+Error Registry::production_output_view_return_locked(RendererRD::ExternalPacketViewLease &view, Ref<RefCounted> &r_released_camera) {
 	if (!Lock::owns(*this) || !view.owner || view.view_cell >= view.owner->view_capacity) {
 		return ERR_INVALID_PARAMETER;
 	}
@@ -936,6 +991,8 @@ Error Registry::production_output_view_return_locked(RendererRD::ExternalPacketV
 	if (error != OK) {
 		return error;
 	}
+	// Defer final RefCounted destruction until caller drops Registry::Lock.
+	r_released_camera = cell.camera_source;
 	cell.camera_source.unref();
 	cell.consumer = nullptr;
 	cell.serial = 0;
@@ -4070,7 +4127,7 @@ void Registry::production_output_acquire(ProductionPhysicalContextRef context, G
 		return;
 	}
 	uint32_t view = UINT32_MAX, slot_index = UINT32_MAX;
-	error = owner.select_slot(parsed, view, slot_index);
+	error = owner.select_slot(parsed, view, slot_index, true);
 	if (error != OK) {
 		out->status = output_status(error, "output_slot_preflight");
 		return;
@@ -4608,7 +4665,7 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 	}
 
 	uint32_t view = UINT32_MAX, slot_index = UINT32_MAX;
-	error = owner.select_slot(parsed, view, slot_index);
+	error = owner.select_slot(parsed, view, slot_index, true);
 	if (error != OK) {
 		out->status = output_status(error, "output_slot_preflight");
 		return;
@@ -6543,147 +6600,164 @@ void Registry::production_output_read_adopt_locked(RendererRD::ExternalOutputOwn
 Error Registry::production_output_reads_settle(RendererRD::ExternalOutputOwner &owner, uint32_t slot_index,
 		const GDExtensionProductionServiceBudgetV1 &budget, ProductionServiceUsage &usage) {
 	using Owner = RendererRD::ExternalOutputOwner;
-	Lock lock(*this);
-	if (!owner.device || !owner.device->native_immutable_is_render_thread() || slot_index >= owner.slot_count) {
-		return ERR_UNAUTHORIZED;
-	}
-	auto &slot = owner.slots[slot_index];
-	if (slot.original_registry != this || !production_output_pin_matches_locked(slot.original_pin, slot.original_request, *owner.device)) {
-		return ERR_UNAUTHORIZED;
-	}
-	auto &request = *slot.original_pin.request;
-	auto &control = request.control;
-	if (control.state != ProductionControlState::EXECUTING || control.input.kind != ProductionControlKind::OBSERVE ||
-			control.input.request_serial != request.serial || &budget != &control.input.budget || &usage != &control.output.service_usage ||
-			request.capture_inflight != 1 || request.continuation_inflight) {
-		return ERR_UNAUTHORIZED;
-	}
-	if (request.source_device_lost || request.effects_pending) {
-		return ERR_BUSY;
-	}
-	// Fixed metadata scan; persist the cursor so sparse original cells cannot
-	// starve behind earlier UNKNOWN rows. Each slot has its own cursor: other
-	// slots cannot consume its scan window. No native polling occurs here.
-	for (uint32_t visit = 0; visit < MIN(owner.read_capacity, 64u); ++visit) {
-		if (!budget.controls || usage.passes >= MIN(budget.passes, 64u) || usage.receipts >= MIN(budget.receipts, 128u) ||
-				!budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
+	Owner::ReadCell *cleared_read = nullptr;
+	Ref<RendererViewport::Viewport::CameraCapture> released_camera;
+	Ref<RendererViewport::Viewport::CameraCapture> released_previous_camera;
+	{
+		Lock lock(*this);
+		if (!owner.device || !owner.device->native_immutable_is_render_thread() || slot_index >= owner.slot_count) {
+			return ERR_UNAUTHORIZED;
+		}
+		auto &slot = owner.slots[slot_index];
+		if (slot.original_registry != this || !production_output_pin_matches_locked(slot.original_pin, slot.original_request, *owner.device)) {
+			return ERR_UNAUTHORIZED;
+		}
+		auto &request = *slot.original_pin.request;
+		auto &control = request.control;
+		if (control.state != ProductionControlState::EXECUTING || control.input.kind != ProductionControlKind::OBSERVE ||
+				control.input.request_serial != request.serial || &budget != &control.input.budget || &usage != &control.output.service_usage ||
+				request.capture_inflight != 1 || request.continuation_inflight) {
+			return ERR_UNAUTHORIZED;
+		}
+		if (request.source_device_lost || request.effects_pending) {
 			return ERR_BUSY;
 		}
-		const uint32_t index = slot.read_settle_cursor;
-		slot.read_settle_cursor = (index + 1) % owner.read_capacity;
-		auto &read = owner.read_cells[index];
-		if (read.slot != slot_index || read.pin.is_empty() || read.consumer) {
-			continue;
-		}
-		++usage.passes;
-		usage.controls = 1;
-		if (!production_output_pin_matches_locked(read.pin, slot.original_request, *owner.device)) {
-			return ERR_INVALID_DATA;
-		}
-		if (!read.admitted || !read.capture_complete || read.uncaptured_effect || !read.graph_count ||
-				read.close_graph == UINT32_MAX || (read.state != Owner::ReadCell::State::RECORDED && read.state != Owner::ReadCell::State::UNKNOWN)) {
-			continue;
-		}
-		// One paid maintenance pass examines at most64 metadata entries and
-		// checks the original deadline between every O(1) graph/native visit.
-		// Cursors belong to this exact paid read, not a rescanned G*N product.
-		uint32_t metadata_visits = 0;
-		while (read.settle_graph_cursor < read.graph_count && metadata_visits < 64) {
-			if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
+		// Fixed metadata scan; persist the cursor so sparse original cells cannot
+		// starve behind earlier UNKNOWN rows. Each slot has its own cursor: other
+		// slots cannot consume its scan window. No native polling occurs here.
+		for (uint32_t visit = 0; visit < MIN(owner.read_capacity, 64u); ++visit) {
+			if (!budget.controls || usage.passes >= MIN(budget.passes, 64u) || usage.receipts >= MIN(budget.receipts, 128u) ||
+					!budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
 				return ERR_BUSY;
 			}
-			++metadata_visits;
-			const uint32_t graph_index = read.graph_indices[read.settle_graph_cursor];
-			if (graph_index >= request.graph_count || request.graphs[graph_index].request != &request) {
+			const uint32_t index = slot.read_settle_cursor;
+			slot.read_settle_cursor = (index + 1) % owner.read_capacity;
+			auto &read = owner.read_cells[index];
+			if (read.slot != slot_index || read.pin.is_empty() || read.consumer) {
+				continue;
+			}
+			++usage.passes;
+			usage.controls = 1;
+			if (!production_output_pin_matches_locked(read.pin, slot.original_request, *owner.device)) {
 				return ERR_INVALID_DATA;
 			}
-			if (request.graphs[graph_index].pending) {
-				return ERR_BUSY;
+			if (!read.admitted || !read.capture_complete || read.uncaptured_effect || !read.graph_count ||
+					read.close_graph == UINT32_MAX || (read.state != Owner::ReadCell::State::RECORDED && read.state != Owner::ReadCell::State::UNKNOWN)) {
+				continue;
 			}
-			for (uint32_t t = 0; t < request.graphs[graph_index].output_read_transfer_count; ++t) {
-				if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
-					return ERR_BUSY;
-				}
-				auto &dependency = request.graphs[graph_index].output_read_transfers[t];
-				if (!dependency.pending) {
-					continue;
-				}
-				if (dependency.worker >= owner.device->transfer_worker_pool.size() || !owner.device->transfer_worker_pool[dependency.worker]) {
-					return ERR_INVALID_DATA;
-				}
-				auto *worker = owner.device->transfer_worker_pool[dependency.worker];
-				if (!worker->thread_mutex.try_lock()) {
-					return ERR_BUSY;
-				}
-				if (!worker->operations_mutex.try_lock()) {
-					worker->thread_mutex.unlock();
-					return ERR_BUSY;
-				}
-				// This monotonic original owner frontier advances only after its
-				// real source/fence return. A caller bool/phase never writes it.
-				if (worker->operations_processed >= dependency.operation) {
-					dependency.pending = false;
-				}
-
-				worker->operations_mutex.unlock();
-				worker->thread_mutex.unlock();
-				if (dependency.pending) {
-					return ERR_BUSY;
-				}
-			}
-			while (read.settle_native_cursor < request.native_count && metadata_visits < 64) {
+			// One paid maintenance pass examines at most 64 metadata entries and
+			// checks the original deadline between every O(1) graph/native visit.
+			// Cursors belong to this exact paid read, not a rescanned G*N product.
+			uint32_t metadata_visits = 0;
+			while (read.settle_graph_cursor < read.graph_count && metadata_visits < 64) {
 				if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
 					return ERR_BUSY;
 				}
 				++metadata_visits;
-				const uint32_t native_index = read.settle_native_cursor;
-				if (request.natives[native_index].fact.membership_parent != graph_index) {
-					++read.settle_native_cursor;
-					continue;
+				const uint32_t graph_index = read.graph_indices[read.settle_graph_cursor];
+				if (graph_index >= request.graph_count || request.graphs[graph_index].request != &request) {
+					return ERR_INVALID_DATA;
 				}
-				read.settle_member_found = true;
-				const ProductionNativeCell *native = nullptr;
-				const Error resolved = production_native_owner_locked(request, native_index, native);
-				if (resolved != OK) {
-					return resolved;
-				}
-				const bool complete = native->member.source.issue == RDD::IssueFact::NotIssued
-						? !native->member.retained && !native->member.owner_released
-						: native->member.retained && !native->member.owner_released && native->observation.state == NativeSourceObservation::State::Complete;
-				if (!complete) {
-					return ERR_BUSY; // Revisit this original owner on next OBSERVE.
-				}
-				++read.settle_native_cursor;
-			}
-			if (read.settle_native_cursor == request.native_count) {
-				if (!read.settle_member_found) {
+				if (request.graphs[graph_index].pending) {
 					return ERR_BUSY;
 				}
-				++read.settle_graph_cursor;
-				read.settle_native_cursor = 0;
-				read.settle_member_found = false;
+				for (uint32_t t = 0; t < request.graphs[graph_index].output_read_transfer_count; ++t) {
+					if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
+						return ERR_BUSY;
+					}
+					auto &dependency = request.graphs[graph_index].output_read_transfers[t];
+					if (!dependency.pending) {
+						continue;
+					}
+					if (dependency.worker >= owner.device->transfer_worker_pool.size() || !owner.device->transfer_worker_pool[dependency.worker]) {
+						return ERR_INVALID_DATA;
+					}
+					auto *worker = owner.device->transfer_worker_pool[dependency.worker];
+					if (!worker->thread_mutex.try_lock()) {
+						return ERR_BUSY;
+					}
+					if (!worker->operations_mutex.try_lock()) {
+						worker->thread_mutex.unlock();
+						return ERR_BUSY;
+					}
+					// This monotonic original owner frontier advances only after its
+					// real source/fence return. A caller bool/phase never writes it.
+					if (worker->operations_processed >= dependency.operation) {
+						dependency.pending = false;
+					}
+
+					worker->operations_mutex.unlock();
+					worker->thread_mutex.unlock();
+					if (dependency.pending) {
+						return ERR_BUSY;
+					}
+				}
+				while (read.settle_native_cursor < request.native_count && metadata_visits < 64) {
+					if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
+						return ERR_BUSY;
+					}
+					++metadata_visits;
+					const uint32_t native_index = read.settle_native_cursor;
+					if (request.natives[native_index].fact.membership_parent != graph_index) {
+						++read.settle_native_cursor;
+						continue;
+					}
+					read.settle_member_found = true;
+					const ProductionNativeCell *native = nullptr;
+					const Error resolved = production_native_owner_locked(request, native_index, native);
+					if (resolved != OK) {
+						return resolved;
+					}
+					const bool complete = native->member.source.issue == RDD::IssueFact::NotIssued
+							? !native->member.retained && !native->member.owner_released
+							: native->member.retained && !native->member.owner_released && native->observation.state == NativeSourceObservation::State::Complete;
+					if (!complete) {
+						return ERR_BUSY; // Revisit this original owner on next OBSERVE.
+					}
+					++read.settle_native_cursor;
+				}
+				if (read.settle_native_cursor == request.native_count) {
+					if (!read.settle_member_found) {
+						return ERR_BUSY;
+					}
+					++read.settle_graph_cursor;
+					read.settle_native_cursor = 0;
+					read.settle_member_found = false;
+				}
 			}
-		}
-		if (read.settle_graph_cursor != read.graph_count) {
-			return ERR_BUSY;
-		}
-		// The exact predecessor camera/source pin was borrowed with this read.
-		// Release it only after all original read graphs/native owners completed,
-		// and before clearing the metadata cell. A failed return retains custody.
-		if (!read.previous_pin.is_empty()) {
-			const Error previous = production_output_unpin_locked(read.previous_pin);
-			if (previous != OK) {
-				return previous;
+			if (read.settle_graph_cursor != read.graph_count) {
+				return ERR_BUSY;
 			}
+			// The exact predecessor camera/source pin was borrowed with this read.
+			// Release it only after all original read graphs/native owners completed,
+			// and before clearing the metadata cell. A failed return retains custody.
+			if (!read.previous_pin.is_empty()) {
+				const Error previous = production_output_unpin_locked(read.previous_pin);
+				if (previous != OK) {
+					return previous;
+				}
+			}
+			const Error returned = production_output_unpin_locked(read.pin);
+			if (returned != OK) {
+				return returned;
+			}
+			// Release Registry::Lock before clearing the returned ReadCell and
+			// dropping Ref<CameraCapture>: ReferenceCohort destruction queries
+			// RecordRef::get_generation() and re-acquires non-recursive Registry::Lock.
+			released_camera = read.camera_source;
+			released_previous_camera = read.previous_camera_source;
+			read.camera_source.unref();
+			read.previous_camera_source.unref();
+			cleared_read = &read;
+			break;
 		}
-		const Error returned = production_output_unpin_locked(read.pin);
-		if (returned != OK) {
-			return returned;
-		}
-		owner.read_clear_returned(read);
-		return OK; // One original read return per bounded service pass.
 	}
-	return OK;
+	if (cleared_read) {
+		owner.read_clear_returned(*cleared_read);
+	}
+	released_camera.unref();
+	released_previous_camera.unref();
+	return OK; // One original read return per bounded service pass.
 }
 // Additive V2 transport on the original request/control/output owner only.
 namespace {
@@ -6754,7 +6828,7 @@ GDExtensionDeviceSessionResultV1 Registry::output_consumed_prepare_v2(GDExtensio
 }
 
 // Registry+RD held, original paid OBSERVE, executing on the native thread.
-Error Registry::output_consumed_service_locked(ProductionRequest &request, RenderingDevice &rd) {
+Error Registry::output_consumed_service_locked(ProductionRequest &request, RenderingDevice &rd, Ref<RefCounted> &r_released_camera) {
 	auto &control = request.control;
 	const auto &input = control.input;
 	const auto &budget = input.budget;
@@ -6850,6 +6924,8 @@ Error Registry::output_consumed_service_locked(ProductionRequest &request, Rende
 	if (returned != OK) {
 		return returned;
 	}
+	// Defer final RefCounted destruction until caller drops RD and Registry::Lock.
+	r_released_camera = cell.camera_source;
 	cell.camera_source.unref();
 	cell.consumer = nullptr;
 	cell.serial = 0;

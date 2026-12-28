@@ -643,6 +643,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record(GDExtensionQuali
 		}
 		// Exact replay reads the original ticket, without re-admitting its resources
 		// against a later RD window or appending the same work again.
+		if (bridge->has_acknowledged_ticket_origin_locked(false, request->record_generation, request->request_nonce)) {
+			return result(ERR_DOES_NOT_EXIST, 17);
+		}
 		if (auto *existing = bridge->find_ticket_by_origin_locked(false, request->record_generation, request->request_nonce)) {
 			if (existing->acknowledged) {
 				return result(ERR_DOES_NOT_EXIST, 17);
@@ -1072,19 +1075,33 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_release(GDExtensionQual
 	}
 
 	// Original guards above have joined every frame/RT/native owner and removed
-	// both directions of physical pins. ACKed lookup is stale before these arrays
-	// can be read; retain fixed origin/preparation and exact upload plans only.
+	// both directions of physical pins. ACKed lookup returns ERR_DOES_NOT_EXIST
+	// before any ticket fields are read, so release all dynamic buffers and
+	// recycle/delete tracked tickets instead of retaining them until bridge close.
 	ticket->facts.reset();
 	ticket->graphs.reset();
 	ticket->natives.reset();
+	ticket->worker_credits.reset();
+	ticket->admitted_native_serials.reset();
+	ticket->depth_draws.reset();
+	ticket->depth_push.clear();
 	ticket->resource_pins.reset();
 	ticket->physical_uses.reset();
 	ticket->texture_uploads.reset();
 	for (auto &upload : ticket->uploads) {
 		upload.progress.segments.reset();
 	}
+	ticket->uploads.reset();
 	ticket->admission_closed = true;
 	bridge->acknowledge_ticket_locked(ticket);
+	if (ticket->ticket_slot < QualificationBridge::TICKET_CAPACITY && bridge->tickets.get_const(ticket->ticket_slot) == ticket) {
+		bridge->record_acknowledged_ticket_origin_locked(ticket, bridge->has_live_swapchain(rd) ? QualificationBridge::TICKET_LIVE_RETIRED_CAP : UINT32_MAX);
+		bridge->untrack_ticket_locked(ticket->ticket_slot, ticket);
+		memdelete(ticket);
+	}
+	if (bridge->resource_acknowledged_count > 0) {
+		bridge->collect_retired_children_locked(bridge->storage_retired_cap_for(rd), bridge->has_live_swapchain(rd));
+	}
 	--bridge->children;
 	--records[bridge->library].private_refs;
 	qualification_trim_cleanup_ref_credits_locked(bridge);
@@ -1124,6 +1141,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_prepare_uploads(GDExten
 		if (segments > request->max_segments) {
 			return result(ERR_PARAMETER_RANGE_ERROR, 19);
 		}
+	}
+	if (bridge->has_acknowledged_ticket_origin_locked(false, request->record_generation, request->request_nonce)) {
+		return result(ERR_DOES_NOT_EXIST, 17);
 	}
 	if (auto *ticket = bridge->find_ticket_by_origin_locked(false, request->record_generation, request->request_nonce)) {
 		if (ticket->acknowledged) {

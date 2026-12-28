@@ -595,7 +595,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			if (!can_cache) {
 				for (uint32_t k = ci; k < group_end; k++) {
 					const int idx = p_render_data->cube_shadows[k];
-					_render_shadow_pass(p_render_data->render_shadows[idx].light, p_render_data->shadow_atlas, p_render_data->render_shadows[idx].pass, p_render_data->render_shadows[idx].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, true, true, true, p_render_data->render_info, cam_xform);
+					_render_shadow_pass(p_render_data->render_shadows[idx].light, p_render_data->shadow_atlas, p_render_data->render_shadows[idx].pass, p_render_data->render_shadows[idx].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, true, true, true, p_render_data->render_info, cam_xform, p_render_data);
 				}
 				ci = group_end;
 				continue;
@@ -671,7 +671,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 					_render_shadow_append(face_fb, slice_instances, lproj, lxform, zfar, 0, 0, false, false, false, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, Rect2i(), false, true, true, true, p_render_data->render_info, cam_xform, false, 0);
 				}
 				_render_shadow_process();
-				_render_shadow_end(Ref<RenderSceneBuffersRD>(), true, 0, false, false);
+				_render_shadow_end(Ref<RenderSceneBuffersRD>(), true, 0, false, false, true, p_render_data);
 				copy_effects->copy_cubemap_to_dp_pair(render_texture, atlas_fb, rect0, rect1, znear, zfar, true, active_face_mask, static_depth);
 			}
 			light_storage->light_instance_set_shadow_transform(light_rid, Projection(), light_storage->light_instance_get_base_transform(light_rid), zfar, 0, 0, 0);
@@ -1161,7 +1161,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			page_instances.reset();
 		}
 		_render_shadow_process();
-		directional_reused = _render_shadow_end(p_render_data->render_buffers, far_leaf_cutout, !can_use_dir_cache && hits == 0 ? p_render_data->directional_shadows.size() : 0, !can_use_dir_cache && hits != 0, true, !dir_timestamp_stamped);
+		directional_reused = _render_shadow_end(p_render_data->render_buffers, far_leaf_cutout, !can_use_dir_cache && hits == 0 ? p_render_data->directional_shadows.size() : 0, !can_use_dir_cache && hits != 0, true, !dir_timestamp_stamped, p_render_data);
 		light_storage->set_directional_shadow_atlas_matches_static_mask(can_use_dir_cache ? next_atlas_mask : 0u);
 
 		if (want_rsm) {
@@ -1180,7 +1180,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 
 /* Shadow & Secondary Pass Helpers */
 
-void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, bool p_open_pass, bool p_close_pass, bool p_clear_region, RenderingServerTypes::RenderInfo *p_render_info, const Transform3D &p_main_cam_transform) {
+void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, bool p_open_pass, bool p_close_pass, bool p_clear_region, RenderingServerTypes::RenderInfo *p_render_info, const Transform3D &p_main_cam_transform, const RenderDataRD *p_scene_render_data) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	ERR_FAIL_COND(!light_storage->owns_light_instance(p_light));
 	RID base = light_storage->light_instance_get_base_light(p_light);
@@ -1312,7 +1312,7 @@ void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int
 		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, false, false, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, Rect2i(), false, true, true, true, p_render_info, p_main_cam_transform, false, 0);
 		if (finalize_cubemap) {
 			_render_shadow_process();
-			_render_shadow_end(Ref<RenderSceneBuffersRD>(), true, 0, false, false);
+			_render_shadow_end(Ref<RenderSceneBuffersRD>(), true, 0, false, false, true, p_scene_render_data);
 			const Rect2i rect1(atlas_rect.position + dp_offset * atlas_rect.size, atlas_rect.size);
 			copy_effects->copy_cubemap_to_dp_pair(render_texture, atlas_fb, atlas_rect, rect1, light_projection.get_z_near(), zfar, false, 0x3Fu);
 			light_storage->light_instance_set_shadow_transform(p_light, Projection(), light_storage->light_instance_get_base_transform(p_light), zfar, 0, 0, 0);
@@ -1375,7 +1375,9 @@ void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArra
 	PassMode pass_mode = (p_override_mode == PASS_MODE_RSM || p_override_mode == PASS_MODE_VOXEL) ? p_override_mode : (p_use_dp ? PASS_MODE_SHADOW_DP : PASS_MODE_SHADOW);
 
 	uint32_t from = render_list[RENDER_LIST_SECONDARY].elements.size();
+	const RenderDataRD *prev_active_rd = active_render_data;
 	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, true);
+	active_render_data = prev_active_rd;
 	uint32_t count = render_list[RENDER_LIST_SECONDARY].elements.size() - from;
 	if (pass_mode == PASS_MODE_SHADOW || pass_mode == PASS_MODE_SHADOW_DP) {
 		render_list[RENDER_LIST_SECONDARY].sort_shadow_range(from, count);
@@ -1550,7 +1552,7 @@ bool RenderAngeUnified::_reuse_directional_shadow_atlas(uint32_t p_end, RID p_at
 	return match;
 }
 
-bool RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool p_far_leaf_cutout, uint32_t p_directional_count, bool p_partial_directional, bool p_stamp_timestamps, bool p_stamp_dir_timestamp) {
+bool RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool p_far_leaf_cutout, uint32_t p_directional_count, bool p_partial_directional, bool p_stamp_timestamps, bool p_stamp_dir_timestamp, const RenderDataRD *p_scene_render_data) {
 	auto *light_storage = RendererRD::LightStorage::get_singleton();
 	const RID atlas = light_storage->directional_shadow_get_texture();
 	const RID atlas_fb = light_storage->direction_shadow_get_fb();
@@ -1610,6 +1612,10 @@ bool RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 			// on cached static-depth dynamic/Flora overlay) with per-cascade viewport+scissor.
 			const RID dir_fb = sp.framebuffer;
 			const RD::FramebufferFormatID fb_format = rd->framebuffer_get_format(dir_fb);
+			if (p_scene_render_data && p_scene_render_data->reflection_probe.is_null() &&
+					(!p_scene_render_data->render_buffers.is_valid() || !_is_auxiliary_warmup_viewport_size(p_scene_render_data->render_buffers->get_internal_size()))) {
+				last_external_shadow_fb_format = fb_format;
+			}
 			const Size2i fb_size = rd->framebuffer_get_size(dir_fb);
 			uint32_t end = pass_idx + 1;
 			while (end < scene_state.shadow_passes.size()) {
@@ -1649,6 +1655,23 @@ bool RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 				continue;
 			}
 			shadow_tiles.source_atlas = RID();
+			const bool prep_ext_shadow = p_scene_render_data && p_scene_render_data->reflection_probe.is_null() && p_scene_render_data->get_native_camera_source().is_valid() && render_list[RENDER_LIST_SECONDARY].has_external_surfaces;
+			if (prep_ext_shadow) {
+				for (uint32_t pi = pass_idx; pi < end; ++pi) {
+					const SceneState::ShadowPass &csp = scene_state.shadow_passes[pi];
+					if (csp.element_count > 0) {
+						RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + csp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + csp.element_from, csp.element_count, csp.flip_cull, csp.pass_mode, csp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), csp.lod_distance_multiplier, csp.screen_mesh_lod_threshold, 1, csp.element_from);
+						params.framebuffer_format = fb_format;
+						if (_select_native_pass(params.pass_mode, 1, false, fb_format, 0, params.native_pass)) {
+							params.external_prepared_render_data = p_scene_render_data;
+							_prepare_external_color(params);
+						}
+					}
+					if (p_partial_directional || csp.scissor_rect.has_area()) {
+						break;
+					}
+				}
+			}
 			const Rect2i dl_region = sp.scissor_rect.has_area() ? sp.scissor_rect : (p_partial_directional ? sp.rect : Rect2i());
 			const RD::DrawListID dl = rd->draw_list_begin(dir_fb, sp.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, dl_region);
 			if (dl == RD::INVALID_ID) {
@@ -1669,6 +1692,9 @@ bool RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 				if (csp.element_count > 0) {
 					RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + csp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + csp.element_from, csp.element_count, csp.flip_cull, csp.pass_mode, csp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), csp.lod_distance_multiplier, csp.screen_mesh_lod_threshold, 1, csp.element_from);
 					params.framebuffer_format = fb_format;
+					if (prep_ext_shadow && _select_native_pass(params.pass_mode, 1, false, fb_format, 0, params.native_pass)) {
+						params.external_prepared_render_data = p_scene_render_data;
+					}
 					_render_list(dl, fb_format, &params, 0, params.element_count);
 					if (params.incomplete_shadow) {
 						directional_cache.invalidate();
@@ -1766,6 +1792,21 @@ bool RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 				end_idx++;
 			}
 			if (has_any_elem) {
+				const bool prep_ext_local = p_scene_render_data && p_scene_render_data->reflection_probe.is_null() && p_scene_render_data->get_native_camera_source().is_valid() && render_list[RENDER_LIST_SECONDARY].has_external_surfaces;
+				if (prep_ext_local) {
+					for (uint32_t li = pass_idx; li < end_idx; li++) {
+						const SceneState::ShadowPass &lsp = scene_state.shadow_passes[li];
+						if (lsp.element_count == 0) {
+							continue;
+						}
+						RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + lsp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + lsp.element_from, lsp.element_count, lsp.flip_cull, lsp.pass_mode, lsp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), lsp.lod_distance_multiplier, lsp.screen_mesh_lod_threshold, 1, lsp.element_from);
+						params.framebuffer_format = fb_format;
+						if (_select_native_pass(params.pass_mode, 1, false, fb_format, 0, params.native_pass)) {
+							params.external_prepared_render_data = p_scene_render_data;
+							_prepare_external_color(params);
+						}
+					}
+				}
 				const RD::DrawListID dl = rd->draw_list_begin(local_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, union_rect);
 				for (uint32_t li = pass_idx; li < end_idx; li++) {
 					SceneState::ShadowPass &lsp = scene_state.shadow_passes[li];
@@ -1777,6 +1818,9 @@ bool RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 					rd->draw_list_enable_scissor(dl, Rect2(Vector2(), tile_rect.size));
 					RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + lsp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + lsp.element_from, lsp.element_count, lsp.flip_cull, lsp.pass_mode, lsp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), lsp.lod_distance_multiplier, lsp.screen_mesh_lod_threshold, 1, lsp.element_from);
 					params.framebuffer_format = fb_format;
+					if (prep_ext_local && _select_native_pass(params.pass_mode, 1, false, fb_format, 0, params.native_pass)) {
+						params.external_prepared_render_data = p_scene_render_data;
+					}
 					_render_list(dl, fb_format, &params, 0, params.element_count);
 				}
 				rd->draw_list_end();
@@ -1788,13 +1832,19 @@ bool RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 		RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + sp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + sp.element_from, sp.element_count, sp.flip_cull, sp.pass_mode, sp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), sp.lod_distance_multiplier, sp.screen_mesh_lod_threshold, 1, sp.element_from);
 		if (sp.dp_render_area.has_area()) {
 			params.framebuffer_format = rd->framebuffer_get_format(sp.framebuffer);
+			if (p_scene_render_data && p_scene_render_data->reflection_probe.is_null() && p_scene_render_data->get_native_camera_source().is_valid() && render_list[RENDER_LIST_SECONDARY].has_external_surfaces) {
+				if (_select_native_pass(params.pass_mode, 1, false, params.framebuffer_format, 0, params.native_pass)) {
+					params.external_prepared_render_data = p_scene_render_data;
+					_prepare_external_color(params);
+				}
+			}
 			const RD::DrawListID dl = rd->draw_list_begin(sp.framebuffer, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f, 0, sp.dp_render_area);
 			rd->draw_list_set_viewport(dl, sp.rect);
 			rd->draw_list_disable_scissor(dl);
 			_render_list(dl, params.framebuffer_format, &params, 0, params.element_count);
 			rd->draw_list_end();
 		} else {
-			_render_list_with_draw_list(&params, sp.framebuffer, sp.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, sp.rect);
+			_render_list_with_draw_list(&params, sp.framebuffer, sp.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, sp.rect, (p_scene_render_data && p_scene_render_data->reflection_probe.is_null()) ? p_scene_render_data : nullptr);
 		}
 	}
 

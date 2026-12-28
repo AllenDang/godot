@@ -5167,6 +5167,29 @@ static const uint32_t kBdaParticlesExternalGuardFusedSpv[7375] = {
 	0x0000050fu, 0x000200f9u, 0x00000592u, 0x000200f8u, 0x00000592u, 0x000100fdu, 0x00010038u
 };
 
+struct VulkanPipelineCacheUseGuard {
+	std::atomic<uint32_t> *users = nullptr;
+	VkPipelineCache vk_cache = VK_NULL_HANDLE;
+
+	VulkanPipelineCacheUseGuard(Mutex &p_mutex, VkPipelineCache &p_cache, std::atomic<uint32_t> &p_users) {
+		MutexLock lock(p_mutex);
+		vk_cache = p_cache;
+		if (vk_cache != VK_NULL_HANDLE) {
+			p_users.fetch_add(1u, std::memory_order_acq_rel);
+			users = &p_users;
+		}
+	}
+
+	~VulkanPipelineCacheUseGuard() {
+		if (users != nullptr) {
+			users->fetch_sub(1u, std::memory_order_acq_rel);
+		}
+	}
+
+	VulkanPipelineCacheUseGuard(const VulkanPipelineCacheUseGuard &) = delete;
+	VulkanPipelineCacheUseGuard &operator=(const VulkanPipelineCacheUseGuard &) = delete;
+};
+
 struct BdaStatusWordCopyDesc {
 	uint64_t src_addr;
 	uint64_t dst_addr;
@@ -5373,11 +5396,36 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 
 		VkPipeline pipe = VK_NULL_HANDLE;
 		VkResult pipe_res = VK_ERROR_UNKNOWN;
-		if (serialize_pipeline_compiles) {
-			MutexLock vendor_lock(vendor_pipeline_compile_mutex);
-			pipe_res = vkCreateComputePipelines(vk_device, VK_NULL_HANDLE, 1, &pipe_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &pipe);
-		} else {
-			pipe_res = vkCreateComputePipelines(vk_device, VK_NULL_HANDLE, 1, &pipe_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &pipe);
+		bool cache_hit = false;
+		{
+			VulkanPipelineCacheUseGuard cache_guard(pipeline_cache_mutex, pipelines_cache.vk_cache, active_pipeline_cache_users);
+			VkPipelineCache vk_cache = cache_guard.vk_cache;
+			const bool lock_vendor = serialize_pipeline_compiles;
+			if (lock_vendor) {
+				vendor_pipeline_compile_mutex.lock();
+			}
+			if (pipeline_cache_control_support && vk_cache != VK_NULL_HANDLE) {
+				VkComputePipelineCreateInfo probe_ci = pipe_info;
+				probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+				VkResult probe_err = vkCreateComputePipelines(vk_device, vk_cache, 1, &probe_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &pipe);
+				if (probe_err == VK_SUCCESS && pipe != VK_NULL_HANDLE) {
+					cache_hit = true;
+					pipe_res = VK_SUCCESS;
+				} else {
+					pipe = VK_NULL_HANDLE;
+				}
+			}
+			if (!cache_hit) {
+				active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
+				pipe_res = vkCreateComputePipelines(vk_device, vk_cache, 1, &pipe_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &pipe);
+				active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
+				if (pipe_res == VK_SUCCESS && pipe != VK_NULL_HANDLE && vk_cache != VK_NULL_HANDLE) {
+					prewarm_dirty_pipelines.fetch_add(1u, std::memory_order_release);
+				}
+			}
+			if (lock_vendor) {
+				vendor_pipeline_compile_mutex.unlock();
+			}
 		}
 		vkDestroyShaderModule(vk_device, mod, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE));
 		if (pipe_res != VK_SUCCESS) {
@@ -10182,31 +10230,6 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 	return ShaderID(shader_info_ptr);
 }
 
-namespace {
-struct VulkanPipelineCacheUseGuard {
-	std::atomic<uint32_t> *users = nullptr;
-	VkPipelineCache vk_cache = VK_NULL_HANDLE;
-
-	VulkanPipelineCacheUseGuard(Mutex &p_mutex, VkPipelineCache &p_cache, std::atomic<uint32_t> &p_users) {
-		MutexLock lock(p_mutex);
-		vk_cache = p_cache;
-		if (vk_cache != VK_NULL_HANDLE) {
-			p_users.fetch_add(1u, std::memory_order_acq_rel);
-			users = &p_users;
-		}
-	}
-
-	~VulkanPipelineCacheUseGuard() {
-		if (users != nullptr) {
-			users->fetch_sub(1u, std::memory_order_acq_rel);
-		}
-	}
-
-	VulkanPipelineCacheUseGuard(const VulkanPipelineCacheUseGuard &) = delete;
-	VulkanPipelineCacheUseGuard &operator=(const VulkanPipelineCacheUseGuard &) = delete;
-};
-} // namespace
-
 void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<RenderingShaderContainer> &p_shader_container) {
 	if (p_shader_container.is_null() || prewarm_tearing_down.load(std::memory_order_acquire)) {
 		return;
@@ -10298,7 +10321,11 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 			VkDescriptorSetLayoutBinding b = {};
 			b.binding = uniform.binding;
 			b.descriptorCount = 1;
-			b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+			for (uint32_t k = 0; k < SHADER_STAGE_MAX; k++) {
+				if ((uniform.stages.has_flag(ShaderStage(1U << k)))) {
+					b.stageFlags |= RD_STAGE_TO_VK_SHADER_STAGE_BITS[k];
+				}
+			}
 			switch (uniform.type) {
 				case UNIFORM_TYPE_SAMPLER:
 					b.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
@@ -10371,7 +10398,12 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 
 	VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
 	if (ok) {
-		const VkShaderStageFlags pc_stages = shader_refl.push_constant_size > 0 ? VK_SHADER_STAGE_COMPUTE_BIT : 0;
+		VkShaderStageFlags pc_stages = 0;
+		for (uint32_t i = 0; i < SHADER_STAGE_MAX; i++) {
+			if (shader_refl.push_constant_stages.has_flag((ShaderStage)(1 << i))) {
+				pc_stages |= RD_STAGE_TO_VK_SHADER_STAGE_BITS[i];
+			}
+		}
 		if (_acquire_pipeline_layout(set_layouts.ptr(), set_layouts.size(), pc_stages, shader_refl.push_constant_size, pipeline_layout) != VK_SUCCESS) {
 			ok = false;
 		}
@@ -10389,6 +10421,13 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 		cp_ci.layout = pipeline_layout;
 		VkPipeline tmp_pipeline = VK_NULL_HANDLE;
 		bool prewarm_cache_hit = false;
+		// Serialize BOTH the cache-control probe AND miss compilation against the
+		// shared VkPipelineCache on drivers with serialize_pipeline_compiles (Adreno/Mali/PowerVR)
+		// so concurrent probe + compile calls never deadlock inside the vendor cache lock.
+		const bool lock_vendor = serialize_pipeline_compiles;
+		if (lock_vendor) {
+			vendor_pipeline_compile_mutex.lock();
+		}
 		if (pipeline_cache_control_support) {
 			VkComputePipelineCreateInfo probe_ci = cp_ci;
 			probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
@@ -10403,32 +10442,22 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 		}
 		if (!prewarm_cache_hit) {
 			active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
-			VkResult prewarm_err = VK_ERROR_UNKNOWN;
-			if (serialize_pipeline_compiles) {
-				MutexLock vendor_lock(vendor_pipeline_compile_mutex);
 #ifdef ANDROID_ENABLED
-				const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
 #endif
-				prewarm_err = vkCreateComputePipelines(vk_device, vk_cache, 1, &cp_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &tmp_pipeline);
+			VkResult prewarm_err = vkCreateComputePipelines(vk_device, vk_cache, 1, &cp_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &tmp_pipeline);
 #ifdef ANDROID_ENABLED
-				const uint64_t compile_t1 = _android_pipeline_ticks_usec();
-				_android_maybe_purge_vendor_compiler_heap(compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u);
+			const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+			_android_maybe_purge_vendor_compiler_heap(compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u);
 #endif
-			} else {
-#ifdef ANDROID_ENABLED
-				const uint64_t compile_t0 = _android_pipeline_ticks_usec();
-#endif
-				prewarm_err = vkCreateComputePipelines(vk_device, vk_cache, 1, &cp_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &tmp_pipeline);
-#ifdef ANDROID_ENABLED
-				const uint64_t compile_t1 = _android_pipeline_ticks_usec();
-				_android_maybe_purge_vendor_compiler_heap(compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u);
-#endif
-			}
 			active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
 			if (prewarm_err == VK_SUCCESS && tmp_pipeline != VK_NULL_HANDLE) {
 				prewarm_dirty_pipelines.fetch_add(1u, std::memory_order_release);
 				vkDestroyPipeline(vk_device, tmp_pipeline, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE));
 			}
+		}
+		if (lock_vendor) {
+			vendor_pipeline_compile_mutex.unlock();
 		}
 	}
 
@@ -12594,7 +12623,9 @@ void RenderingDeviceDriverVulkan::pipeline_cache_free() {
 
 size_t RenderingDeviceDriverVulkan::pipeline_cache_query_size() {
 	MutexLock cache_lock(pipeline_cache_mutex);
-	DEV_ASSERT(pipelines_cache.vk_cache);
+	if (pipelines_cache.vk_cache == VK_NULL_HANDLE || active_pipeline_cache_users.load(std::memory_order_acquire) > 0) {
+		return pipelines_cache.current_size;
+	}
 
 	VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &pipelines_cache.current_size, nullptr);
 	ERR_FAIL_COND_V_MSG(err, 0, vformat("Couldn't get Vulkan pipeline cache data (VkResult error %d).", err));
@@ -12602,21 +12633,76 @@ size_t RenderingDeviceDriverVulkan::pipeline_cache_query_size() {
 	return pipelines_cache.current_size;
 }
 
-Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
-	// Skip serialization while concurrent pipeline compilations are actively using
-	// VkPipelineCache (e.g. during onPause sync flush) so we never race the driver.
-	if (active_pipeline_cache_users.load(std::memory_order_acquire) > 0) {
+void RenderingDeviceDriverVulkan::_fill_pipeline_cache_header(PipelineCacheHeader &r_header, uint32_t p_data_size, uint64_t p_data_hash) const {
+	r_header = {};
+	r_header.magic = 868 + VK_PIPELINE_CACHE_HEADER_VERSION_ONE;
+	r_header.data_size = p_data_size;
+	r_header.data_hash = p_data_hash;
+	r_header.device_id = physical_device_properties.deviceID;
+	r_header.vendor_id = physical_device_properties.vendorID;
+	r_header.driver_version = physical_device_properties.driverVersion;
+	memcpy(r_header.uuid, physical_device_properties.pipelineCacheUUID, VK_UUID_SIZE);
+	r_header.driver_abi = sizeof(void *);
+}
+
+bool RenderingDeviceDriverVulkan::_validate_pipeline_cache_blob(const Vector<uint8_t> &p_data, const uint8_t *&r_payload_ptr, size_t &r_payload_size) const {
+	constexpr size_t PIPELINE_CACHE_MAX_BYTES = 128u * 1024u * 1024u;
+	r_payload_ptr = nullptr;
+	r_payload_size = 0;
+
+	if (p_data.is_empty() || static_cast<size_t>(p_data.size()) > PIPELINE_CACHE_MAX_BYTES || p_data.size() <= (int64_t)sizeof(PipelineCacheHeader)) {
+		return false;
+	}
+	const PipelineCacheHeader *loaded_header = reinterpret_cast<const PipelineCacheHeader *>(p_data.ptr());
+	if (loaded_header->magic != 868 + VK_PIPELINE_CACHE_HEADER_VERSION_ONE) {
+		return false;
+	}
+	const uint8_t *loaded_buffer_start = p_data.ptr() + sizeof(PipelineCacheHeader);
+	const size_t loaded_buffer_size = static_cast<size_t>(p_data.size()) - sizeof(PipelineCacheHeader);
+	if (loaded_buffer_size < sizeof(VkPipelineCacheHeaderVersionOne)) {
+		return false;
+	}
+	VkPipelineCacheHeaderVersionOne vk_hdr = {};
+	memcpy(&vk_hdr, loaded_buffer_start, sizeof(vk_hdr));
+	const bool inner_header_valid =
+			vk_hdr.headerSize >= sizeof(VkPipelineCacheHeaderVersionOne) &&
+			vk_hdr.headerSize <= loaded_buffer_size &&
+			vk_hdr.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+			vk_hdr.vendorID == physical_device_properties.vendorID &&
+			vk_hdr.deviceID == physical_device_properties.deviceID &&
+			memcmp(vk_hdr.pipelineCacheUUID, physical_device_properties.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+	if (!inner_header_valid ||
+			loaded_header->data_size != loaded_buffer_size ||
+			loaded_header->data_hash != hash_murmur3_buffer(loaded_buffer_start, loaded_buffer_size) ||
+			loaded_header->vendor_id != physical_device_properties.vendorID ||
+			loaded_header->device_id != physical_device_properties.deviceID ||
+			loaded_header->driver_version != physical_device_properties.driverVersion ||
+			memcmp(loaded_header->uuid, physical_device_properties.pipelineCacheUUID, VK_UUID_SIZE) != 0 ||
+			loaded_header->driver_abi != sizeof(void *)) {
+		return false;
+	}
+	r_payload_ptr = loaded_buffer_start;
+	r_payload_size = loaded_buffer_size;
+	return true;
+}
+
+Vector<uint8_t> RenderingDeviceDriverVulkan::_serialize_vk_pipeline_cache(VkPipelineCache p_vk_cache, size_t *r_actual_size, bool p_allow_reset_oversized, PipelineCacheSerializeStatus *r_status) {
+	if (r_actual_size != nullptr) {
+		*r_actual_size = 0;
+	}
+	if (r_status != nullptr) {
+		*r_status = PIPELINE_CACHE_SERIALIZE_FAILED;
+	}
+	if (p_vk_cache == VK_NULL_HANDLE) {
 		return Vector<uint8_t>();
 	}
-	MutexLock cache_lock(pipeline_cache_mutex);
-	if (active_pipeline_cache_users.load(std::memory_order_acquire) > 0) {
-		return Vector<uint8_t>();
-	}
-	DEV_ASSERT(pipelines_cache.vk_cache);
 
 	constexpr size_t PIPELINE_CACHE_MAX_BYTES = 128u * 1024u * 1024u;
 	constexpr size_t PIPELINE_CACHE_MAX_PAYLOAD_BYTES = PIPELINE_CACHE_MAX_BYTES - sizeof(PipelineCacheHeader);
 	auto reset_oversized_cache = [&]() {
+		if (!p_allow_reset_oversized) {
+			return;
+		}
 		MutexLock vendor_lock(vendor_pipeline_compile_mutex);
 		if (active_pipeline_cache_users.load(std::memory_order_acquire) > 0) {
 			return;
@@ -12633,42 +12719,43 @@ Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
 	};
 
 	size_t queried_size = 0;
-	VkResult query_err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &queried_size, nullptr);
-	if (query_err == VK_SUCCESS && queried_size > 0) {
-		pipelines_cache.current_size = queried_size;
-	}
-	if (pipelines_cache.current_size == 0) {
+	VkResult query_err = vkGetPipelineCacheData(vk_device, p_vk_cache, &queried_size, nullptr);
+	if (query_err != VK_SUCCESS || queried_size == 0) {
 		return Vector<uint8_t>();
 	}
-	if (pipelines_cache.current_size + sizeof(PipelineCacheHeader) > PIPELINE_CACHE_MAX_BYTES) {
-		WARN_PRINT(vformat("Vulkan pipeline cache exceeded %d MiB cap (%s bytes); resetting to empty cache.", int(PIPELINE_CACHE_MAX_BYTES / (1024u * 1024u)), uint64_t(pipelines_cache.current_size)));
+	if (queried_size + sizeof(PipelineCacheHeader) > PIPELINE_CACHE_MAX_BYTES) {
+		WARN_PRINT(vformat("Vulkan pipeline cache exceeded %d MiB cap (%s bytes); refusing oversized blob.", int(PIPELINE_CACHE_MAX_BYTES / (1024u * 1024u)), uint64_t(queried_size)));
 		reset_oversized_cache();
+		if (r_status != nullptr) {
+			*r_status = PIPELINE_CACHE_SERIALIZE_OVERSIZED;
+		}
 		return Vector<uint8_t>();
 	}
+
 	// Serialize into a local temporary buffer so pipelines_cache.buffer never
 	// retains a multi-tens-of-MB duplicate in CPU RAM after serialization.
 	Vector<uint8_t> out_buffer;
-	out_buffer.resize(pipelines_cache.current_size + sizeof(PipelineCacheHeader));
-	if (pipelines_cache.buffer.size() >= (int64_t)sizeof(PipelineCacheHeader)) {
-		memcpy(out_buffer.ptrw(), pipelines_cache.buffer.ptr(), sizeof(PipelineCacheHeader));
-	}
+	out_buffer.resize(queried_size + sizeof(PipelineCacheHeader));
 
-	size_t actual_size = pipelines_cache.current_size;
-	VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &actual_size, out_buffer.ptrw() + sizeof(PipelineCacheHeader));
+	size_t actual_size = queried_size;
+	VkResult err = vkGetPipelineCacheData(vk_device, p_vk_cache, &actual_size, out_buffer.ptrw() + sizeof(PipelineCacheHeader));
 	for (int retry = 0; err == VK_INCOMPLETE && retry < 3; ++retry) {
 		size_t retry_size = 0;
-		if (vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &retry_size, nullptr) != VK_SUCCESS || retry_size == 0) {
+		if (vkGetPipelineCacheData(vk_device, p_vk_cache, &retry_size, nullptr) != VK_SUCCESS || retry_size == 0) {
 			break;
 		}
 		if (retry_size + sizeof(PipelineCacheHeader) > PIPELINE_CACHE_MAX_BYTES) {
-			WARN_PRINT(vformat("Vulkan pipeline cache exceeded %d MiB cap during retry (%s bytes); resetting to empty cache.", int(PIPELINE_CACHE_MAX_BYTES / (1024u * 1024u)), uint64_t(retry_size)));
+			WARN_PRINT(vformat("Vulkan pipeline cache exceeded %d MiB cap during retry (%s bytes); refusing oversized blob.", int(PIPELINE_CACHE_MAX_BYTES / (1024u * 1024u)), uint64_t(retry_size)));
 			reset_oversized_cache();
+			if (r_status != nullptr) {
+				*r_status = PIPELINE_CACHE_SERIALIZE_OVERSIZED;
+			}
 			return Vector<uint8_t>();
 		}
 		const size_t alloc_size = MIN<size_t>(PIPELINE_CACHE_MAX_PAYLOAD_BYTES, retry_size + MAX<size_t>(65536u, retry_size / 4u));
 		out_buffer.resize(alloc_size + sizeof(PipelineCacheHeader));
 		actual_size = alloc_size;
-		err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &actual_size, out_buffer.ptrw() + sizeof(PipelineCacheHeader));
+		err = vkGetPipelineCacheData(vk_device, p_vk_cache, &actual_size, out_buffer.ptrw() + sizeof(PipelineCacheHeader));
 	}
 	if (err == VK_INCOMPLETE) {
 		WARN_PRINT("vkGetPipelineCacheData returned VK_INCOMPLETE after retries; refusing to persist truncated pipeline cache.");
@@ -12679,20 +12766,145 @@ Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
 		return Vector<uint8_t>();
 	}
 	if (actual_size + sizeof(PipelineCacheHeader) > PIPELINE_CACHE_MAX_BYTES) {
-		WARN_PRINT(vformat("Vulkan serialized pipeline cache exceeded %d MiB cap (%s bytes); resetting to empty cache.", int(PIPELINE_CACHE_MAX_BYTES / (1024u * 1024u)), uint64_t(actual_size)));
+		WARN_PRINT(vformat("Vulkan serialized pipeline cache exceeded %d MiB cap (%s bytes); refusing oversized blob.", int(PIPELINE_CACHE_MAX_BYTES / (1024u * 1024u)), uint64_t(actual_size)));
 		reset_oversized_cache();
+		if (r_status != nullptr) {
+			*r_status = PIPELINE_CACHE_SERIALIZE_OVERSIZED;
+		}
 		return Vector<uint8_t>();
 	}
 
 	// Trim buffer to the exact serialized byte size so loaded_header->data_size == loaded_buffer_size always holds on reload!
-	pipelines_cache.current_size = actual_size;
 	out_buffer.resize(actual_size + sizeof(PipelineCacheHeader));
 
-	PipelineCacheHeader *header = (PipelineCacheHeader *)out_buffer.ptrw();
-	header->data_size = actual_size;
-	header->data_hash = hash_murmur3_buffer(out_buffer.ptr() + sizeof(PipelineCacheHeader), actual_size);
+	PipelineCacheHeader *header = reinterpret_cast<PipelineCacheHeader *>(out_buffer.ptrw());
+	const uint64_t data_hash = hash_murmur3_buffer(out_buffer.ptr() + sizeof(PipelineCacheHeader), actual_size);
+	_fill_pipeline_cache_header(*header, static_cast<uint32_t>(actual_size), data_hash);
 
+	if (r_actual_size != nullptr) {
+		*r_actual_size = actual_size;
+	}
+	if (r_status != nullptr) {
+		*r_status = PIPELINE_CACHE_SERIALIZE_OK;
+	}
 	return out_buffer;
+}
+
+Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
+	return pipeline_cache_serialize_merged(Vector<uint8_t>(), nullptr);
+}
+
+Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize_merged(const Vector<uint8_t> &p_existing_disk_blob, PipelineCacheSerializeStatus *r_status) {
+	if (r_status != nullptr) {
+		*r_status = PIPELINE_CACHE_SERIALIZE_FAILED;
+	}
+
+	// Skip serialization while concurrent pipeline compilations are actively using
+	// VkPipelineCache (e.g. during onPause sync flush) so we never race the driver.
+	if (active_pipeline_cache_users.load(std::memory_order_acquire) > 0) {
+		if (r_status != nullptr) {
+			*r_status = PIPELINE_CACHE_SERIALIZE_BUSY;
+		}
+		return Vector<uint8_t>();
+	}
+
+	if (p_existing_disk_blob.is_empty()) {
+		MutexLock cache_lock(pipeline_cache_mutex);
+		if (active_pipeline_cache_users.load(std::memory_order_acquire) > 0) {
+			if (r_status != nullptr) {
+				*r_status = PIPELINE_CACHE_SERIALIZE_BUSY;
+			}
+			return Vector<uint8_t>();
+		}
+		DEV_ASSERT(pipelines_cache.vk_cache);
+		size_t actual_size = 0;
+		Vector<uint8_t> out_buffer = _serialize_vk_pipeline_cache(pipelines_cache.vk_cache, &actual_size, true, r_status);
+		if (!out_buffer.is_empty()) {
+			pipelines_cache.current_size = actual_size;
+		}
+		return out_buffer;
+	}
+
+	// Post-RAM-release merge path: validate the existing on-disk Vulkan cache payload,
+	// ingest it into a temporary VkPipelineCache outside pipeline_cache_mutex, briefly
+	// merge live pipelines_cache.vk_cache into it via vkMergePipelineCaches, then serialize
+	// and destroy the temporary cache outside the lock.
+	const uint8_t *disk_payload_ptr = nullptr;
+	size_t disk_payload_size = 0;
+	if (!_validate_pipeline_cache_blob(p_existing_disk_blob, disk_payload_ptr, disk_payload_size)) {
+		WARN_PRINT("Existing on-disk Vulkan pipeline cache failed validation during post-RAM-release merge.");
+		if (r_status != nullptr) {
+			*r_status = PIPELINE_CACHE_SERIALIZE_INVALID_EXISTING;
+		}
+		return Vector<uint8_t>();
+	}
+
+	VkPipelineCacheCreateInfo disk_cache_info = {};
+	disk_cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+	disk_cache_info.initialDataSize = disk_payload_size;
+	disk_cache_info.pInitialData = disk_payload_ptr;
+
+	VkPipelineCache merged_cache = VK_NULL_HANDLE;
+	VkResult create_err = vkCreatePipelineCache(vk_device, &disk_cache_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE), &merged_cache);
+	if (create_err != VK_SUCCESS || merged_cache == VK_NULL_HANDLE) {
+		WARN_PRINT(vformat("vkCreatePipelineCache failed while loading existing disk cache for merge (VkResult error %d).", int(create_err)));
+		if (r_status != nullptr) {
+			*r_status = PIPELINE_CACHE_SERIALIZE_INVALID_EXISTING;
+		}
+		return Vector<uint8_t>();
+	}
+
+	VkResult merge_err = VK_ERROR_UNKNOWN;
+	bool merge_busy = false;
+	{
+		MutexLock cache_lock(pipeline_cache_mutex);
+		if (active_pipeline_cache_users.load(std::memory_order_acquire) > 0) {
+			merge_busy = true;
+		} else if (pipelines_cache.vk_cache != VK_NULL_HANDLE) {
+			merge_err = vkMergePipelineCaches(vk_device, merged_cache, 1, &pipelines_cache.vk_cache);
+		}
+	}
+
+	if (merge_busy) {
+		vkDestroyPipelineCache(vk_device, merged_cache, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE));
+		if (r_status != nullptr) {
+			*r_status = PIPELINE_CACHE_SERIALIZE_BUSY;
+		}
+		return Vector<uint8_t>();
+	}
+
+	if (merge_err != VK_SUCCESS) {
+		WARN_PRINT(vformat("vkMergePipelineCaches failed during post-RAM-release save (VkResult error %d).", int(merge_err)));
+		vkDestroyPipelineCache(vk_device, merged_cache, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE));
+		return Vector<uint8_t>();
+	}
+
+	Vector<uint8_t> merged_blob = _serialize_vk_pipeline_cache(merged_cache, nullptr, false, r_status);
+	vkDestroyPipelineCache(vk_device, merged_cache, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE));
+	return merged_blob;
+}
+
+bool RenderingDeviceDriverVulkan::pipeline_cache_wait_idle_bounded(uint32_t p_timeout_ms) {
+	OS *os = OS::get_singleton();
+	const uint64_t start_ms = os != nullptr ? os->get_ticks_msec() : 0u;
+	while (true) {
+		if (active_pipeline_compiles.load(std::memory_order_acquire) == 0 &&
+				active_pipeline_cache_users.load(std::memory_order_acquire) == 0) {
+			return true;
+		}
+		if (p_timeout_ms == 0 || os == nullptr) {
+			return false;
+		}
+		const uint64_t now_ms = os->get_ticks_msec();
+		if (now_ms >= start_ms && (now_ms - start_ms) >= p_timeout_ms) {
+			return false;
+		}
+		os->delay_usec(2000);
+	}
+}
+
+void RenderingDeviceDriverVulkan::pipeline_cache_wait_pending_tasks() {
+	(void)pipeline_cache_wait_idle_bounded(800u);
 }
 
 bool RenderingDeviceDriverVulkan::pipeline_cache_release_ram() {
@@ -12726,6 +12938,10 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_release_ram() {
 		old_cache = pipelines_cache.vk_cache;
 		pipelines_cache.vk_cache = fresh_cache;
 		pipelines_cache.current_size = 0;
+	}
+	{
+		MutexLock prewarm_lock(prewarm_mutex);
+		prewarmed_container_hashes.clear();
 	}
 
 	if (old_cache != VK_NULL_HANDLE) {
@@ -13742,6 +13958,10 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 	{
 		VulkanPipelineCacheUseGuard cache_guard(pipeline_cache_mutex, pipelines_cache.vk_cache, active_pipeline_cache_users);
 		VkPipelineCache vk_cache = cache_guard.vk_cache;
+		const bool lock_vendor = serialize_pipeline_compiles;
+		if (lock_vendor) {
+			vendor_pipeline_compile_mutex.lock();
+		}
 		if (pipeline_cache_control_support) {
 			VkGraphicsPipelineCreateInfo probe_ci = pipeline_create_info;
 			probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
@@ -13753,36 +13973,29 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 				vk_pipeline = VK_NULL_HANDLE;
 			}
 		}
+#ifdef ANDROID_ENABLED
+		uint64_t compile_elapsed_usec = 0u;
+#endif
 		if (!warm_cache_hit) {
 			active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
-			uint64_t compile_elapsed_usec = 0u;
+			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
 #endif
-			if (serialize_pipeline_compiles) {
-				MutexLock vendor_lock(vendor_pipeline_compile_mutex);
+			err = vkCreateGraphicsPipelines(vk_device, vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
 #ifdef ANDROID_ENABLED
-				const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+			const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+			compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
 #endif
-				err = vkCreateGraphicsPipelines(vk_device, vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-#ifdef ANDROID_ENABLED
-				const uint64_t compile_t1 = _android_pipeline_ticks_usec();
-				compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
-#endif
-			} else {
-#ifdef ANDROID_ENABLED
-				const uint64_t compile_t0 = _android_pipeline_ticks_usec();
-#endif
-				err = vkCreateGraphicsPipelines(vk_device, vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-#ifdef ANDROID_ENABLED
-				const uint64_t compile_t1 = _android_pipeline_ticks_usec();
-				compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
-#endif
-			}
 			active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
-#ifdef ANDROID_ENABLED
-			_android_maybe_purge_vendor_compiler_heap(compile_elapsed_usec);
-#endif
 		}
+		if (lock_vendor) {
+			vendor_pipeline_compile_mutex.unlock();
+		}
+#ifdef ANDROID_ENABLED
+		if (!warm_cache_hit) {
+			_android_maybe_purge_vendor_compiler_heap(compile_elapsed_usec);
+		}
+#endif
 	}
 
 	// Don't print error for VK_ERROR_UNKNOWN on Adreno 660.
@@ -14469,45 +14682,55 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
 	VkResult err = VK_ERROR_UNKNOWN;
+	bool compute_cache_hit = false;
 	{
 		VulkanPipelineCacheUseGuard cache_guard(pipeline_cache_mutex, pipelines_cache.vk_cache, active_pipeline_cache_users);
 		VkPipelineCache vk_cache = cache_guard.vk_cache;
+#ifdef ANDROID_ENABLED
+		// Always serialize compute pipeline probes & compiles on Android Vulkan
+		// vendors (Adreno libllvm-qgl, Mali cmpbe_v2, PowerVR) to avoid concurrent
+		// VkPipelineCache lockups and multi-arena compiler RSS spikes.
+		const bool lock_vendor = true;
+		uint64_t compile_elapsed_usec = 0u;
+#else
+		const bool lock_vendor = serialize_pipeline_compiles;
+#endif
+		if (lock_vendor) {
+			vendor_pipeline_compile_mutex.lock();
+		}
 		if (pipeline_cache_control_support) {
 			VkComputePipelineCreateInfo probe_ci = pipeline_create_info;
 			probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 			VkResult probe_err = vkCreateComputePipelines(vk_device, vk_cache, 1, &probe_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
 			if (probe_err == VK_SUCCESS && vk_pipeline != VK_NULL_HANDLE) {
-				return PipelineID(vk_pipeline);
+				compute_cache_hit = true;
+			} else {
+				vk_pipeline = VK_NULL_HANDLE;
 			}
-			vk_pipeline = VK_NULL_HANDLE;
 		}
-
-		active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
+		if (!compute_cache_hit) {
+			active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
-		uint64_t compile_elapsed_usec = 0u;
-		// Serialize compute pipeline compilation across all Android Vulkan vendors
-		// (Adreno libllvm-qgl, Mali cmpbe_v2, PowerVR): multi-threaded concurrent
-		// LLVM compilation of large particle compute SPIR-V modules multiplies peak
-		// compiler PSS by thread count (triggering 3+ GB RSS and VK_ERROR_UNKNOWN -13).
-		{
-			MutexLock vendor_lock(vendor_pipeline_compile_mutex);
 			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+#endif
 			err = vkCreateComputePipelines(vk_device, vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+#ifdef ANDROID_ENABLED
 			const uint64_t compile_t1 = _android_pipeline_ticks_usec();
 			compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
-		}
-#else
-		if (serialize_pipeline_compiles) {
-			MutexLock vendor_lock(vendor_pipeline_compile_mutex);
-			err = vkCreateComputePipelines(vk_device, vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-		} else {
-			err = vkCreateComputePipelines(vk_device, vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-		}
 #endif
-		active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
+			active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
+		}
+		if (lock_vendor) {
+			vendor_pipeline_compile_mutex.unlock();
+		}
 #ifdef ANDROID_ENABLED
-		_android_maybe_purge_vendor_compiler_heap(compile_elapsed_usec);
+		if (!compute_cache_hit) {
+			_android_maybe_purge_vendor_compiler_heap(compile_elapsed_usec);
+		}
 #endif
+	}
+	if (compute_cache_hit) {
+		return PipelineID(vk_pipeline);
 	}
 	ERR_FAIL_COND_V_MSG(err, PipelineID(), vformat("Couldn't create Vulkan compute pipelines (VkResult error %d).", err));
 

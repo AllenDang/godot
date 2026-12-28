@@ -345,7 +345,10 @@ uint validate_record(uint ordinal, bool previous, out uint first_failure) {
 		record_fault |= NUMERIC_FAULT;
 	}
 	if (multi_mesh && !previous && ordinal > 0u) {
-		uint prev_ordinal_mesh = (current_records.words[(ordinal - 1u) * RECORD_WORDS + 46u] >> MESH_INDEX_SHIFT) & MESH_INDEX_MASK;
+		uint prev_word46 = ((proof.options.w & 1u) != 0u)
+				? atomicOr(current_records.words[(ordinal - 1u) * RECORD_WORDS + 46u], 0u)
+				: current_records.words[(ordinal - 1u) * RECORD_WORDS + 46u];
+		uint prev_ordinal_mesh = (prev_word46 >> MESH_INDEX_SHIFT) & MESH_INDEX_MASK;
 		if (prev_ordinal_mesh > mesh_index) {
 			record_fault |= META_FAULT;
 		}
@@ -685,7 +688,9 @@ void main() {
 			current_records.words[base + 10u] = 0u;
 			current_records.words[base + 11u] = floatBitsToUint(safe_z);
 #ifndef INSTANCE64_COMPACT
-			current_records.words[base + 46u] = flags & ~2u;
+			if ((flags & 2u) != 0u) {
+				atomicAnd(current_records.words[base + 46u], ~2u);
+			}
 #endif
 			atomicAdd(s_soft_reject, 1u);
 			bits = 0u;

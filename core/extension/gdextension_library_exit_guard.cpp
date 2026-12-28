@@ -1214,6 +1214,9 @@ Registry::Lock::Lock(Registry &p_owner, Mode p_mode) : owner(p_owner) {
 		borrowed = true;
 		return;
 	}
+#if defined(DEV_ENABLED) || defined(DEBUG_ENABLED)
+	CRASH_COND_MSG(owns(owner), "Re-entrant Registry::Lock(BLOCK) self-deadlock");
+#endif
 	if (p_mode == TRY_OR_BORROW) {
 		if (!owner.mutex.try_lock()) {
 			return;

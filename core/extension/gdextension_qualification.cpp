@@ -639,7 +639,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_storage_create(GDExtens
 		}
 		const uint32_t max_retired_storage = bridge->storage_retired_cap_for(rd);
 		if (bridge->storage_acknowledged_count > 0) {
-			bridge->collect_retired_children_locked(max_retired_storage);
+			bridge->collect_retired_children_locked(max_retired_storage, bridge->has_live_swapchain(rd));
 		}
 		if (max_retired_storage != UINT32_MAX && bridge->storage_origins.retired_count() > max_retired_storage) {
 			bridge->storage_origins.reclaim_oldest_retired(max_retired_storage);
@@ -812,7 +812,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_native_unit_create(GDEx
 			return result(error, 16);
 		}
 		const bool accepted = qualification_accepted_call_locked(bridge, 4);
-		bridge->collect_retired_children_locked(bridge->storage_retired_cap_for(rd));
+		bridge->collect_retired_children_locked(bridge->storage_retired_cap_for(rd), bridge->has_live_swapchain(rd));
 		if (auto *existing = bridge->find_unit_by_origin_locked(*request)) {
 			if (existing->raster || memcmp(&existing->origin, request, sizeof(*request))) {
 				return result(ERR_INVALID_DATA, 16);
@@ -844,6 +844,14 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_native_unit_create(GDEx
 		}
 		slot = bridge->allocate_unit_slot_locked();
 		const uint32_t refs_needed = bridge->cleanup_refs_reserved ? 1 : 3;
+		if (!rd->screen_swap_chains.is_empty() && bridge->unit_origins.used_count() + bridge->raster_origins.used_count() >= QualificationBridge::UNIT_HISTORY_CAPACITY) {
+			if (bridge->unit_origins.retired_count() > 0) {
+				bridge->unit_origins.reclaim_oldest_retired(0);
+			}
+			if (bridge->unit_origins.used_count() + bridge->raster_origins.used_count() >= QualificationBridge::UNIT_HISTORY_CAPACITY && bridge->raster_origins.retired_count() > 0) {
+				bridge->raster_origins.reclaim_oldest_retired(0);
+			}
+		}
 		if (bridge->unit_origins.used_count() + bridge->raster_origins.used_count() >= QualificationBridge::UNIT_HISTORY_CAPACITY || slot == QualificationBridge::UNIT_CHILD_CAPACITY || private_limit < refs_needed || records[bridge->library].private_refs > private_limit - refs_needed || !qualification_serial_capacity(4) || !rd->_qualification_free_event_available(false) || !rd->next_qualification_object_serial || rd->next_qualification_object_serial == UINT64_MAX) {
 			return result(ERR_PARAMETER_RANGE_ERROR, 19);
 		}
@@ -861,6 +869,10 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_native_unit_create(GDEx
 		}
 		uint32_t history_index = UINT32_MAX;
 		Error history_error = bridge->unit_origins.prepare(history_index);
+		if (history_error == ERR_PARAMETER_RANGE_ERROR && !rd->screen_swap_chains.is_empty() && bridge->unit_origins.retired_count() > 0) {
+			bridge->unit_origins.reclaim_oldest_retired(bridge->unit_origins.retired_count() - 1);
+			history_error = bridge->unit_origins.prepare(history_index);
+		}
 		if (history_error != OK) {
 			trace_child_metadata(*bridge, "unit", "history_refused", history_error, 19);
 			return result(history_error, 19);

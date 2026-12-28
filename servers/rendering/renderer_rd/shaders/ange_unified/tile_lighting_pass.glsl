@@ -1221,7 +1221,7 @@ void main() {
 					vec3 rel = omni_lights.data[idx].position - vertex;
 					float dist_sq = dot(rel, rel);
 					float inv_r = omni_lights.data[idx].inv_radius;
-					if (dist_sq * (inv_r * inv_r) >= 1.0 || dist_sq <= 1e-8) {
+					if (inv_r <= 0.0 || dist_sq * (inv_r * inv_r) >= 1.0 || dist_sq <= 1e-8) {
 						continue;
 					}
 					bool has_soft_size = sc_use_light_soft_shadows() && omni_lights.data[idx].size > 0.0;
@@ -1284,7 +1284,7 @@ void main() {
 					vec3 rel = spot_lights.data[idx].position - vertex;
 					float dist_sq = dot(rel, rel);
 					float inv_r = spot_lights.data[idx].inv_radius;
-					if (dist_sq * (inv_r * inv_r) >= 1.0 || dist_sq <= 1e-8) {
+					if (inv_r <= 0.0 || dist_sq * (inv_r * inv_r) >= 1.0 || dist_sq <= 1e-8) {
 						continue;
 					}
 					bool has_soft_size = sc_use_light_soft_shadows() && spot_lights.data[idx].size > 0.0;

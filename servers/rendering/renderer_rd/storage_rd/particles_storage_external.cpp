@@ -61,6 +61,11 @@ const ParticlesDecalBridgeRD *ParticlesStorage::get_decal_bridge_rd() const {
 	return ts ? ts->get_decal_bridge_rd() : nullptr;
 }
 
+ParticlesDecalBridgeRD *ParticlesStorage::peek_decal_bridge_rd() {
+	TextureStorage *ts = TextureStorage::get_singleton();
+	return ts ? ts->peek_decal_bridge_rd() : nullptr;
+}
+
 // Built inline inside ParticlesStorage member functions so the lambdas retain
 // ParticlesStorage's friend access to ExternalOutputOwner and ExternalOutputStorage.
 #define BUILD_EXTERNAL_DECAL_SLOT_REGISTRATION(p_owner_key, p_owner, p_slot_index) \
@@ -1280,7 +1285,7 @@ Error ParticlesStorage::_external_cancel_body(RID p_particles, const uint8_t *p_
 				if (mesh_light_sort_rd) {
 					mesh_light_sort_rd->unregister_external_light_slot(p_particles.get_id(), owner.generation, i);
 				}
-				if (ParticlesDecalBridgeRD *decal_bridge = get_decal_bridge_rd()) {
+				if (ParticlesDecalBridgeRD *decal_bridge = peek_decal_bridge_rd()) {
 					decal_bridge->unregister_external_decal_slot(p_particles.get_id(), owner.generation, i);
 				}
 				reregister_fallback_external_slot_if_live(p_particles, owner);
@@ -1309,7 +1314,7 @@ Error ParticlesStorage::_external_withdraw_body(RID p_particles, uint64_t p_gene
 	if (mesh_light_sort_rd) {
 		mesh_light_sort_rd->unregister_external_light_owner(p_particles.get_id());
 	}
-	if (ParticlesDecalBridgeRD *decal_bridge = get_decal_bridge_rd()) {
+	if (ParticlesDecalBridgeRD *decal_bridge = peek_decal_bridge_rd()) {
 		decal_bridge->unregister_external_decal_owner(p_particles.get_id());
 	}
 	// Explicit withdrawal runs outside Registry service locks. Return renderer
@@ -2011,13 +2016,17 @@ Error ParticlesStorage::particles_external_generated_surfaces_for_view(RID p_par
 				continue;
 			}
 			if (cand_slot.request.common.generation != owner.generation ||
-					!external_output_cross_capture_view_epoch_matches(
-							cand_slot.fast_refresh_active, cand_slot.state == ExternalOutputOwner::LeaseState::ADOPTED,
-							cand_slot.scene_cull_viewport, capture->get_viewport(),
-							owner.views[view_idx].epoch, cand_slot.request.view_epoch,
-							cand_slot.request.common.current_camera_token.view_id,
-							cand_slot.request.common.current_camera_token.view_epoch,
-							camera_token.view_id, camera_token.view_epoch)) {
+					cand_slot.request.common.current_camera_token.view_id != camera_token.view_id) {
+				continue;
+			}
+			if (!external_output_cross_capture_view_epoch_matches(
+						cand_slot.fast_refresh_active, cand_slot.state == ExternalOutputOwner::LeaseState::ADOPTED,
+						cand_slot.scene_cull_viewport, capture->get_viewport(),
+						owner.views[view_idx].epoch, cand_slot.request.view_epoch,
+						cand_slot.request.common.current_camera_token.view_id,
+						cand_slot.request.common.current_camera_token.view_epoch,
+						camera_token.view_id, camera_token.view_epoch)) {
+				owner.epoch_mismatch_skip_count.fetch_add(1, std::memory_order_relaxed);
 				continue;
 			}
 			if (!cand_slot.original_registry || cand_slot.original_pin.is_empty() ||
@@ -2034,11 +2043,7 @@ Error ParticlesStorage::particles_external_generated_surfaces_for_view(RID p_par
 					break;
 				}
 			}
-			if (cand_slot.state == ExternalOutputOwner::LeaseState::ADOPTED) {
-				if (!has_ready_row) {
-					continue;
-				}
-			} else if (!has_ready_row &&
+			if (!has_ready_row &&
 					!cand_slot.original_registry->production_output_slot_cross_capture_preparable(
 							cand_slot.original_pin, cand_slot.original_request, *rd)) {
 				continue;
@@ -2566,6 +2571,16 @@ void ParticlesStorage::flush_deferred_fast_refresh_guard_sets(RenderingDevice *p
 	deferred_fast_refresh_guard_sets.resize(write_idx);
 }
 
+static bool fast_refresh_slot_presentation_valid(RID p_viewport_rid, uint64_t p_view_id, uint64_t p_view_epoch) {
+	if (!RSG::viewport || !p_viewport_rid.is_valid()) {
+		return false;
+	}
+	const RendererViewport::Viewport *vp = RSG::viewport->viewport_owner.get_or_null(p_viewport_rid);
+	return vp && vp->presentation_registered &&
+			vp->presentation_key.view_id == p_view_id &&
+			vp->presentation_key.view_epoch == p_view_epoch;
+}
+
 uint32_t ParticlesStorage::particles_external_select_fast_refresh_slot(const ExternalOutputOwner &p_owner, const FastRefreshViewFilter &p_filter) {
 	if (p_owner.config.max_inflight == 0 || p_owner.config.max_views == 0) {
 		return UINT32_MAX;
@@ -2622,9 +2637,39 @@ uint32_t ParticlesStorage::particles_external_select_fast_refresh_slot(const Ext
 		}
 		const bool is_adopted = cand.state == ExternalOutputOwner::LeaseState::ADOPTED;
 		const bool is_sealed = cand.state == ExternalOutputOwner::LeaseState::SEALED_RECORDED;
-		if ((!is_adopted && !is_sealed) || cand.storage == nullptr ||
+		const bool requires_adopted_draw =
+				ExternalOutputConfig::is_instance_profile(p_owner.config.profile) ||
+				p_owner.config.profile == ExternalOutputConfig::INDEXED_144;
+		if ((!is_adopted && (requires_adopted_draw || !is_sealed)) || cand.storage == nullptr ||
 				cand.publication_closed || cand.pass_uses_closed ||
 				cand.original_pin.is_empty() || p_owner.preparation_request(i) == nullptr) {
+			continue;
+		}
+		// Draw-pass profiles (INSTANCE_192 / INDEXED_144) must have completed at least one
+		// draw-side pipeline preparation & adoption before entering in-place Fast Refresh.
+		// Otherwise an un-adopted SEALED_RECORDED slot created during boot prewarm or before
+		// shader readiness gets reused in-place forever without updating native_camera_source
+		// or building a READY pipeline row, causing acquire_camera_view() to return ERR_UNAVAILABLE
+		// on every subsequent gameplay frame.
+		if (requires_adopted_draw && p_owner.config.capacity > 0) {
+			bool has_ready_row = false;
+			if (p_owner.preparation_rows && p_owner.preparation_capacity) {
+				for (uint32_t r = 0; r < p_owner.preparation_capacity; ++r) {
+					const auto &row = p_owner.preparation_rows[r];
+					if (row.owner == &p_owner && row.owner_slot == i &&
+							row.tuple_state == ExternalPipelinePreparation::TupleState::READY &&
+							row.finish_complete && row.finish_error == OK &&
+							row.backend_error == OK && row.pipeline_sealed) {
+						has_ready_row = true;
+						break;
+					}
+				}
+			}
+			if (!has_ready_row) {
+				continue;
+			}
+		}
+		if (!fast_refresh_slot_presentation_valid(cand.scene_cull_viewport, cand.request.common.current_camera_token.view_id, cand.request.view_epoch)) {
 			continue;
 		}
 		if (best_slot == UINT32_MAX || (is_adopted && !best_is_adopted) ||
@@ -2667,7 +2712,6 @@ uint32_t ParticlesStorage::_next_fast_refresh_batch_gen() {
 	}
 	return fast_refresh_batch_gen_counter;
 }
-
 Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 		RenderingDevice *p_rd,
 		uint64_t p_particles_rid,
@@ -2703,6 +2747,14 @@ Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 		return ERR_UNAVAILABLE;
 	}
 	ExternalOutputOwner::Slot &slot = owner.slots[best_slot];
+	const RendererViewport::Viewport *vp = (RSG::viewport && slot.scene_cull_viewport.is_valid())
+			? RSG::viewport->viewport_owner.get_or_null(slot.scene_cull_viewport)
+			: nullptr;
+	if (!vp || !vp->presentation_registered ||
+			vp->presentation_key.view_id != slot.request.common.current_camera_token.view_id ||
+			vp->presentation_key.view_epoch != slot.request.view_epoch) {
+		return ERR_UNAVAILABLE;
+	}
 
 	float cur_inv[12] = {};
 	float prev_inv[12] = {};
@@ -2966,7 +3018,8 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 				slot.state != ExternalOutputOwner::LeaseState::SEALED_RECORDED) ||
 			slot.lease_serial != p_input->lease_serial ||
 			slot.publication_closed || slot.pass_uses_closed || !slot.storage ||
-			slot.original_pin.is_empty() || !owner.preparation_request(p_input->slot_index)) {
+			slot.original_pin.is_empty() || !owner.preparation_request(p_input->slot_index) ||
+			!fast_refresh_slot_presentation_valid(slot.scene_cull_viewport, slot.request.common.current_camera_token.view_id, slot.request.view_epoch)) {
 		return int32_t(ERR_UNAVAILABLE);
 	}
 
@@ -3750,7 +3803,6 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 	LocalVector<BatchedGuardItem> overflow_gpu_items;
 	uint32_t gpu_item_count = 0;
 	bool any_need_validate = false;
-	bool all_fused_ready = true;
 	auto get_gpu_item = [&](uint32_t p_idx) -> BatchedGuardItem & {
 		return p_idx < INLINE_BATCH_CAPACITY ? inline_gpu_items[p_idx] : overflow_gpu_items[p_idx - INLINE_BATCH_CAPACITY];
 	};
@@ -3825,7 +3877,8 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					slot.state != ExternalOutputOwner::LeaseState::SEALED_RECORDED) ||
 				slot.lease_serial != in.lease_serial ||
 				slot.publication_closed || slot.pass_uses_closed || !slot.storage ||
-				slot.original_pin.is_empty() || !owner.preparation_request(in.slot_index)) {
+				slot.original_pin.is_empty() || !owner.preparation_request(in.slot_index) ||
+				!fast_refresh_slot_presentation_valid(slot.scene_cull_viewport, slot.request.common.current_camera_token.view_id, slot.request.view_epoch)) {
 			set_item_result(idx, ERR_UNAVAILABLE);
 			continue;
 		}
@@ -4170,9 +4223,6 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			if (need_validate) {
 				any_need_validate = true;
 			}
-			if (fused_pipe.is_null() || fused_set.is_null()) {
-				all_fused_ready = false;
-			}
 			slot.last_fast_refresh_end_batch_gen = end_batch_gen;
 			push_gpu_item(item);
 			continue;
@@ -4446,9 +4496,6 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			if (need_validate) {
 				any_need_validate = true;
 			}
-			if (fused_pipe.is_null() || fused_set.is_null()) {
-				all_fused_ready = false;
-			}
 			slot.last_fast_refresh_end_batch_gen = end_batch_gen;
 			push_gpu_item(item);
 			continue;
@@ -4554,8 +4601,11 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				if (gpu_item_count == 0) {
 					rd->compute_list_end();
 				} else {
-					// Group items by pipeline RID (stable insertion sort) so INSTANCE_192 / INSTANCE_64 / INDEXED_144
-					// do not thrash compute pipeline binds across consecutive items.
+					auto is_fused_item = [](const BatchedGuardItem &p_item) -> bool {
+						return !p_item.need_validate && p_item.fused_pipe.is_valid() && p_item.fused_set.is_valid();
+					};
+					// Group items by (fused vs unfused, pipeline RID) via stable insertion sort so
+					// INSTANCE_192 / INSTANCE_64 / INDEXED_144 do not thrash compute pipeline binds.
 					uint32_t inline_order[INLINE_BATCH_CAPACITY];
 					LocalVector<uint32_t> overflow_order;
 					uint32_t *order = inline_order;
@@ -4563,18 +4613,25 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 						overflow_order.resize(gpu_item_count);
 						order = overflow_order.ptr();
 					}
-					const bool use_fused = (!any_need_validate && all_fused_ready);
 					for (uint32_t k = 0; k < gpu_item_count; ++k) {
 						order[k] = k;
 					}
 					for (uint32_t k = 1; k < gpu_item_count; ++k) {
 						const uint32_t cur_idx = order[k];
-						const uint64_t cur_pipe = use_fused ? get_gpu_item(cur_idx).fused_pipe.get_id() : get_gpu_item(cur_idx).init_pipe.get_id();
+						const BatchedGuardItem &cur_item = get_gpu_item(cur_idx);
+						const bool cur_fused = is_fused_item(cur_item);
+						const uint64_t cur_pipe = cur_fused ? cur_item.fused_pipe.get_id() : cur_item.init_pipe.get_id();
 						uint32_t j = k;
 						while (j > 0) {
 							const uint32_t prev_idx = order[j - 1];
-							const uint64_t prev_pipe = use_fused ? get_gpu_item(prev_idx).fused_pipe.get_id() : get_gpu_item(prev_idx).init_pipe.get_id();
-							if (prev_pipe <= cur_pipe) {
+							const BatchedGuardItem &prev_item = get_gpu_item(prev_idx);
+							const bool prev_fused = is_fused_item(prev_item);
+							const uint64_t prev_pipe = prev_fused ? prev_item.fused_pipe.get_id() : prev_item.init_pipe.get_id();
+							if (prev_fused != cur_fused) {
+								if (prev_fused) {
+									break;
+								}
+							} else if (prev_pipe <= cur_pipe) {
 								break;
 							}
 							order[j] = prev_idx;
@@ -4596,29 +4653,38 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuard::PushConstant));
 					static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuardIndexed144::PushConstant));
 
-					if (use_fused) {
-						// Fused single pass: INIT + FINALIZE in one 1-thread invocation per output (0 barriers).
-						RID bound_pipe;
-						for (uint32_t k = 0; k < gpu_item_count; ++k) {
-							const BatchedGuardItem &item = get_gpu_item(order[k]);
-							GuardPushConstant32 stage_pc;
-							stage_pc.capacity = item.capacity;
-							stage_pc.sequence_low = uint32_t(item.next_present_seq);
-							stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
-							stage_pc.surface_count = item.surface_count;
-							if (item.fused_pipe != bound_pipe) {
-								rd->compute_list_bind_compute_pipeline(cl, item.fused_pipe);
-								bound_pipe = item.fused_pipe;
-							}
-							rd->compute_list_bind_uniform_set(cl, item.fused_set, 0);
-							rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
-							rd->compute_list_dispatch(cl, 1, 1, 1);
+					// Partition the batch inside the same compute_list so single-mesh Tier-2 outputs
+					// always stay on the 0-barrier fused INIT_FINALIZE path even when one or more
+					// multi-mesh emitters in the same batch require the 3-pass VALIDATE path.
+					bool any_unfused = false;
+					RID bound_pipe;
+					for (uint32_t k = 0; k < gpu_item_count; ++k) {
+						const BatchedGuardItem &item = get_gpu_item(order[k]);
+						if (!is_fused_item(item)) {
+							any_unfused = true;
+							continue;
 						}
-					} else {
-						// Pass 1: All INITs (0 barriers between independent outputs).
-						RID bound_pipe;
+						GuardPushConstant32 stage_pc;
+						stage_pc.capacity = item.capacity;
+						stage_pc.sequence_low = uint32_t(item.next_present_seq);
+						stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+						stage_pc.surface_count = item.surface_count;
+						if (item.fused_pipe != bound_pipe) {
+							rd->compute_list_bind_compute_pipeline(cl, item.fused_pipe);
+							bound_pipe = item.fused_pipe;
+						}
+						rd->compute_list_bind_uniform_set(cl, item.fused_set, 0);
+						rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
+						rd->compute_list_dispatch(cl, 1, 1, 1);
+					}
+					if (any_unfused) {
+						// Pass 1: INIT for unfused items only (0 barriers between independent outputs).
+						bound_pipe = RID();
 						for (uint32_t k = 0; k < gpu_item_count; ++k) {
 							const BatchedGuardItem &item = get_gpu_item(order[k]);
+							if (is_fused_item(item)) {
+								continue;
+							}
 							GuardPushConstant32 stage_pc;
 							stage_pc.capacity = item.capacity;
 							stage_pc.sequence_low = uint32_t(item.next_present_seq);
@@ -4634,14 +4700,13 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 						}
 						rd->compute_list_add_intra_pass_barrier(cl, true);
 
-						// Pass 2: All VALIDATEs required by this batch (skipped completely when every item has need_validate == false,
-						// e.g. single-mesh TRUSTED_TIER2 batches; multi-mesh INSTANCE_192 items always need VALIDATE for mesh_first/mesh_count).
+						// Pass 2: VALIDATE for unfused items with need_validate == true only.
 						if (any_need_validate) {
 							bool any_validated = false;
 							bound_pipe = RID();
 							for (uint32_t k = 0; k < gpu_item_count; ++k) {
 								const BatchedGuardItem &item = get_gpu_item(order[k]);
-								if (!item.need_validate || item.capacity == 0) {
+								if (is_fused_item(item) || !item.need_validate || item.capacity == 0) {
 									continue;
 								}
 								any_validated = true;
@@ -4670,10 +4735,13 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 							}
 						}
 
-						// Pass 3: All FINALIZEs (0 barriers between independent outputs).
+						// Pass 3: FINALIZE for unfused items only (0 barriers between independent outputs).
 						bound_pipe = RID();
 						for (uint32_t k = 0; k < gpu_item_count; ++k) {
 							const BatchedGuardItem &item = get_gpu_item(order[k]);
+							if (is_fused_item(item)) {
+								continue;
+							}
 							GuardPushConstant32 stage_pc;
 							stage_pc.capacity = item.capacity;
 							stage_pc.sequence_low = uint32_t(item.next_present_seq);

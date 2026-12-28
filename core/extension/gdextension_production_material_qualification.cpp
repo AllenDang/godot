@@ -953,12 +953,26 @@ Error Registry::production_material_qualification_observe_locked(ProductionReque
 				return rd._production_disposal_attach_owned(mq->disposal_uses[mq->disposal_use_count++], request, p_rid);
 			};
 
+			bool release_selection_for_queued_update = false;
 			if (!scene_render || !materials || !meshes || scene_render->get_native_material_recipe_backend() == 0) {
 				recipe_err = ERR_UNAVAILABLE;
 			} else {
 				recipe_err = scene_render->ensure_native_material_recipe_sources_ready();
 				if (recipe_err == OK) {
 					recipe_err = materials->material_prepare_native_qualification(selected_mat_rid);
+					if (recipe_err == ERR_BUSY && mq->candidate_material_lease.is_active() && !mq->roster.is_active()) {
+						// A material parameter/texture update was queued while Phase A held
+						// selection_holds, creating an AB-BA self-deadlock where neither
+						// _update_queued_materials() nor material_prepare_native_qualification()
+						// can drain while candidate_material_lease is active. Release Phase A
+						// leases so the queued update drains and Phase A re-observes the new
+						// material generation on the next tick.
+						materials->material_selection_release(mq->candidate_material_lease);
+						if (mq->candidate_mesh_lease.is_active()) {
+							meshes->mesh_selection_release(mq->candidate_mesh_lease);
+						}
+						release_selection_for_queued_update = true;
+					}
 				}
 				if (recipe_err == OK) {
 					recipe_err = materials->material_settle_native_uploads(selected_mat_rid);
@@ -1354,6 +1368,20 @@ Error Registry::production_material_qualification_observe_locked(ProductionReque
 			++usage.receipts;
 
 			if (recipe_err == ERR_BUSY) {
+				if (release_selection_for_queued_update) {
+					mq->selection_done = false;
+					mq->selection.state = GDEXTENSION_MATERIAL_QUALIFICATION_PENDING_V1;
+					mq->selection.native_error = 0;
+					mq->selection.reason = 0;
+					mq->selection.source_gate_known = 0;
+					mq->selection.source_gate_rejections = 0;
+					mq->selection.candidate_input_mask = 0;
+					mq->selection.candidate_vertex_format = 0;
+					mq->candidate_surface_raw_format = 0;
+					if (request.revision < UINT64_MAX) {
+						++request.revision;
+					}
+				}
 				return ERR_BUSY;
 			}
 			if (recipe_err == OK && prepared_meta_valid) {

@@ -36,6 +36,8 @@
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 
+#include <atomic>
+
 namespace RendererRD {
 class ParticlesStorage;
 class TestExternalOutputOwnerStateAccess;
@@ -55,6 +57,7 @@ class ExternalOutputOwner {
 #ifdef TESTS_ENABLED
 	friend class TestExternalOutputOwnerStateAccess;
 	friend class ExternalLinkedOwnerTest;
+	friend class TestParticleP0OwnerAccess;
 #endif
 	static constexpr uint32_t MAX_VIEWS = 8;
 	static constexpr uint32_t MAX_INFLIGHT = 4;
@@ -423,6 +426,7 @@ class ExternalOutputOwner {
 	RenderingDevice *device = nullptr;
 	uint32_t slot_count = 0;
 	uint64_t next_lease_serial = 1;
+	mutable std::atomic<uint64_t> epoch_mismatch_skip_count{ 0 };
 	// Independent original Create-request custody, never borrowed from a slot.
 	// The serial/ref remain correlation after return; only the live pin grants custody.
 	GDExtensionDeviceExit::ProductionOutputPin generation_pin;
@@ -460,6 +464,9 @@ class ExternalOutputOwner {
 	ExternalOutputOwner &operator=(const ExternalOutputOwner &) = delete;
 
 public:
+	uint64_t get_epoch_mismatch_skip_count() const {
+		return epoch_mismatch_skip_count.load(std::memory_order_relaxed);
+	}
 	~ExternalOutputOwner() {
 		release_decal_atlas_registrations();
 		CRASH_COND(surface_cells || view_cells || read_cells || generation_meshes || generation_materials || preparation_rows || preparation_capacity || has_generation_selection_custody() || !generation_pin.is_empty());
@@ -492,9 +499,11 @@ private:
 	// Read-only native selection preflight. This neither retains the selection
 	// nor grants publication; Create must retain the same owners before commit.
 	static Error validate_native_selection(const ExternalOutputConfig &, uint32_t &);
-	// Pure finite preflight only. Original Registry custody and original U08
-	// charge must both succeed before a caller commits a Reserved slot.
-	Error select_slot(const ExternalOutputRequest &p_request, uint32_t &r_view, uint32_t &r_slot) const;
+	// Pure finite preflight by default. Only authenticated Create receivers holding
+	// Registry::Lock may pass p_retire_stale_epoch=true to idempotently retire
+	// stale-epoch sealed/adopted slots on a lawful forward view_epoch transition.
+	// Original Registry custody and original U08 charge must both succeed before commit.
+	Error select_slot(const ExternalOutputRequest &p_request, uint32_t &r_view, uint32_t &r_slot, bool p_retire_stale_epoch = false);
 	// Component substrate for the original accepted Create receiver. The public
 	// Create leaf remains unavailable until its real admission/source join exists.
 	bool generation_root_matches(const GDExtensionDeviceExit::ProductionOutputPin &) const;

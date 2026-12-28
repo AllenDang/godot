@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "core/config/project_settings.h"
+#include "core/extension/gdextension_scene_late_depth.h"
 #include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
 #include "servers/rendering/renderer_rd/effects/separate_translucency.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -153,7 +154,13 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 		instance_data.material_feedback_index = material_feedback_index;
 		instance_data.set_uv_scale(surface->compressed_uv_scale);
 		instance_data.material_reactive = surface->material ? surface->material->postfx_reactive : -1.0f;
-		instance_data.padding = 0u;
+		// Horizon 2 [B-091]: Forward adaptive per-emitter size scale via padding for external particles.
+		uint32_t ext_size_bits = 0u;
+		if (surface->external_surface_index != UINT32_MAX && inst->lod_bias > 0.0f && inst->lod_bias < 0.999f) {
+			float size_scale = float(inst->lod_bias);
+			memcpy(&ext_size_bits, &size_scale, sizeof(ext_size_bits));
+		}
+		instance_data.padding = ext_size_bits;
 	}
 
 	if (p_update_buffer && element_total > 0u) {
@@ -231,8 +238,9 @@ bool RenderAngeUnified::_is_moving_instance(const GeometryInstanceSurfaceDataCac
 			(shader && (shader->uses_camera_dependent_vertex() || (shader->uses_vertex_time && shader->uses_vertex)));
 }
 
-void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append, bool p_defer_fog) {
+void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append, bool p_defer_fog, LocalVector<GeometryInstanceSurfaceDataCache *> *p_generated_surfaces) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	active_render_data = p_render_data;
 
 	if (p_render_list == RENDER_LIST_OPAQUE) {
 		receiver_mask_count = 0;
@@ -278,6 +286,11 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 			scratch_skinned_instances.clear();
 		}
 	}
+
+	const bool allow_adopted_replay = p_render_data->reflection_probe.is_null();
+	const bool defer_late_transparent_replay = p_generated_surfaces && allow_adopted_replay &&
+			(p_pass_mode == PASS_MODE_GBUFFER || p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT) &&
+			GDExtensionDeviceExit::has_active_late_transparent_depth_phase(RD::get_singleton(), _resolve_scene_viewport(p_render_data));
 
 	for (int i = 0; i < (int)p_render_data->instances->size(); i++) {
 		GeometryInstanceAngeUnified *inst = static_cast<GeometryInstanceAngeUnified *>((*p_render_data->instances)[i]);
@@ -355,7 +368,14 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 
 		bool receiver_slot_assigned = false;
 		GeometryInstanceSurfaceDataCache *surf = inst->surface_caches;
+		if (p_generated_surfaces && !surf && inst->data->base_type == RSE::INSTANCE_PARTICLES) {
+			surf = _collect_generated_slot_surfaces(inst, *p_render_data, *p_generated_surfaces, allow_adopted_replay, defer_late_transparent_replay);
+		}
 		while (surf) {
+			if (!RenderDataRD::admission_succeeded(p_render_data->admit_surface_status(surf->material_generation))) {
+				surf = surf->next;
+				continue;
+			}
 			surf->sort.uses_lightmap = 0;
 
 			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0f && mesh_storage->mesh_surface_has_lod(surf->surface)) {
@@ -453,7 +473,9 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 						}
 					}
 					if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
-						const bool is_particle = (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) != 0;
+						// Keep external particles in RENDER_LIST_ALPHA so they never enter
+						// AAA Separate Translucency unless explicitly tagged postfx_stage == 2.
+						const bool is_particle = (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) != 0 && surf->external_surface_index == UINT32_MAX;
 						const bool can_after_dof = !surf->shader->writes_color_depth() &&
 								!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) &&
 								surf->shader->blend_mode != SceneShaderAngeUnified::ShaderData::BLEND_MODE_MUL &&
@@ -480,22 +502,37 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 					scene_state.used_lightmap = true;
 				}
 				scene_state.need_normal_roughness |= bool(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_NORMAL_TEXTURE);
-				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) {
-					scene_state.used_screen_texture = true;
-				}
-				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE) {
-					scene_state.used_depth_texture = true;
-					scene_state.used_linear_hiz |= (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_LINEAR_HIZ) != 0;
-					if (surf->shader->uses_lake && inst->data->base_type == RSE::INSTANCE_MESH) {
-						if (scene_state.used_lake) {
-							scene_state.lake_cull_aabb.merge_with(inst->transformed_aabb);
-						} else {
-							scene_state.lake_cull_aabb = inst->transformed_aabb;
+				if (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE | GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE)) {
+					bool uses_screen_tex = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) != 0;
+					bool uses_depth_tex = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE) != 0;
+					if (inst->instance_count == 0 && surf->external_surface.get_profile() != RendererRD::ExternalOutputConfig::INDEXED_144) {
+						uses_screen_tex = false;
+						uses_depth_tex = false;
+					} else if (surf->external_surface_index != UINT32_MAX && !surf->external_surface.is_empty() &&
+							inst->data && inst->data->base_type == RSE::INSTANCE_PARTICLES) {
+						if (RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton()) {
+							bool ext_screen_tex = false;
+							bool ext_depth_tex = false;
+							ps->particles_external_query_owner_framebuffer_reads(inst->data->base, ext_screen_tex, ext_depth_tex);
+							uses_screen_tex &= ext_screen_tex;
+							uses_depth_tex &= ext_depth_tex;
 						}
-						// The generated mesh bakes the water elevation into its vertices.
-						// Use the raw bounds before the symmetric wave culling margin.
-						scene_state.used_lake = true;
-						scene_state.lake_bounds = inst->transform.xform(mesh_storage->mesh_get_aabb(inst->data->base));
+					}
+					if (uses_screen_tex) {
+						scene_state.used_screen_texture = true;
+					}
+					if (uses_depth_tex) {
+						scene_state.used_depth_texture = true;
+						scene_state.used_linear_hiz |= (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_LINEAR_HIZ) != 0;
+						if (surf->shader->uses_lake && inst->data->base_type == RSE::INSTANCE_MESH) {
+							if (scene_state.used_lake) {
+								scene_state.lake_cull_aabb.merge_with(inst->transformed_aabb);
+							} else {
+								scene_state.lake_cull_aabb = inst->transformed_aabb;
+							}
+							scene_state.used_lake = true;
+							scene_state.lake_bounds = inst->transform.xform(mesh_storage->mesh_get_aabb(inst->data->base));
+						}
 					}
 				}
 			} else if (p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP) {
@@ -503,11 +540,11 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 					rl->add_element(surf);
 				}
 			} else if (p_pass_mode == PASS_MODE_RSM || p_pass_mode == PASS_MODE_VOXEL) {
-				if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) && (!surf->shader->unshaded || p_pass_mode == PASS_MODE_VOXEL)) {
+				if (surf->external_surface_index == UINT32_MAX && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) && (!surf->shader->unshaded || p_pass_mode == PASS_MODE_VOXEL)) {
 					rl->add_element(surf);
 				}
 			} else if (p_pass_mode == PASS_MODE_DEPTH_MATERIAL) {
-				if (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE | GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
+				if (surf->external_surface_index == UINT32_MAX && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE | GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA))) {
 					rl->add_element(surf);
 				}
 			}
@@ -563,12 +600,28 @@ void RenderAngeUnified::_render_list(RenderingDevice::DrawListID p_draw_list, Re
 	}
 }
 
-void RenderAngeUnified::_render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags, const Vector<Color> &p_clear_color_values, float p_clear_depth_value, uint32_t p_clear_stencil_value, const Rect2 &p_region) {
+void RenderAngeUnified::_render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags, const Vector<Color> &p_clear_color_values, float p_clear_depth_value, uint32_t p_clear_stencil_value, const Rect2 &p_region, const RenderDataRD *p_color_render_data) {
+	const RenderDataRD *prev_active_render_data = active_render_data;
 	RD::FramebufferFormatID fb_format = RD::get_singleton()->framebuffer_get_format(p_framebuffer);
 	p_params->framebuffer_format = fb_format;
+	if (_select_native_pass(p_params->pass_mode, p_params->view_count, p_params->defer_opaque_fog, fb_format, p_params->subpass, p_params->native_pass, p_params->write_reactive)) {
+		if (p_color_render_data &&
+				(p_params->native_pass.pass_mode == PASS_MODE_COLOR ||
+						p_params->native_pass.pass_mode == PASS_MODE_COLOR_TRANSPARENT ||
+						p_params->native_pass.pass_mode == PASS_MODE_SEPARATE_TRANSLUCENCY ||
+						p_params->native_pass.pass_mode == PASS_MODE_MOTION_VECTORS ||
+						p_params->native_pass.pass_mode == PASS_MODE_SHADOW ||
+						p_params->native_pass.pass_mode == PASS_MODE_SHADOW_DP) &&
+				p_params->view_count == 1 &&
+				p_color_render_data->get_native_camera_source().is_valid()) {
+			p_params->external_prepared_render_data = p_color_render_data;
+			_prepare_external_color(*p_params);
+		}
+	}
 	RD::DrawListID dl = RD::get_singleton()->draw_list_begin(p_framebuffer, p_draw_flags, p_clear_color_values, p_clear_depth_value, p_clear_stencil_value, p_region);
 	_render_list(dl, fb_format, p_params, 0, p_params->element_count);
 	RD::get_singleton()->draw_list_end();
+	active_render_data = prev_active_render_data;
 }
 
 void RenderAngeUnified::_group_water_draws(LocalVector<WaterDraw> &r_draws, const RenderListParameters &p_params, Size2i p_size) const {
@@ -683,7 +736,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 	RID prev_material_uniform_set;
 	RID prev_vertex_array_rd;
 	RID prev_index_array_rd;
-	RID prev_xforms_uniform_set;
+	RID prev_xforms_uniform_set = scene_shader.default_vec4_xform_uniform_set;
 	bool should_request_redraw = false;
 
 	SceneShaderAngeUnified::ShaderData *prev_shader = nullptr;
@@ -691,6 +744,10 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 	SceneShaderAngeUnified::ShaderData::PipelineKey prev_pipeline_key = {};
 	bool prev_pipeline_valid = false;
 	uint32_t prev_pipeline_hash = 0;
+	const GeometryInstanceAngeUnified *prev_ext_owner = nullptr;
+	const void *prev_ext_surface = nullptr;
+	const SceneShaderAngeUnified::MaterialData *prev_ext_material = nullptr;
+	uint32_t prev_ext_base_index = 0;
 
 	const bool shadow_pass = (p_pass_mode == PASS_MODE_SHADOW) || (p_pass_mode == PASS_MODE_SHADOW_DP);
 
@@ -700,7 +757,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		const GeometryInstanceSurfaceDataCache *surf = p_params->elements[index];
 		const RenderElementInfo &element_info = p_params->element_info[index];
 		const GeometryInstanceAngeUnified *inst = surf->owner;
-		if (inst->instance_count == 0) {
+		if (inst->instance_count == 0 && surf->external_surface.get_profile() != RendererRD::ExternalOutputConfig::INDEXED_144) {
 			continue;
 		}
 		if constexpr (p_pass_mode == PASS_MODE_MOTION_VECTORS) {
@@ -767,7 +824,8 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 					pipeline_specialization.area_lights = element_info.area_lights;
 				}
 				pipeline_specialization.reflection_probes = SceneShaderAngeUnified::shader_count_for(p_params->allow_reflection_probes ? inst->reflection_probe_count : 0);
-				pipeline_specialization.decals = inst->decals_count > 0;
+				const bool allow_decals = !(inst->data && inst->data->base_type == RSE::INSTANCE_PARTICLES);
+				pipeline_specialization.decals = allow_decals && ((inst->decals_count > 0) || (element_info.has_decals != 0));
 			} else if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
 				// G-buffer shading reads only decal, roughness, fog, luminance and
 				// instance settings. Emission (including decals) needs fog alpha
@@ -783,7 +841,8 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				pipeline_specialization.soft_shadow_samples = 0;
 				pipeline_specialization.penumbra_shadow_samples = 0;
 				pipeline_specialization.packed_1 = 0;
-				pipeline_specialization.decals = inst->decals_count > 0;
+				const bool allow_decals = !(inst->data && inst->data->base_type == RSE::INSTANCE_PARTICLES);
+				pipeline_specialization.decals = allow_decals && ((inst->decals_count > 0) || (element_info.has_decals != 0));
 			} else {
 				pipeline_specialization.use_light_projector = false;
 				pipeline_specialization.use_light_soft_shadows = false;
@@ -818,6 +877,94 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		if (shader->uses_time) {
 			should_request_redraw = true;
 		}
+
+		if (surf->external_surface_index != UINT32_MAX) {
+			if constexpr (p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT ||
+					p_pass_mode == PASS_MODE_SEPARATE_TRANSLUCENCY || p_pass_mode == PASS_MODE_SHADOW ||
+					p_pass_mode == PASS_MODE_SHADOW_DP || p_pass_mode == PASS_MODE_MOTION_VECTORS) {
+				const bool prepared_only = p_params->external_prepared_render_data != nullptr;
+				const RenderDataRD *external_render_data = prepared_only ? p_params->external_prepared_render_data : active_render_data;
+				if (!external_render_data || surf->external_surface.is_empty() ||
+						(p_pass_mode == PASS_MODE_MOTION_VECTORS && (p_params->alpha_motion_only || surf->external_surface.get_motion() != RendererRD::ExternalOutputConfig::REQUIRED))) {
+					prev_ext_owner = nullptr;
+					continue;
+				}
+				if (p_params->native_pass.version == SceneShaderAngeUnified::SHADER_VERSION_MAX ||
+						p_params->native_pass.framebuffer_format != p_framebuffer_format ||
+						p_params->native_pass.subpass != p_params->subpass) {
+					if (!_select_native_pass(p_pass_mode, p_params->view_count, p_params->defer_opaque_fog, p_framebuffer_format, p_params->subpass, p_params->native_pass, p_params->write_reactive)) {
+						prev_ext_owner = nullptr;
+						continue;
+					}
+				}
+				NativeSurfacePipelineSelection selected;
+				if (!_select_native_surface_pipeline(*p_params, index, {}, selected) || !selected.shader || !selected.mesh_surface) {
+					prev_ext_owner = nullptr;
+					continue;
+				}
+				if (surf->owner == prev_ext_owner && surf->surface == prev_ext_surface && surf->material == prev_ext_material) {
+					push_constant.base_index = prev_ext_base_index;
+				} else {
+					prev_ext_owner = surf->owner;
+					prev_ext_surface = surf->surface;
+					prev_ext_material = surf->material;
+					prev_ext_base_index = push_constant.base_index;
+				}
+				const auto external_request = _external_pipeline_request(*p_params, *surf, selected);
+				const auto external_cull_variant = (external_request.pass == RendererRD::ExternalPacketPass::SHADOW && external_request.double_sided_shadow)
+						? SceneShaderAngeUnified::ShaderData::CULL_VARIANT_DOUBLE_SIDED
+						: (external_request.reverse_cull ? SceneShaderAngeUnified::ShaderData::CULL_VARIANT_REVERSED : SceneShaderAngeUnified::ShaderData::CULL_VARIANT_NORMAL);
+				const RD::PolygonCullMode external_cull_mode = selected.shader->get_cull_mode_from_cull_variant(external_cull_variant);
+				struct ExternalPushContext {
+					SceneState::PushConstant *push;
+					const SceneShaderAngeUnified::ShaderSpecialization *specialization;
+					RD::PolygonCullMode cull_mode;
+				} push_context = { &push_constant, &pipeline_specialization, external_cull_mode };
+				push_constant.multimesh_motion_vectors_current_offset = 0;
+				push_constant.multimesh_motion_vectors_previous_offset = 0;
+				using ExternalDrawPreparation = RendererRD::ParticlesStorage::ExternalDrawPreparation;
+				const bool is_color_or_motion_pass = (p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT || p_pass_mode == PASS_MODE_SEPARATE_TRANSLUCENCY || p_pass_mode == PASS_MODE_MOTION_VECTORS);
+				const ExternalDrawPreparation draw_preparation = (prepared_only || !is_color_or_motion_pass) ? ExternalDrawPreparation::PREPARED_ONLY : ExternalDrawPreparation::PREPARE_FOR_DRAW;
+				const Error external_error = particles_storage->particles_external_draw(
+						surf->external_surface,
+						external_render_data,
+						p_draw_list,
+						external_request,
+						+[](void *renderer, const RendererRD::ExternalSurfaceSelection &surface, const RendererRD::ExternalPacketViewLease &view, const RendererRD::ExternalPacketPipelineRequest &request, const RendererRD::ExternalPipelinePreparation *&out) {
+							return static_cast<RenderAngeUnified *>(renderer)->external_pipeline_prepare_for_view(surface, view, request, out);
+						},
+						this,
+						+[](void *context, const RendererRD::ExternalPacketBinding &binding, const void *&out_push, uint32_t &out_bytes) {
+							auto &selected_push = *static_cast<ExternalPushContext *>(context);
+							out_push = selected_push.push;
+							if (binding.uses_ubershader()) {
+								selected_push.push->ubershader.specialization = *selected_push.specialization;
+								selected_push.push->ubershader.constants = {};
+								selected_push.push->ubershader.constants.cull_mode = selected_push.cull_mode;
+								out_bytes = sizeof(SceneState::PushConstant);
+							} else {
+								out_bytes = sizeof(SceneState::PushConstant) - sizeof(SceneState::PushConstantUbershader);
+							}
+							return OK;
+						},
+						&push_context,
+						draw_preparation);
+				if (external_error != ERR_UNAVAILABLE) {
+					prev_pipeline_valid = false;
+					prev_shader = nullptr;
+					prev_pipeline_hash = 0;
+					prev_vertex_array_rd = RID();
+					prev_index_array_rd = RID();
+					prev_xforms_uniform_set = RID();
+					prev_material_uniform_set = RID();
+				}
+				if (external_error != OK) {
+					prev_ext_owner = nullptr;
+				}
+			}
+			continue;
+		}
+		prev_ext_owner = nullptr;
 
 		SceneShaderAngeUnified::ShaderData::CullVariant cull_variant;
 		if (p_pass_mode == PASS_MODE_DEPTH_MATERIAL || p_pass_mode == PASS_MODE_RSM || p_pass_mode == PASS_MODE_VOXEL || (shadow_pass && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS))) {
@@ -890,7 +1037,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		if (p_params->water_underside || (draw_forward_features & SceneShaderAngeUnified::FWD_CAMERA_WATER)) {
 			draw_forward_features |= p_params->forward_features & SceneShaderAngeUnified::FWD_WATER_SHAFTS_PRECOMPUTED;
 		}
-		RID xforms_uniform_set = surf->owner->transforms_uniform_set;
+		RID xforms_uniform_set = surf->owner->transforms_uniform_set.is_valid() ? surf->owner->transforms_uniform_set : scene_shader.default_vec4_xform_uniform_set;
 
 		switch (p_pass_mode) {
 			case PASS_MODE_GBUFFER: {
@@ -965,6 +1112,10 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		pipeline_key.wireframe = p_params->force_wireframe;
 		pipeline_key.render_pass = p_params->subpass;
 		pipeline_key.ubershader = 0;
+		pipeline_key.indexed144 = mesh_storage->mesh_surface_is_external(mesh_surface);
+		pipeline_key.instance192 = false;
+		pipeline_key.instance64 = false;
+		pipeline_key.half_res_add_zero_alpha = false;
 
 		const bool emulate_point_size = shader->uses_point_size && scene_shader.emulate_point_size;
 		const RD::PolygonCullMode cull_mode = shader->get_cull_mode_from_cull_variant(cull_variant);
@@ -976,7 +1127,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		bool pipeline_valid = false;
 
 		while (pipeline_key.ubershader < ubershader_iterations) {
-			uint64_t input_mask = shader->get_vertex_input_mask(pipeline_key.version, pipeline_key.ubershader);
+			uint64_t input_mask = shader->get_vertex_input_mask(pipeline_key.version, pipeline_key.ubershader, pipeline_key.indexed144);
 			if (surf->owner->mesh_instance.is_valid()) {
 				mesh_storage->mesh_instance_surface_get_vertex_arrays_and_format(surf->owner->mesh_instance, surf->surface_index, input_mask, p_pass_mode == PASS_MODE_MOTION_VECTORS, emulate_point_size, vertex_array_rd, vertex_format);
 			} else {
@@ -1031,6 +1182,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 						pipeline_key.primitive_type == prev_pipeline_key.primitive_type &&
 						pipeline_key.version == prev_pipeline_key.version &&
 						pipeline_key.ubershader == prev_pipeline_key.ubershader &&
+						pipeline_key.indexed144 == prev_pipeline_key.indexed144 &&
 						pipeline_key.forward_features == prev_pipeline_key.forward_features &&
 						pipeline_key.shader_specialization.packed_0 == prev_pipeline_key.shader_specialization.packed_0 &&
 						pipeline_key.shader_specialization.packed_1 == prev_pipeline_key.shader_specialization.packed_1 &&
@@ -1224,6 +1376,10 @@ void RenderAngeUnified::geometry_instance_free(RenderGeometryInstance *p_geometr
 	GeometryInstanceSurfaceDataCache *surf = ginstance->surface_caches;
 	while (surf) {
 		GeometryInstanceSurfaceDataCache *next = surf->next;
+		if (!surf->external_surface.is_empty()) {
+			const Error released = RendererRD::ParticlesStorage::get_singleton()->particles_external_surface_release(surf->external_surface);
+			CRASH_COND(released != OK);
+		}
 		geometry_instance_surface_alloc.free(surf);
 		surf = next;
 	}
@@ -1314,7 +1470,7 @@ bool RenderAngeUnified::GeometryInstanceAngeUnified::may_contribute_to_rsm() con
 		return true;
 	}
 	for (const GeometryInstanceSurfaceDataCache *surf = surface_caches; surf; surf = surf->next) {
-		if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) && !surf->shader->unshaded) {
+		if (surf->external_surface_index == UINT32_MAX && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) && !surf->shader->unshaded) {
 			return true;
 		}
 	}
@@ -1327,7 +1483,7 @@ bool RenderAngeUnified::GeometryInstanceAngeUnified::may_contribute_to_voxel() c
 	}
 	// PASS_MODE_VOXEL also captures unshaded opaque surfaces.
 	for (const GeometryInstanceSurfaceDataCache *surf = surface_caches; surf; surf = surf->next) {
-		if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) {
+		if (surf->external_surface_index == UINT32_MAX && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
 			return true;
 		}
 	}
@@ -1342,6 +1498,10 @@ void RenderAngeUnified::GeometryInstanceAngeUnified::_mark_dirty() {
 	GeometryInstanceSurfaceDataCache *surf = surface_caches;
 	while (surf) {
 		GeometryInstanceSurfaceDataCache *next = surf->next;
+		if (!surf->external_surface.is_empty()) {
+			const Error released = RendererRD::ParticlesStorage::get_singleton()->particles_external_surface_release(surf->external_surface);
+			CRASH_COND(released != OK);
+		}
 		RenderAngeUnified::get_singleton()->geometry_instance_surface_alloc.free(surf);
 		surf = next;
 	}
@@ -1366,7 +1526,7 @@ void RenderAngeUnified::_update_global_pipeline_data_requirements_from_light_sto
 	global_pipeline_data_required.use_shadow_dual_paraboloid = light_storage->get_shadow_dual_paraboloid_used();
 }
 
-void RenderAngeUnified::_geometry_instance_add_surface_with_material(GeometryInstanceAngeUnified *ginstance, uint32_t p_surface, SceneShaderAngeUnified::MaterialData *p_material, uint32_t p_material_id, uint32_t p_shader_id, RID p_mesh) {
+void RenderAngeUnified::_geometry_instance_add_surface_with_material(GeometryInstanceAngeUnified *ginstance, uint32_t p_surface, SceneShaderAngeUnified::MaterialData *p_material, uint32_t p_material_id, uint32_t p_shader_id, RID p_mesh, RendererRD::ExternalSurfaceSelection *p_external) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	uint32_t flags = 0;
 
@@ -1399,7 +1559,9 @@ void RenderAngeUnified::_geometry_instance_add_surface_with_material(GeometryIns
 	if (p_material->shader_data->stencil_enabled) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_STENCIL;
 	}
-	if (p_material->shader_data->requires_forward_pass()) {
+	// Route opaque external particles to Subpass 2 Forward (RENDER_LIST_CUSTOM_FORWARD)
+	// so they avoid G-buffer MRT attachment complexity while sharing the exact forward path.
+	if (p_material->shader_data->requires_forward_pass() || (p_external && !p_material->shader_data->uses_alpha_pass())) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_PASS_CUSTOM_FORWARD;
 	}
 
@@ -1421,11 +1583,11 @@ void RenderAngeUnified::_geometry_instance_add_surface_with_material(GeometryIns
 
 	SceneShaderAngeUnified::MaterialData *material_shadow = nullptr;
 	void *surface_shadow = nullptr;
-	if (p_material->shader_data->uses_shared_shadow_material()) {
+	if (!p_external && p_material->shader_data->uses_shared_shadow_material()) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_SHARED_SHADOW_MATERIAL;
 		material_shadow = static_cast<SceneShaderAngeUnified::MaterialData *>(RendererRD::MaterialStorage::get_singleton()->material_get_data(scene_shader.default_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
 		RID shadow_mesh = mesh_storage->mesh_get_shadow_mesh(p_mesh);
-		if (shadow_mesh.is_valid()) {
+		if (shadow_mesh.is_valid() && !mesh_storage->mesh_surface_is_external(mesh_storage->mesh_get_surface(p_mesh, p_surface))) {
 			surface_shadow = mesh_storage->mesh_get_surface(shadow_mesh, p_surface);
 		}
 	} else {
@@ -1437,14 +1599,14 @@ void RenderAngeUnified::_geometry_instance_add_surface_with_material(GeometryIns
 	sdcache->shader = p_material->shader_data;
 	sdcache->material = p_material;
 	sdcache->material_uniform_set = p_material->uniform_set;
-	sdcache->surface = mesh_storage->mesh_get_surface(p_mesh, p_surface);
-	sdcache->primitive = mesh_storage->mesh_surface_get_primitive(sdcache->surface);
+	sdcache->surface = p_external ? p_external->geometry_source->get_retained_surface() : mesh_storage->mesh_get_surface(p_mesh, p_surface);
+	sdcache->primitive = p_external ? p_external->primitive : mesh_storage->mesh_surface_get_primitive(sdcache->surface);
 	sdcache->surface_index = p_surface;
 	{
-		const uint64_t surf_format = mesh_storage->mesh_surface_get_format(sdcache->surface);
+		const uint64_t surf_format = p_external ? p_external->surface_format : mesh_storage->mesh_surface_get_format(sdcache->surface);
 		if (surf_format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) {
-			sdcache->compressed_aabb = mesh_storage->mesh_surface_get_aabb(sdcache->surface);
-			sdcache->compressed_uv_scale = mesh_storage->mesh_surface_get_uv_scale(sdcache->surface);
+			sdcache->compressed_aabb = p_external ? p_external->surface_aabb : mesh_storage->mesh_surface_get_aabb(sdcache->surface);
+			sdcache->compressed_uv_scale = p_external ? p_external->surface_uv_scale : mesh_storage->mesh_surface_get_uv_scale(sdcache->surface);
 		} else {
 			sdcache->compressed_aabb = AABB(Vector3(0, 0, 0), Vector3(1, 1, 1));
 			sdcache->compressed_uv_scale = Vector4();
@@ -1452,8 +1614,16 @@ void RenderAngeUnified::_geometry_instance_add_surface_with_material(GeometryIns
 		sdcache->va_cache[0] = GeometryInstanceSurfaceDataCache::VertexArrayCache();
 		sdcache->va_cache[1] = GeometryInstanceSurfaceDataCache::VertexArrayCache();
 	}
+	if (p_external) {
+		sdcache->external_surface_index = p_external->flattened_surface;
+		sdcache->external_surface = std::move(*p_external);
+		sdcache->material_generation = sdcache->external_surface.material_generation;
+	} else {
+		sdcache->external_surface_index = UINT32_MAX;
+		sdcache->material_generation = 0;
+	}
 
-	if (ginstance->data->dirty_dependencies) {
+	if (!p_external && ginstance->data->dirty_dependencies) {
 		RSG::utilities->base_update_dependency(p_mesh, &ginstance->data->dependency_tracker);
 	}
 
@@ -1474,11 +1644,13 @@ void RenderAngeUnified::_geometry_instance_add_surface_with_material(GeometryIns
 	sdcache->sort.priority = p_material->priority;
 
 #if PRELOAD_PIPELINES_ON_SURFACE_CACHE_CONSTRUCTION
-	if (!sdcache->compilation_dirty_element.in_list()) {
-		geometry_surface_compilation_dirty_list.add(&sdcache->compilation_dirty_element);
-	}
-	if (!sdcache->compilation_all_element.in_list()) {
-		geometry_surface_compilation_all_list.add(&sdcache->compilation_all_element);
+	if (!p_external) {
+		if (!sdcache->compilation_dirty_element.in_list()) {
+			geometry_surface_compilation_dirty_list.add(&sdcache->compilation_dirty_element);
+		}
+		if (!sdcache->compilation_all_element.in_list()) {
+			geometry_surface_compilation_all_list.add(&sdcache->compilation_all_element);
+		}
 	}
 #endif
 }
@@ -1548,6 +1720,9 @@ void RenderAngeUnified::_geometry_instance_update(RenderGeometryInstance *p_geom
 		ginstance->data->dependency_tracker.update_begin();
 	}
 
+	const bool scene_only_particles = ginstance->data->base_type == RSE::INSTANCE_PARTICLES && particles_storage->particles_is_external_scene_only(ginstance->data->base);
+	const bool external_particles = ginstance->data->base_type == RSE::INSTANCE_PARTICLES && particles_storage->particles_is_external(ginstance->data->base);
+
 	switch (ginstance->data->base_type) {
 		case RSE::INSTANCE_MESH: {
 			uint32_t surface_count = 0;
@@ -1577,8 +1752,29 @@ void RenderAngeUnified::_geometry_instance_update(RenderGeometryInstance *p_geom
 			}
 		} break;
 		case RSE::INSTANCE_PARTICLES: {
-			if (particles_storage->particles_is_external(ginstance->data->base)) {
+			if (scene_only_particles) {
 				ginstance->instance_count = 0;
+				break;
+			}
+			if (external_particles) {
+				const uint32_t surface_count = particles_storage->particles_external_surface_count(ginstance->data->base);
+				for (uint32_t flattened = 0; flattened < surface_count; ++flattened) {
+					RendererRD::ExternalSurfaceSelection selected;
+					if (particles_storage->particles_external_surface_acquire(ginstance->data->base, flattened, selected) != OK) {
+						continue;
+					}
+					RendererRD::MaterialStorage::MaterialData *material_data = nullptr;
+					const Error material_error = RendererRD::MaterialStorage::get_singleton()->material_get_native_preparation_data(selected.material_selection, selected.material_generation, material_data);
+					auto *material = static_cast<SceneShaderAngeUnified::MaterialData *>(material_data);
+					if (material_error != OK || !material_data || material_data->get_native_recipe_backend() != 3 || !material || !material->shader_data || !material->shader_data->is_valid() ||
+							!selected.geometry_source || !selected.geometry_source->get_retained_surface()) {
+						const Error released = particles_storage->particles_external_surface_release(selected);
+						CRASH_COND(released != OK);
+						continue;
+					}
+					_geometry_instance_add_surface_with_material(ginstance, selected.native_surface, material, selected.material_selection.get_local_index(), 0, selected.mesh, &selected);
+				}
+				ginstance->instance_count = ginstance->surface_caches ? 1 : 0;
 				break;
 			}
 			int draw_passes = particles_storage->particles_get_draw_passes(ginstance->data->base);
@@ -1620,8 +1816,15 @@ void RenderAngeUnified::_geometry_instance_update(RenderGeometryInstance *p_geom
 		}
 		ginstance->transforms_uniform_set = mesh_storage->multimesh_get_3d_uniform_set(ginstance->data->base, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET);
 	} else if (ginstance->data->base_type == RSE::INSTANCE_PARTICLES) {
-		if (particles_storage->particles_is_external(ginstance->data->base)) {
+		if (scene_only_particles) {
 			ginstance->transforms_uniform_set = RID();
+			if (ginstance->data->dirty_dependencies) {
+				particles_storage->particles_update_dependency(ginstance->data->base, &ginstance->data->dependency_tracker);
+			}
+		} else if (external_particles) {
+			ginstance->base_flags = INSTANCE_DATA_FLAG_PARTICLES | INSTANCE_DATA_FLAG_MULTIMESH;
+			ginstance->transforms_uniform_set = RID();
+			store_transform = false;
 			if (ginstance->data->dirty_dependencies) {
 				particles_storage->particles_update_dependency(ginstance->data->base, &ginstance->data->dependency_tracker);
 			}
@@ -1776,7 +1979,8 @@ void RenderAngeUnified::_mesh_compile_pipeline_for_surface(SceneShaderAngeUnifie
 		return;
 	}
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
-	uint64_t input_mask = p_shader->get_vertex_input_mask(r_pipeline_key.version, true);
+	r_pipeline_key.indexed144 = mesh_storage->mesh_surface_is_external(p_mesh_surface);
+	uint64_t input_mask = p_shader->get_vertex_input_mask(r_pipeline_key.version, true, r_pipeline_key.indexed144);
 	bool emulate_point_size = p_shader->uses_point_size && scene_shader.emulate_point_size;
 	r_pipeline_key.vertex_format_id = mesh_storage->mesh_surface_get_vertex_format(p_mesh_surface, input_mask, p_instanced_surface, false, emulate_point_size);
 	r_pipeline_key.ubershader = true;
@@ -1907,7 +2111,7 @@ void RenderAngeUnified::mesh_generate_pipelines(RID p_mesh, bool p_background_co
 			SceneShaderAngeUnified::MaterialData *mat_sh = static_cast<SceneShaderAngeUnified::MaterialData *>(material_storage->material_get_data(scene_shader.default_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
 			if (mat_sh != nullptr) {
 				shader_shadow = mat_sh->shader_data;
-				if (shadow_mesh.is_valid()) {
+				if (shadow_mesh.is_valid() && !mesh_storage->mesh_surface_is_external(mesh_surface)) {
 					mesh_surface_shadow = mesh_storage->mesh_get_surface(shadow_mesh, i);
 				}
 			}

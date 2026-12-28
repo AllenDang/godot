@@ -464,6 +464,7 @@ int32_t ange_poll_completed_production_frames_v1();
 int32_t ange_flush_command_queue_v1();
 int32_t ange_pump_compute_frame_v1(uint64_t p_wait_budget_usec);
 int32_t ange_rendering_device_release_transition_memory_v1(uint32_t p_flags);
+int32_t ange_rendering_device_flush_pipeline_cache_async_v1();
 GDExtensionDeviceSessionResultV1 ange_production_prepare_batch_v1(
 		const AngeProductionPrepareBatchInputV1 *p_input,
 		AngeProductionPrepareBatchResultV1 *r_result);

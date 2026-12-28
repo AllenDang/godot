@@ -997,10 +997,26 @@ public:
 
 	// ----- CACHE -----
 
+	enum PipelineCacheSerializeStatus {
+		PIPELINE_CACHE_SERIALIZE_OK = 0,
+		PIPELINE_CACHE_SERIALIZE_BUSY,
+		PIPELINE_CACHE_SERIALIZE_OVERSIZED,
+		PIPELINE_CACHE_SERIALIZE_INVALID_EXISTING,
+		PIPELINE_CACHE_SERIALIZE_FAILED,
+	};
+
 	virtual bool pipeline_cache_create(const Vector<uint8_t> &p_data) = 0;
 	virtual void pipeline_cache_free() = 0;
 	virtual size_t pipeline_cache_query_size() = 0;
 	virtual Vector<uint8_t> pipeline_cache_serialize() = 0;
+	virtual Vector<uint8_t> pipeline_cache_serialize_merged(const Vector<uint8_t> &p_existing_disk_blob, PipelineCacheSerializeStatus *r_status = nullptr) {
+		(void)p_existing_disk_blob;
+		Vector<uint8_t> blob = pipeline_cache_serialize();
+		if (r_status != nullptr) {
+			*r_status = blob.is_empty() ? PIPELINE_CACHE_SERIALIZE_FAILED : PIPELINE_CACHE_SERIALIZE_OK;
+		}
+		return blob;
+	}
 	virtual bool pipeline_cache_has_active_compiles() const { return false; }
 	virtual bool pipeline_cache_tracks_dirty_compiles() const { return false; }
 	virtual uint64_t pipeline_cache_take_dirty_count() { return 0; }
@@ -1009,6 +1025,10 @@ public:
 	virtual uint64_t shader_trim_cached_ir() { return 0; }
 	virtual bool pipeline_cache_take_load_rejected() { return false; }
 	virtual void pipeline_cache_wait_pending_tasks() {}
+	virtual bool pipeline_cache_wait_idle_bounded(uint32_t p_timeout_ms) {
+		(void)p_timeout_ms;
+		return !pipeline_cache_has_active_compiles();
+	}
 
 	/*******************/
 	/**** RENDERING ****/

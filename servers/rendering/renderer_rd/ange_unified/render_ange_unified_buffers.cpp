@@ -78,6 +78,8 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	prev_frame_valid = false;
 	velocity_static_cleared = false;
 	cleared_reactive_mask = RID();
+	half_res_alpha_used_this_frame = false;
+	half_res_alpha_idle_frames = 0;
 	if (sdsm.buffer.is_valid()) {
 		rd->free_rid(sdsm.buffer);
 	}
@@ -243,7 +245,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::set_normal_export(bool p_ne
 	clear_cached_handles();
 }
 
-RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_output, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity, bool p_water_input, uint32_t p_fog_subpass_mode) {
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_output, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity, bool p_water_input, uint32_t p_fog_subpass_mode, uint32_t *r_forward_subpass) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_allocated(render_buffers->get_base_data_format());
 
@@ -294,7 +296,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 
 	const bool coverage_resolve = p_use_flora && !p_flora_desktop_compute && render_buffers->get_flora_coverage_resolve_callback().is_valid();
 	const uint32_t views = render_buffers->get_view_count();
-	const uint32_t fb_idx = (p_use_flora ? 2u : 0u) |
+	const uint32_t fb_idx = (p_output.is_valid() ? 1u : 0u) | (p_use_flora ? 2u : 0u) |
 			(p_flora_desktop_compute ? 4u : 0u) | (p_flora_has_velocity ? 8u : 0u) |
 			(coverage_resolve ? 16u : 0u) | ((curr_depth_ping & 1u) << 5) | (uint32_t(p_water_input) << 6) |
 			((p_fog_subpass_mode & 3u) << 7);
@@ -302,6 +304,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	if (ce.fb.is_valid() && ce.output == p_output && ce.color_tex == color_tex && ce.depth_tex == depth_tex &&
 			ce.gbuf0_rid == gbuf0 && ce.vis_tex == vis_tex && ce.vel_tex == vel_tex && ce.lit_color_rid == active_lit_tex &&
 			ce.views == views && RD::get_singleton()->framebuffer_is_valid(ce.fb)) {
+		if (r_forward_subpass) {
+			*r_forward_subpass = ce.forward_subpass;
+		}
 		return ce.fb;
 	}
 
@@ -422,6 +427,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		}
 	}
 
+	uint32_t forward_subpass = 0;
 	if (p_use_flora) {
 		// Flora visibility buffer (R32_UINT VisID + HardwareDepth + Stencil 0x80)
 		RD::FramebufferPass pass2;
@@ -488,6 +494,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 			if (vel_att >= 0) {
 				pass4.preserve_attachments.push_back(vel_att);
 			}
+			forward_subpass = uint32_t(passes.size());
 			passes.push_back(pass4);
 		}
 	} else {
@@ -498,6 +505,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		if (p_water_input) {
 			pass2.input_attachments.push_back(4);
 		}
+		forward_subpass = uint32_t(passes.size());
 		passes.push_back(pass2);
 	}
 
@@ -515,7 +523,10 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		passes.push_back(output);
 	}
 	RID fb = FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, views);
-	ce = { fb, color_tex, depth_tex, gbuf0, vis_tex, vel_tex, active_lit_tex, p_output, views };
+	ce = { fb, color_tex, depth_tex, gbuf0, vis_tex, vel_tex, active_lit_tex, p_output, views, forward_subpass };
+	if (r_forward_subpass) {
+		*r_forward_subpass = forward_subpass;
+	}
 	return fb;
 }
 
@@ -609,6 +620,79 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_motion_vectors_fb(bool p
 	return RID();
 }
 
+RID RenderAngeUnified::RenderBufferDataAngeUnified::ensure_half_res_alpha_fb(RID &r_color_texture, RID &r_depth_texture, RID &r_depth_fb, Size2i &r_half_size) {
+	r_color_texture = RID();
+	r_depth_texture = RID();
+	r_depth_fb = RID();
+	r_half_size = Size2i();
+	ERR_FAIL_NULL_V(render_buffers, RID());
+
+	const Size2i internal_size = render_buffers->get_internal_size();
+	if (internal_size.x < 2 || internal_size.y < 2) {
+		return RID();
+	}
+	r_half_size = Size2i(MAX(1, internal_size.x / 2), MAX(1, internal_size.y / 2));
+
+	static const StringName kHalfColorName("half_res_alpha_color");
+	static const StringName kHalfDepthName("half_res_alpha_depth");
+
+	RID color_tex;
+	if (render_buffers->has_texture(RB_SCOPE_ANGE_UNIFIED, kHalfColorName)) {
+		color_tex = render_buffers->get_texture(RB_SCOPE_ANGE_UNIFIED, kHalfColorName);
+	} else {
+		const uint32_t color_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+		color_tex = render_buffers->create_texture(RB_SCOPE_ANGE_UNIFIED, kHalfColorName, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, color_usage, RD::TEXTURE_SAMPLES_1, r_half_size, 1, 1, true, true);
+	}
+
+	RID depth_tex;
+	if (render_buffers->has_texture(RB_SCOPE_ANGE_UNIFIED, kHalfDepthName)) {
+		depth_tex = render_buffers->get_texture(RB_SCOPE_ANGE_UNIFIED, kHalfDepthName);
+	} else {
+		const uint32_t depth_usage = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+		// Half-res alpha explicitly excludes stencil-enabled shaders; prefer 4 B/px D32_SFLOAT
+		// to avoid Metal's silent 8 B/px Depth32Float_Stencil8 promotion from D24_UNORM_S8_UINT.
+		const RD::DataFormat depth_fmt = RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT, depth_usage)
+				? RD::DATA_FORMAT_D32_SFLOAT
+				: RenderSceneBuffersRD::get_depth_format(false, false, false);
+		depth_tex = render_buffers->create_texture(RB_SCOPE_ANGE_UNIFIED, kHalfDepthName, depth_fmt, depth_usage, RD::TEXTURE_SAMPLES_1, r_half_size, 1, 1, true, true);
+	}
+
+	if (color_tex.is_null() || depth_tex.is_null()) {
+		return RID();
+	}
+
+	r_color_texture = color_tex;
+	r_depth_texture = depth_tex;
+	r_depth_fb = FramebufferCacheRD::get_singleton()->get_cache(depth_tex);
+	half_res_alpha_used_this_frame = true;
+	half_res_alpha_idle_frames = 0;
+	return FramebufferCacheRD::get_singleton()->get_cache(color_tex, depth_tex);
+}
+
+void RenderAngeUnified::RenderBufferDataAngeUnified::tick_half_res_alpha_idle() {
+	if (half_res_alpha_used_this_frame) {
+		half_res_alpha_used_this_frame = false;
+		half_res_alpha_idle_frames = 0;
+		return;
+	}
+	if (!render_buffers) {
+		return;
+	}
+	static const StringName kHalfColorName("half_res_alpha_color");
+	static const StringName kHalfDepthName("half_res_alpha_depth");
+	if (!render_buffers->has_texture(RB_SCOPE_ANGE_UNIFIED, kHalfColorName) &&
+			!render_buffers->has_texture(RB_SCOPE_ANGE_UNIFIED, kHalfDepthName)) {
+		half_res_alpha_idle_frames = 0;
+		return;
+	}
+	constexpr uint32_t kHalfResAlphaIdleReleaseFrames = 120u;
+	if (++half_res_alpha_idle_frames >= kHalfResAlphaIdleReleaseFrames) {
+		render_buffers->clear_texture(RB_SCOPE_ANGE_UNIFIED, kHalfColorName);
+		render_buffers->clear_texture(RB_SCOPE_ANGE_UNIFIED, kHalfDepthName);
+		half_res_alpha_idle_frames = 0;
+	}
+}
+
 RID RenderAngeUnified::reflection_probe_create_framebuffer(RID p_color, RID p_depth) {
 	Vector<RID> attachments = { p_color, p_depth };
 	return RD::get_singleton()->framebuffer_create(attachments);
@@ -637,6 +721,12 @@ RID RenderAngeUnified::_render_buffers_get_normal_texture(Ref<RenderSceneBuffers
 	if (p_render_buffers.is_valid() && p_render_buffers->has_texture(SNAME("compact_geometry"), SNAME("normal_roughness"))) {
 		return p_render_buffers->get_texture(SNAME("compact_geometry"), SNAME("normal_roughness"));
 	}
+	return RID();
+}
+
+RID RenderAngeUnified::_render_buffers_get_particle_collision_normal_texture(Ref<RenderSceneBuffersRD> p_render_buffers) {
+	// RenderAngeUnified stores world-space octahedral compact normals rather than ForwardClustered
+	// view-space RGB normals; return RID() so particle collision uses the 3-tap depth-derivative fallback.
 	return RID();
 }
 
@@ -765,8 +855,12 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key,
 	return pipe;
 }
 
-void RenderAngeUnified::_populate_base_uniforms(LocalVector<RD::Uniform> &r_uniforms) {
+void RenderAngeUnified::_populate_base_uniforms(LocalVector<RD::Uniform> &r_uniforms, bool p_native_sources) {
 	r_uniforms.clear();
+	auto *texture_storage = RendererRD::TextureStorage::get_singleton();
+	const RID fixed_atlas = p_native_sources ? texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK) : RID();
+	const RID fixed_storage = p_native_sources ? native_qualification_zero_storage_buffer : RID();
+	const RID fixed_uniform = p_native_sources ? native_qualification_zero_uniform_buffer : RID();
 
 	{
 		RD::Uniform u;
@@ -777,47 +871,47 @@ void RenderAngeUnified::_populate_base_uniforms(LocalVector<RD::Uniform> &r_unif
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, RendererRD::LightStorage::get_singleton()->get_omni_light_buffer());
+		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_native_sources ? fixed_storage : RendererRD::LightStorage::get_singleton()->get_omni_light_buffer());
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, RendererRD::LightStorage::get_singleton()->get_spot_light_buffer());
+		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_native_sources ? fixed_storage : RendererRD::LightStorage::get_singleton()->get_spot_light_buffer());
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, RendererRD::LightStorage::get_singleton()->get_area_light_buffer());
+		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_native_sources ? fixed_storage : RendererRD::LightStorage::get_singleton()->get_area_light_buffer());
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, RendererRD::LightStorage::get_singleton()->get_reflection_probe_buffer());
+		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_native_sources ? fixed_storage : RendererRD::LightStorage::get_singleton()->get_reflection_probe_buffer());
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, RendererRD::LightStorage::get_singleton()->get_directional_light_buffer());
+		RD::Uniform u(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, p_native_sources ? fixed_uniform : RendererRD::LightStorage::get_singleton()->get_directional_light_buffer());
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, scene_state.lightmap_buffer);
+		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, p_native_sources ? fixed_storage : scene_state.lightmap_buffer);
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, scene_state.lightmap_capture_buffer);
+		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, p_native_sources ? fixed_storage : scene_state.lightmap_capture_buffer);
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 10, RendererRD::TextureStorage::get_singleton()->decal_atlas_get_texture());
+		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 10, p_native_sources ? fixed_atlas : texture_storage->decal_atlas_get_texture());
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 11, RendererRD::TextureStorage::get_singleton()->decal_atlas_get_texture_srgb());
+		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 11, p_native_sources ? fixed_atlas : texture_storage->decal_atlas_get_texture_srgb());
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, RendererRD::TextureStorage::get_singleton()->get_decal_buffer());
+		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, p_native_sources ? fixed_storage : texture_storage->get_decal_buffer());
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, RendererRD::MaterialStorage::get_singleton()->global_shader_uniforms_get_storage_buffer());
+		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, p_native_sources ? fixed_storage : RendererRD::MaterialStorage::get_singleton()->global_shader_uniforms_get_storage_buffer());
 		r_uniforms.push_back(u);
 	}
 	{
@@ -838,15 +932,15 @@ void RenderAngeUnified::_populate_base_uniforms(LocalVector<RD::Uniform> &r_unif
 		ltc.lut2_texture = RS::get_singleton()->texture_2d_create(Image::create_from_data(dim, dim, false, Image::FORMAT_RGBAF, d2));
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 15, RendererRD::TextureStorage::get_singleton()->texture_get_rd_texture(ltc.lut1_texture));
+		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 15, texture_storage->texture_get_rd_texture(ltc.lut1_texture));
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 16, RendererRD::TextureStorage::get_singleton()->texture_get_rd_texture(ltc.lut2_texture));
+		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 16, texture_storage->texture_get_rd_texture(ltc.lut2_texture));
 		r_uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 17, RendererRD::TextureStorage::get_singleton()->area_light_atlas_get_texture());
+		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 17, p_native_sources ? fixed_atlas : texture_storage->area_light_atlas_get_texture());
 		r_uniforms.push_back(u);
 	}
 	{
@@ -869,7 +963,37 @@ void RenderAngeUnified::base_uniforms_changed() {
 	}
 }
 
-void RenderAngeUnified::_update_render_base_uniform_set() {
+void RenderAngeUnified::_update_render_base_uniform_set(Error *p_error, Vector<RD::Uniform> *p_native_sources) {
+	if (p_native_sources) {
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+		if (p_error) {
+			*p_error = ERR_UNAVAILABLE;
+		}
+		return;
+#endif
+		if (!p_error) {
+			return;
+		}
+		if (!RD::get_singleton() || !RD::get_singleton()->native_immutable_is_render_thread()) {
+			*p_error = ERR_UNAUTHORIZED;
+			return;
+		}
+		_ensure_3d_resources();
+		if (ltc.lut1_texture.is_null() || ltc.lut2_texture.is_null() ||
+				native_qualification_zero_storage_buffer.is_null() || native_qualification_zero_uniform_buffer.is_null()) {
+			*p_error = ERR_BUSY;
+			return;
+		}
+		thread_local LocalVector<RD::Uniform> uniforms;
+		_populate_base_uniforms(uniforms, true);
+		p_native_sources->resize(uniforms.size());
+		for (uint32_t i = 0; i < uniforms.size(); ++i) {
+			p_native_sources->write[i] = uniforms[i];
+		}
+		*p_error = OK;
+		return;
+	}
+
 	_ensure_3d_resources();
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
@@ -877,7 +1001,7 @@ void RenderAngeUnified::_update_render_base_uniform_set() {
 		lightmap_texture_array_version = light_storage->lightmap_array_get_version();
 
 		thread_local LocalVector<RD::Uniform> uniforms;
-		_populate_base_uniforms(uniforms);
+		_populate_base_uniforms(uniforms, false);
 
 		render_base_uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, SCENE_UNIFORM_SET, uniforms);
 		for (uint32_t i = 0; i < TILE_SHADER_VARIANT_MAX; i++) {
@@ -897,35 +1021,49 @@ RID RenderAngeUnified::_get_tile_base_uniform_set(uint32_t p_variant, RID p_tile
 	return cached;
 }
 
-void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> &r_uniforms, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture) {
+void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> &r_uniforms, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture, bool p_native_sources) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	Ref<RenderBufferDataAngeUnified> rb_data;
 	Ref<RenderSceneBuffersRD> rb;
-	if (p_render_data && p_render_data->render_buffers.is_valid()) {
+	if (!p_native_sources && p_render_data && p_render_data->render_buffers.is_valid()) {
 		rb = p_render_data->render_buffers;
 		if (rb->has_custom_data(RB_SCOPE_ANGE_UNIFIED)) {
 			rb_data = rb->get_custom_data(RB_SCOPE_ANGE_UNIFIED);
 		}
 	}
 
+	const RID def_2d_black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	const RID def_3d_black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK);
+	const RID def_2d_arr_black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
+	const RID def_2d_arr_white = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
+	const RID def_depth = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
+
 	r_uniforms.clear();
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 57, RendererRD::ExposureHistogram::shading_texture(p_render_data && !p_voxel_capture && p_render_data->reflection_probe.is_null() ? rb : Ref<RenderSceneBuffersRD>())));
-	RD::Uniform plate(RD::UNIFORM_TYPE_TEXTURE, 58, Vector<RID>({ RenderSceneDataRD::cloud_plate_resources(p_render_data ? p_render_data->environment : RID()) }));
-	r_uniforms.push_back(plate);
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 59, NearVolumetricFog::texture(rb.ptr(), false)));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 60, NearVolumetricFog::texture(rb.ptr(), true)));
-	const RID black_water = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 61, p_render_list == RENDER_LIST_ALPHA && water_maps.displacement.is_valid() ? water_maps.displacement : black_water));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 62, p_render_list == RENDER_LIST_ALPHA && water_maps.normal.is_valid() ? water_maps.normal : black_water));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 63, p_render_list == RENDER_LIST_ALPHA && water_maps.planar.is_valid() ? water_maps.planar : black_water));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 57, p_native_sources ? def_2d_arr_white : RendererRD::ExposureHistogram::shading_texture(p_render_data && !p_voxel_capture && p_render_data->reflection_probe.is_null() ? rb : Ref<RenderSceneBuffersRD>())));
+	if (p_native_sources) {
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 58, def_2d_black));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 59, def_3d_black));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 60, def_2d_black));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 61, def_2d_black));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 62, def_2d_black));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 63, def_2d_black));
+	} else {
+		RD::Uniform plate(RD::UNIFORM_TYPE_TEXTURE, 58, Vector<RID>({ RenderSceneDataRD::cloud_plate_resources(p_render_data ? p_render_data->environment : RID()) }));
+		r_uniforms.push_back(plate);
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 59, NearVolumetricFog::texture(rb.ptr(), false)));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 60, NearVolumetricFog::texture(rb.ptr(), true)));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 61, p_render_list == RENDER_LIST_ALPHA && water_maps.displacement.is_valid() ? water_maps.displacement : def_2d_black));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 62, p_render_list == RENDER_LIST_ALPHA && water_maps.normal.is_valid() ? water_maps.normal : def_2d_black));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 63, p_render_list == RENDER_LIST_ALPHA && water_maps.planar.is_valid() ? water_maps.planar : def_2d_black));
+	}
 
 	for (int eye = 0; eye < 2; eye++) {
 		RD::Uniform ap_tex;
 		ap_tex.binding = 27 + eye;
 		ap_tex.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-		ap_tex.append_id(p_render_data ? aerial_perspective.get_texture(eye) : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK));
+		ap_tex.append_id((!p_native_sources && p_render_data) ? aerial_perspective.get_texture(eye) : def_3d_black);
 		r_uniforms.push_back(ap_tex);
 	}
 
@@ -979,13 +1117,13 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	}
 
 	{
-		RID dsh_tex = (p_use_directional_shadow_atlas && light_storage->directional_shadow_get_texture().is_valid())
+		RID dsh_tex = (!p_native_sources && p_use_directional_shadow_atlas && light_storage->directional_shadow_get_texture().is_valid())
 				? light_storage->directional_shadow_get_texture()
-				: texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
+				: def_depth;
 		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, dsh_tex));
-		const RID minmax = p_use_directional_shadow_atlas && shadow_minmax.valid ? shadow_minmax.texture : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		const RID minmax = (!p_native_sources && p_use_directional_shadow_atlas && shadow_minmax.valid) ? shadow_minmax.texture : def_2d_black;
 		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 56, minmax));
-		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 30, shadow_tiles.texture_for(dsh_tex)));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 30, p_native_sources ? def_2d_black : shadow_tiles.texture_for(dsh_tex)));
 	}
 
 	{
@@ -1097,29 +1235,28 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	// Unified Lighting & GI bindings [29, 32..38]:
 	// Secondary passes (shadow cascades, RSM, local shadow atlas, material/uv2) pass p_render_data == nullptr;
 	// bind neutral read-only defaults there so a shadow/RSM draw list never binds its own attachment parent texture!
-	const bool sample_unified_buffers = (p_render_data != nullptr);
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 29, unified_params_ubo));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 32, sample_unified_buffers ? hybrid_gi.get_irradiance_l0_texture() : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK)));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 33, sample_unified_buffers ? hybrid_gi.get_direction_l1_texture() : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK)));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 34, (sample_unified_buffers && current_screen_gi.short_range.is_valid()) ? current_screen_gi.short_range : hybrid_gi.get_fallback_screen_gi_texture()));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 35, zbin_light_grid.get_buffer()));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 36, (sample_unified_buffers && rb.is_valid() && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && current_prev_depth_tex.is_valid()) ? current_prev_depth_tex : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 37, (sample_unified_buffers && current_screen_gi.bent_normal.is_valid()) ? current_screen_gi.bent_normal : hybrid_gi.get_fallback_bent_texture()));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 38, (sample_unified_buffers && current_screen_gi.linear_depth.is_valid()) ? current_screen_gi.linear_depth : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 39, (sample_unified_buffers && world_voxels.is_valid()) ? world_voxels.get_probes() : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK)));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, world_voxels.get_geometry(p_voxel_capture)));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, world_voxels.get_params(p_voxel_capture)));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, sample_unified_buffers && current_screen_gi.radiance.is_valid() ? current_screen_gi.radiance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
+	const bool sample_unified_buffers = (!p_native_sources && p_render_data != nullptr);
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 29, p_native_sources ? native_qualification_zero_uniform_buffer : unified_params_ubo));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 32, sample_unified_buffers ? hybrid_gi.get_irradiance_l0_texture() : def_3d_black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 33, sample_unified_buffers ? hybrid_gi.get_direction_l1_texture() : def_3d_black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 34, p_native_sources ? def_2d_black : ((sample_unified_buffers && current_screen_gi.short_range.is_valid()) ? current_screen_gi.short_range : hybrid_gi.get_fallback_screen_gi_texture())));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 35, p_native_sources ? native_qualification_zero_storage_buffer : zbin_light_grid.get_buffer()));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 36, (sample_unified_buffers && rb.is_valid() && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && current_prev_depth_tex.is_valid()) ? current_prev_depth_tex : def_2d_black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 37, p_native_sources ? def_2d_black : ((sample_unified_buffers && current_screen_gi.bent_normal.is_valid()) ? current_screen_gi.bent_normal : hybrid_gi.get_fallback_bent_texture())));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 38, (sample_unified_buffers && current_screen_gi.linear_depth.is_valid()) ? current_screen_gi.linear_depth : def_2d_black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 39, (sample_unified_buffers && world_voxels.is_valid()) ? world_voxels.get_probes() : def_3d_black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, p_native_sources ? native_qualification_zero_storage_buffer : world_voxels.get_geometry(p_voxel_capture)));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, p_native_sources ? native_qualification_zero_uniform_buffer : world_voxels.get_params(p_voxel_capture)));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, sample_unified_buffers && current_screen_gi.radiance.is_valid() ? current_screen_gi.radiance : def_2d_black));
 	for (int binding = 43; binding <= WaterRenderContract::reflection; ++binding) {
-		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, binding, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, binding, def_2d_black));
 	}
-	const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::caustics, sample_unified_buffers && current_water_caustics.is_valid() ? current_water_caustics : black));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::height_grid, sample_unified_buffers && current_water_height.is_valid() ? current_water_height : black));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::shafts, sample_unified_buffers && current_water_shafts.is_valid() ? current_water_shafts : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK)));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::scene_color_full, black));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::wave_field, sample_unified_buffers && current_water_wave.is_valid() ? current_water_wave : black));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::reflection_guide, black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::caustics, sample_unified_buffers && current_water_caustics.is_valid() ? current_water_caustics : def_2d_black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::height_grid, sample_unified_buffers && current_water_height.is_valid() ? current_water_height : def_2d_black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::shafts, sample_unified_buffers && current_water_shafts.is_valid() ? current_water_shafts : def_2d_arr_black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::scene_color_full, def_2d_black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::wave_field, sample_unified_buffers && current_water_wave.is_valid() ? current_water_wave : def_2d_black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::reflection_guide, def_2d_black));
 }
 
 RID RenderAngeUnified::fog_terrain_texture(const RenderSceneBuffersRD *p_buffers) const {
@@ -1470,7 +1607,37 @@ RID RenderAngeUnified::_get_cached_render_pass_uniform_set(RID p_shader_rd, Rend
 	return _resolve_cached_render_pass_uset(key, bucket, p_samplers);
 }
 
-RID RenderAngeUnified::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset) {
+RID RenderAngeUnified::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, Error *p_error, Vector<RD::Uniform> *p_native_sources) {
+	if (p_native_sources) {
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+		if (p_error) {
+			*p_error = ERR_UNAVAILABLE;
+		}
+		return RID();
+#endif
+		if (!p_error) {
+			return RID();
+		}
+		if (!RD::get_singleton() || !RD::get_singleton()->native_immutable_is_render_thread()) {
+			*p_error = ERR_UNAUTHORIZED;
+			return RID();
+		}
+		if (p_render_list < 0 || p_render_list >= RENDER_LIST_MAX ||
+				scene_state.instance_buffer[p_render_list]._get_if_ready(0u).is_null() ||
+				scene_state.uniform_buffers._get_if_ready(uint32_t(0u - p_pass_offset)).is_null() ||
+				native_qualification_zero_storage_buffer.is_null() || native_qualification_zero_uniform_buffer.is_null()) {
+			*p_error = ERR_BUSY;
+			return RID();
+		}
+		thread_local LocalVector<RD::Uniform> uniforms;
+		_populate_render_pass_uniforms(uniforms, p_render_list, nullptr, p_is_multiview, RID(), p_samplers, false, p_pass_offset, false, true);
+		p_native_sources->resize(uniforms.size());
+		for (uint32_t i = 0; i < uniforms.size(); ++i) {
+			p_native_sources->write[i] = uniforms[i];
+		}
+		*p_error = OK;
+		return RID();
+	}
 	return _get_cached_render_pass_uniform_set(scene_shader.default_shader_rd, p_render_list, p_render_data, p_is_multiview, p_radiance_texture, p_samplers, p_use_directional_shadow_atlas, p_pass_offset, false);
 }
 

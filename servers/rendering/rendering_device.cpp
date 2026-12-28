@@ -2355,6 +2355,9 @@ Error RenderingDevice::_prepare_synchronous_readback() {
 }
 
 Error RenderingDevice::_ensure_recording_ready() {
+#ifdef TESTS_ENABLED
+	++test_ensure_recording_ready_calls;
+#endif
 	const Error initial_error = _recording_error();
 	if (initial_error == OK) {
 		return OK;
@@ -5974,7 +5977,12 @@ bool RenderingDevice::sampler_is_format_supported_for_filter(DataFormat p_format
 /***********************/
 
 RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p_data, BitField<BufferCreationBits> p_creation_bits) {
-	ERR_FAIL_COND_V_MSG(_ensure_recording_ready() != OK, RID(), "Resource recording is suspended during frame fence recovery or readback callbacks.");
+	return _vertex_buffer_create_internal(p_size_bytes, p_data, p_creation_bits, nullptr);
+}
+
+RID RenderingDevice::_vertex_buffer_create_internal(uint32_t p_size_bytes, Span<uint8_t> p_data, BitField<BufferCreationBits> p_creation_bits, const NativeDisposalWitness *p_native_disposal) {
+	const Error rec_err = p_native_disposal ? _recording_error() : _ensure_recording_ready();
+	ERR_FAIL_COND_V_MSG(rec_err != OK, RID(), "Resource recording is suspended during frame fence recovery or readback callbacks.");
 	ERR_FAIL_COND_V(p_data.size() && (uint32_t)p_data.size() != p_size_bytes, RID());
 
 	Buffer buffer;
@@ -5996,15 +6004,42 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 		buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
 
-	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	RID reserved_vertex;
+	if (p_native_disposal) {
+		ERR_FAIL_COND_V(!p_data.is_empty() || p_native_disposal->cell.is_null(), RID());
+		const uint64_t backing_serial = p_native_disposal->cell->serial ? p_native_disposal->cell->serial : _reserve_backing_serial();
+		ERR_FAIL_COND_V_MSG(backing_serial == 0, RID(), "Vertex backing serial space exhausted.");
+		reserved_vertex = vertex_buffer_owner.allocate_rid();
+		ERR_FAIL_COND_V(reserved_vertex.is_null(), RID());
+		buffer.backing_serial = backing_serial;
+		buffer.draw_tracker = RDG::resource_tracker_create();
+		buffer.native_disposal = *p_native_disposal;
+		buffer.native_disposal_rid = reserved_vertex.get_id();
+		p_native_disposal->cell->rid = reserved_vertex.get_id();
+		p_native_disposal->cell->serial = backing_serial;
+	}
+
+	buffer.alloc_type = p_native_disposal ? RDD::MEMORY_ALLOCATION_TYPE_GPU : _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
 
 	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
-	ERR_FAIL_COND_V(!buffer.driver_id, RID());
+	if (!buffer.driver_id) {
+		if (reserved_vertex.is_valid()) {
+			RDG::resource_tracker_free(buffer.draw_tracker);
+			vertex_buffer_owner.initialize_rid(reserved_vertex, Buffer());
+			vertex_buffer_owner.free(reserved_vertex);
+		}
+		ERR_FAIL_V(RID());
+	}
 
 	// Vertex buffers are assumed to be immutable unless they don't have initial data or they've been marked for storage explicitly.
-	if (p_data.is_empty() || p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT) || p_creation_bits.has_flag(BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT)) {
+	if (!buffer.draw_tracker && (p_data.is_empty() || p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT) || p_creation_bits.has_flag(BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT))) {
 		buffer.draw_tracker = RDG::resource_tracker_create();
+	}
+	if (buffer.draw_tracker) {
 		buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
+	}
+	if (p_native_disposal) {
+		p_native_disposal->cell->backing = buffer.driver_id.id;
 	}
 
 	if (p_data.size()) {
@@ -6022,14 +6057,19 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 	_THREAD_SAFE_UNLOCK_
 
 #if defined(TESTS_ENABLED) && (defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED) || defined(MODULE_PARTICLES_RUNTIME_TESTS_ENABLED))
-	RID id = vertex_buffer_owner.allocate_rid();
+	RID id = reserved_vertex.is_valid() ? reserved_vertex : vertex_buffer_owner.allocate_rid();
 	buffer.capture_test_allocation_serial = capture_test_allocation_registry.allocate(buffer.driver_id.id, id.get_id());
 	if (buffer.capture_test_allocation_serial == 0) {
 		capture_test_coverage_failed.store(true);
 	}
 	vertex_buffer_owner.initialize_rid(id, buffer);
 #else
-	RID id = vertex_buffer_owner.make_rid(buffer);
+	RID id = reserved_vertex;
+	if (id.is_valid()) {
+		vertex_buffer_owner.initialize_rid(id, buffer);
+	} else {
+		id = vertex_buffer_owner.make_rid(buffer);
+	}
 #endif
 #if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
 	RenderCaptureTestHooks::observe_buffer_allocation(id.get_id(), uint64_t(get_instance_id()), buffer.driver_id.id, buffer.capture_test_allocation_serial);
@@ -6377,7 +6417,12 @@ uint64_t RenderingDevice::_generated_indexed144_backing_serial(RID p_rid, const 
 }
 
 RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferFormat p_format, Span<uint8_t> p_data, bool p_use_restart_indices, BitField<BufferCreationBits> p_creation_bits) {
-	ERR_FAIL_COND_V_MSG(_ensure_recording_ready() != OK, RID(), "Resource recording is suspended during frame fence recovery or readback callbacks.");
+	return _index_buffer_create_internal(p_index_count, p_format, p_data, p_use_restart_indices, p_creation_bits, nullptr);
+}
+
+RID RenderingDevice::_index_buffer_create_internal(uint32_t p_index_count, IndexBufferFormat p_format, Span<uint8_t> p_data, bool p_use_restart_indices, BitField<BufferCreationBits> p_creation_bits, const NativeDisposalWitness *p_native_disposal) {
+	const Error rec_err = p_native_disposal ? _recording_error() : _ensure_recording_ready();
+	ERR_FAIL_COND_V_MSG(rec_err != OK, RID(), "Resource recording is suspended during frame fence recovery or readback callbacks.");
 	ERR_FAIL_COND_V(p_index_count == 0, RID());
 
 	IndexBuffer index_buffer;
@@ -6428,15 +6473,42 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 		index_buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
 
-	index_buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	RID reserved_index;
+	if (p_native_disposal) {
+		ERR_FAIL_COND_V(!p_data.is_empty() || p_native_disposal->cell.is_null(), RID());
+		const uint64_t backing_serial = p_native_disposal->cell->serial ? p_native_disposal->cell->serial : _reserve_backing_serial();
+		ERR_FAIL_COND_V_MSG(backing_serial == 0, RID(), "Index backing serial space exhausted.");
+		reserved_index = index_buffer_owner.allocate_rid();
+		ERR_FAIL_COND_V(reserved_index.is_null(), RID());
+		index_buffer.backing_serial = backing_serial;
+		index_buffer.draw_tracker = RDG::resource_tracker_create();
+		index_buffer.native_disposal = *p_native_disposal;
+		index_buffer.native_disposal_rid = reserved_index.get_id();
+		p_native_disposal->cell->rid = reserved_index.get_id();
+		p_native_disposal->cell->serial = backing_serial;
+	}
+
+	index_buffer.alloc_type = p_native_disposal ? RDD::MEMORY_ALLOCATION_TYPE_GPU : _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
 
 	index_buffer.driver_id = driver->buffer_create(index_buffer.size, index_buffer.usage, index_buffer.alloc_type, frames_drawn);
-	ERR_FAIL_COND_V(!index_buffer.driver_id, RID());
+	if (!index_buffer.driver_id) {
+		if (reserved_index.is_valid()) {
+			RDG::resource_tracker_free(index_buffer.draw_tracker);
+			index_buffer_owner.initialize_rid(reserved_index, IndexBuffer());
+			index_buffer_owner.free(reserved_index);
+		}
+		ERR_FAIL_V(RID());
+	}
 
 	// Index buffers are assumed to be immutable unless they don't have initial data.
-	if (p_data.is_empty()) {
+	if (!index_buffer.draw_tracker && p_data.is_empty()) {
 		index_buffer.draw_tracker = RDG::resource_tracker_create();
+	}
+	if (index_buffer.draw_tracker) {
 		index_buffer.draw_tracker->buffer_driver_id = index_buffer.driver_id;
+	}
+	if (p_native_disposal) {
+		p_native_disposal->cell->backing = index_buffer.driver_id.id;
 	}
 
 	if (p_data.size()) {
@@ -6453,14 +6525,19 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	_THREAD_SAFE_UNLOCK_
 
 #if defined(TESTS_ENABLED) && (defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED) || defined(MODULE_PARTICLES_RUNTIME_TESTS_ENABLED))
-	RID id = index_buffer_owner.allocate_rid();
+	RID id = reserved_index.is_valid() ? reserved_index : index_buffer_owner.allocate_rid();
 	index_buffer.capture_test_allocation_serial = capture_test_allocation_registry.allocate(index_buffer.driver_id.id, id.get_id());
 	if (index_buffer.capture_test_allocation_serial == 0) {
 		capture_test_coverage_failed.store(true);
 	}
 	index_buffer_owner.initialize_rid(id, index_buffer);
 #else
-	RID id = index_buffer_owner.make_rid(index_buffer);
+	RID id = reserved_index;
+	if (id.is_valid()) {
+		index_buffer_owner.initialize_rid(id, index_buffer);
+	} else {
+		id = index_buffer_owner.make_rid(index_buffer);
+	}
 #endif
 #ifdef DEV_ENABLED
 	set_resource_name(id, "RID:" + itos(id.get_id()));
@@ -18395,15 +18472,30 @@ Error RenderingDevice::_begin_frame(bool p_presented, bool p_nonblocking) {
 			registry->production_observe_completed_frames_rt(*this);
 		}
 #ifdef ANDROID_ENABLED
-		if (pipeline_cache_enabled && pipeline_cache_dirty_pipelines >= 256u) {
-			const uint64_t last_gpu_ns = last_frame_gpu_duration_ns.load(std::memory_order_relaxed);
-			const bool gpu_is_light = (last_gpu_ns > 0 && last_gpu_ns < 6000000ULL);
-			if (gpu_is_light) {
-				const uint64_t last_dirty = _android_get_pipeline_cache_last_dirty_frame(this, frames_drawn);
-				if (frames_drawn >= last_dirty && (frames_drawn - last_dirty) >= 600u) {
+		if (pipeline_cache_enabled) {
+			const uint64_t driver_dirty = driver->pipeline_cache_take_dirty_count();
+			if (driver_dirty > 0) {
+				MutexLock cache_dirty_lock(_thread_safe_);
+				pipeline_cache_dirty_pipelines.fetch_add(driver_dirty, std::memory_order_acq_rel);
+				_android_mark_pipeline_cache_dirty(this, frames_drawn);
+				pipeline_cache_ram_released = false;
+			}
+			if (!pipeline_cache_save_in_flight.load(std::memory_order_acquire) && !driver->pipeline_cache_has_active_compiles()) {
+				if (pipeline_cache_async_flush_requested.load(std::memory_order_acquire)) {
 					update_pipeline_cache();
+				} else if (pipeline_cache_dirty_pipelines.load(std::memory_order_acquire) >= 16u) {
+					const uint64_t last_dirty = _android_get_pipeline_cache_last_dirty_frame(this, frames_drawn);
+					if (frames_drawn >= last_dirty && (frames_drawn - last_dirty) >= 180u) {
+						update_pipeline_cache();
+					}
 				}
 			}
+		}
+#else
+		if (pipeline_cache_enabled && pipeline_cache_async_flush_requested.load(std::memory_order_acquire) &&
+				!pipeline_cache_save_in_flight.load(std::memory_order_acquire) &&
+				!driver->pipeline_cache_has_active_compiles()) {
+			update_pipeline_cache();
 		}
 #endif
 	}
@@ -19793,6 +19885,99 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 	}
 }
 
+bool RenderingDevice::_dispatch_pipeline_cache_save_async_locked(size_t p_target_size, bool p_explicit_flush) {
+	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID ||
+			pipeline_cache_save_in_flight.load(std::memory_order_acquire) ||
+			pipeline_cache_sync_saving) {
+		return false;
+	}
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	if (pool == nullptr) {
+		return false;
+	}
+	const uint64_t dirty_snapshot = pipeline_cache_dirty_pipelines.exchange(0u, std::memory_order_acq_rel);
+	pipeline_cache_saving_dirty_pipelines = dirty_snapshot;
+	pipeline_cache_saving_target_size = p_target_size;
+	pipeline_cache_saving_was_explicit_flush = p_explicit_flush;
+	pipeline_cache_save_in_flight.store(true, std::memory_order_release);
+	pipeline_cache_save_task = pool->add_native_task(&_save_pipeline_cache, this, false, "PipelineCacheSave");
+	if (pipeline_cache_save_task == WorkerThreadPool::INVALID_TASK_ID) {
+		pipeline_cache_dirty_pipelines.fetch_add(pipeline_cache_saving_dirty_pipelines, std::memory_order_acq_rel);
+		pipeline_cache_saving_dirty_pipelines = 0;
+		pipeline_cache_saving_target_size = 0;
+		pipeline_cache_saving_was_explicit_flush = false;
+		pipeline_cache_save_in_flight.store(false, std::memory_order_release);
+		return false;
+	}
+	return true;
+}
+
+Error RenderingDevice::flush_pipeline_cache_async() {
+	MutexLock lock(_thread_safe_);
+	if (!pipeline_cache_enabled || driver == nullptr) {
+		return ERR_UNAVAILABLE;
+	}
+	if (production_finalization_started.load(std::memory_order_acquire)) {
+		return ERR_UNAVAILABLE;
+	}
+
+	const uint64_t newly_dirty = driver->pipeline_cache_take_dirty_count();
+	if (newly_dirty > 0) {
+		pipeline_cache_dirty_pipelines.fetch_add(newly_dirty, std::memory_order_acq_rel);
+#ifdef ANDROID_ENABLED
+		_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
+		pipeline_cache_ram_released = false;
+#endif
+	}
+
+	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		if (pool != nullptr && pool->is_task_completed(pipeline_cache_save_task)) {
+			const WorkerThreadPool::TaskID task_to_reap = pipeline_cache_save_task;
+			pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
+			lock.temp_unlock();
+			const Error wait_error = pool->wait_for_task_completion(task_to_reap);
+			lock.temp_relock();
+			ERR_FAIL_COND_V_MSG(wait_error != OK, wait_error, "Pipeline cache save could not be reaped.");
+			if (production_finalization_started.load(std::memory_order_acquire)) {
+				return ERR_UNAVAILABLE;
+			}
+		}
+	}
+
+	const uint64_t dirty_count = pipeline_cache_dirty_pipelines.load(std::memory_order_acquire);
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
+	if (should_skip_post_release_pipeline_cache_save(
+				pipeline_cache_ever_released_ram.load(std::memory_order_acquire),
+				pipeline_cache_ram_released,
+				dirty_count)) {
+		pipeline_cache_async_flush_requested.store(false, std::memory_order_release);
+		return OK;
+	}
+#endif
+	if (dirty_count == 0) {
+		pipeline_cache_async_flush_requested.store(false, std::memory_order_release);
+		return OK;
+	}
+
+	if (pipeline_cache_sync_saving ||
+			pipeline_cache_save_in_flight.load(std::memory_order_acquire) ||
+			pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID ||
+			driver->pipeline_cache_has_active_compiles()) {
+		pipeline_cache_async_flush_requested.store(true, std::memory_order_release);
+		return OK;
+	}
+
+	pipeline_cache_async_flush_requested.store(false, std::memory_order_release);
+	if (!_dispatch_pipeline_cache_save_async_locked(0, true)) {
+		pipeline_cache_async_flush_requested.store(true, std::memory_order_release);
+		return ERR_BUSY;
+	}
+	return OK;
+}
+
 void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_flush) {
 	MutexLock lock(_thread_safe_);
 	if (!pipeline_cache_enabled) {
@@ -19810,7 +19995,7 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 
 	const uint64_t newly_dirty = driver->pipeline_cache_take_dirty_count();
 	if (newly_dirty > 0) {
-		pipeline_cache_dirty_pipelines += newly_dirty;
+		pipeline_cache_dirty_pipelines.fetch_add(newly_dirty, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
 		_android_mark_pipeline_cache_dirty(this, frames_drawn);
 #endif
@@ -19819,80 +20004,117 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 #endif
 	}
 
-	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
-		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
-		const bool still_saving = !pool->is_task_completed(pipeline_cache_save_task);
-		if (still_saving && !sync_save) {
-			return;
-		}
-		// Finalization has closed admission. Let the admitted save acquire the
-		// device mutex before joining it. Completed tasks also require reaping.
-		if (still_saving) {
+	auto reap_or_wait_pending_saves = [&]() -> bool {
+		while (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID ||
+				pipeline_cache_save_in_flight.load(std::memory_order_acquire)) {
+			if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
+				WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+				const bool still_saving = !pool->is_task_completed(pipeline_cache_save_task);
+				if (still_saving && !sync_save) {
+					return false;
+				}
+				const WorkerThreadPool::TaskID task_to_reap = pipeline_cache_save_task;
+				pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
+				// Finalization has closed admission. Let the admitted save acquire the
+				// device mutex before joining it. Completed tasks also require reaping.
+				if (still_saving) {
+					lock.temp_unlock();
+				}
+				const Error wait_error = pool->wait_for_task_completion(task_to_reap);
+				if (still_saving) {
+					lock.temp_relock();
+				}
+				CRASH_COND_MSG(p_closing && wait_error != OK, "Pipeline cache save did not complete during RenderingDevice finalization.");
+				ERR_FAIL_COND_V_MSG(wait_error != OK, false, "Pipeline cache save could not be reaped.");
+				if (pipeline_cache_sync_saving) {
+					return false;
+				}
+				continue;
+			}
+			if (!sync_save) {
+				return false;
+			}
 			lock.temp_unlock();
-		}
-		const Error wait_error = pool->wait_for_task_completion(pipeline_cache_save_task);
-		if (still_saving) {
+			while (pipeline_cache_save_in_flight.load(std::memory_order_acquire)) {
+				if (OS *os = OS::get_singleton()) {
+					os->delay_usec(1000);
+				}
+			}
 			lock.temp_relock();
+			if (pipeline_cache_sync_saving) {
+				return false;
+			}
 		}
-		CRASH_COND_MSG(p_closing && wait_error != OK, "Pipeline cache save did not complete during RenderingDevice finalization.");
-		ERR_FAIL_COND_MSG(wait_error != OK, "Pipeline cache save could not be reaped.");
-		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
+		return true;
+	};
+
+	if (!reap_or_wait_pending_saves()) {
+		return;
 	}
 
+	const uint64_t current_dirty = pipeline_cache_dirty_pipelines.load(std::memory_order_acquire);
 #if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
 	if (should_skip_post_release_pipeline_cache_save(
 				pipeline_cache_ever_released_ram.load(std::memory_order_acquire),
 				pipeline_cache_ram_released,
-				pipeline_cache_dirty_pipelines)) {
+				current_dirty)) {
+		pipeline_cache_async_flush_requested.store(false, std::memory_order_release);
 		return;
 	}
 #endif
 
 	if (!sync_save) {
+		const bool explicit_async_flush = pipeline_cache_async_flush_requested.load(std::memory_order_acquire);
+		if (driver->pipeline_cache_has_active_compiles()) {
+			return;
+		}
+		if (explicit_async_flush) {
+			pipeline_cache_async_flush_requested.store(false, std::memory_order_release);
+			if (current_dirty == 0) {
+				return;
+			}
+			(void)_dispatch_pipeline_cache_save_async_locked(0, true);
+			return;
+		}
 #if defined(ANDROID_ENABLED)
 		// On Android Vulkan, never call driver->pipeline_cache_query_size()
 		// (vkGetPipelineCacheData) synchronously on the live RenderThread during
-		// active gameplay frames, and never run mid-combat WorkerThreadPool cache
-		// serialization + flash flush while the GPU is actively loaded (causes ~48ms
-		// driver/allocator/IO hitches). Only dispatch an async WorkerThreadPool save
-		// once >= 256 genuinely compiled dirty pipelines have accumulated, >= 600
-		// frames (~10s) have elapsed since the last compile, AND the GPU is light
-		// (< 6ms); otherwise flush on app pause (p_force_sync_flush) or shutdown
-		// (p_closing).
-		constexpr uint64_t kAndroidAsyncFlushDirtyThreshold = 256u;
-		constexpr uint64_t kAndroidAsyncFlushIdleFrames = 600u;
-		constexpr uint64_t kAndroidAsyncFlushMaxGpuNs = 6000000ULL;
-		if (pipeline_cache_dirty_pipelines < kAndroidAsyncFlushDirtyThreshold || driver->pipeline_cache_has_active_compiles()) {
-			return;
-		}
-		const uint64_t last_gpu_ns = last_frame_gpu_duration_ns.load(std::memory_order_relaxed);
-		if (last_gpu_ns == 0 || last_gpu_ns >= kAndroidAsyncFlushMaxGpuNs) {
+		// active gameplay frames. Dispatch an async WorkerThreadPool save once
+		// >= 16 compiled dirty pipelines have accumulated, >= 180 frames (~3s)
+		// have elapsed since the last compile, and no compiles or saves are active.
+		constexpr uint64_t kAndroidAsyncFlushDirtyThreshold = 16u;
+		constexpr uint64_t kAndroidAsyncFlushIdleFrames = 180u;
+		if (current_dirty < kAndroidAsyncFlushDirtyThreshold) {
 			return;
 		}
 		const uint64_t last_dirty_frame = _android_get_pipeline_cache_last_dirty_frame(this, frames_drawn);
 		if (frames_drawn < last_dirty_frame || (frames_drawn - last_dirty_frame) < kAndroidAsyncFlushIdleFrames) {
 			return;
 		}
-		pipeline_cache_dirty_pipelines = 0;
-		pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(&_save_pipeline_cache, this, false, "PipelineCacheSave");
+		(void)_dispatch_pipeline_cache_save_async_locked(0, false);
 		return;
 #else
 		// Never block the main thread on vkGetPipelineCacheData while background
 		// prewarm workers are actively compiling PSOs or before a batch of PSOs
 		// has accumulated (avoids per-pipeline vkGetPipelineCacheData main-thread stalls).
-		if (pipeline_cache_dirty_pipelines < 16 || driver->pipeline_cache_has_active_compiles()) {
+		if (current_dirty < 16) {
 			return;
 		}
 #endif
-	} else if (p_force_sync_flush && !p_closing && pipeline_cache_dirty_pipelines == 0) {
+	} else if (p_force_sync_flush && !p_closing && current_dirty == 0) {
 		return;
 	}
 
+	size_t target_pipeline_cache_size = 0;
 	{
 		lock.temp_unlock();
 		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
 		lock.temp_relock();
+		if (pipeline_cache_sync_saving || !reap_or_wait_pending_saves()) {
+			return;
+		}
 		ERR_FAIL_COND(!new_pipelines_cache_size);
+		const uint64_t refreshed_dirty = pipeline_cache_dirty_pipelines.load(std::memory_order_acquire);
 		size_t difference = new_pipelines_cache_size > pipeline_cache_size ? (new_pipelines_cache_size - pipeline_cache_size) : 0;
 
 		bool must_save = false;
@@ -19900,20 +20122,19 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 		if (sync_save) {
 			// Fixed-bucket mobile Vulkan drivers may add compiled PSOs without growing
 			// the queried blob size; also honor dirty_pipelines on forced/closing flush.
-			must_save = (difference > 0) || (pipeline_cache_dirty_pipelines > 0);
+			must_save = (difference > 0) || (refreshed_dirty > 0);
 		} else {
 			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
 			constexpr uint32_t kDirtyFlushCount = 64u;
 			// Avoid thrashing PipelineCacheSave during warm-boot cache hits where cache
 			// size did not grow; still flush fixed-bucket drivers every kDirtyFlushCount PSOs or on sync_save.
-			must_save = (difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval) || (pipeline_cache_dirty_pipelines >= kDirtyFlushCount);
+			must_save = (difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval) || (refreshed_dirty >= kDirtyFlushCount);
 		}
 
 		if (must_save) {
-			pipeline_cache_size = new_pipelines_cache_size;
-			pipeline_cache_dirty_pipelines = 0;
+			target_pipeline_cache_size = new_pipelines_cache_size;
 		} else {
-			if (difference == 0 && pipeline_cache_size > 0 && pipeline_cache_dirty_pipelines >= 16 && pipeline_cache_dirty_pipelines < 64) {
+			if (difference == 0 && pipeline_cache_size > 0 && refreshed_dirty >= 16 && refreshed_dirty < 64) {
 				// Already checked at this dirty count; avoid re-querying every single PSO until 64.
 				return;
 			}
@@ -19922,13 +20143,18 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 	}
 
 	if (sync_save) {
+		pipeline_cache_async_flush_requested.store(false, std::memory_order_release);
+		pipeline_cache_saving_dirty_pipelines = pipeline_cache_dirty_pipelines.exchange(0u, std::memory_order_acq_rel);
+		pipeline_cache_saving_target_size = target_pipeline_cache_size;
+		pipeline_cache_saving_was_explicit_flush = false;
 		pipeline_cache_sync_saving = true;
+		pipeline_cache_save_in_flight.store(true, std::memory_order_release);
 		lock.temp_unlock();
 		_save_pipeline_cache(this);
 		lock.temp_relock();
 		pipeline_cache_sync_saving = false;
 	} else {
-		pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(&_save_pipeline_cache, this, false, "PipelineCacheSave");
+		(void)_dispatch_pipeline_cache_save_async_locked(target_pipeline_cache_size, false);
 	}
 }
 
@@ -19975,6 +20201,60 @@ void RenderingDevice::wait_pipeline_cache_pending_tasks() {
 	}
 }
 
+bool RenderingDevice::wait_pipeline_cache_pending_tasks_bounded(uint32_t p_timeout_ms) {
+	OS *os = OS::get_singleton();
+	const uint64_t start_ms = os != nullptr ? os->get_ticks_msec() : 0u;
+
+	bool saves_idle = false;
+	while (true) {
+		WorkerThreadPool::TaskID completed_task = WorkerThreadPool::INVALID_TASK_ID;
+		bool save_busy = pipeline_cache_save_in_flight.load(std::memory_order_acquire);
+		{
+			MutexLock lock(_thread_safe_);
+			save_busy = save_busy || pipeline_cache_sync_saving;
+			if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
+				WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+				if (pool != nullptr && pool->is_task_completed(pipeline_cache_save_task)) {
+					completed_task = pipeline_cache_save_task;
+					pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
+				} else {
+					save_busy = true;
+				}
+			}
+		}
+		if (completed_task != WorkerThreadPool::INVALID_TASK_ID) {
+			if (WorkerThreadPool *pool = WorkerThreadPool::get_singleton()) {
+				pool->wait_for_task_completion(completed_task);
+			}
+		}
+		if (!save_busy) {
+			saves_idle = true;
+			break;
+		}
+		if (p_timeout_ms == 0 || os == nullptr) {
+			break;
+		}
+		const uint64_t now_ms = os->get_ticks_msec();
+		if (now_ms >= start_ms && (now_ms - start_ms) >= p_timeout_ms) {
+			break;
+		}
+		os->delay_usec(2000);
+	}
+
+	uint32_t remaining_ms = p_timeout_ms;
+	if (os != nullptr) {
+		const uint64_t now_ms = os->get_ticks_msec();
+		const uint64_t elapsed_ms = now_ms >= start_ms ? (now_ms - start_ms) : 0u;
+		remaining_ms = elapsed_ms < p_timeout_ms ? uint32_t(p_timeout_ms - elapsed_ms) : 0u;
+	}
+
+	bool driver_idle = true;
+	if (driver != nullptr) {
+		driver_idle = driver->pipeline_cache_wait_idle_bounded(remaining_ms);
+	}
+	return saves_idle && driver_idle;
+}
+
 bool RenderingDevice::should_skip_post_release_pipeline_cache_save(bool p_ever_released_ram, bool p_ram_released, uint64_t p_dirty_pipelines) {
 	return p_ever_released_ram && (p_ram_released || p_dirty_pipelines == 0);
 }
@@ -19998,14 +20278,14 @@ bool RenderingDevice::release_transition_memory(bool p_flush_pipeline_cache, boo
 		if (p_flush_pipeline_cache && pipeline_cache_enabled) {
 			const uint64_t newly_dirty = driver->pipeline_cache_take_dirty_count();
 			if (newly_dirty > 0) {
-				pipeline_cache_dirty_pipelines += newly_dirty;
+				pipeline_cache_dirty_pipelines.fetch_add(newly_dirty, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
 				_android_mark_pipeline_cache_dirty(this, frames_drawn);
 #endif
 				pipeline_cache_ram_released = false;
 			}
-			should_flush = (pipeline_cache_dirty_pipelines > 0);
-			has_pending_save = (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID);
+			should_flush = (pipeline_cache_dirty_pipelines.load(std::memory_order_acquire) > 0);
+			has_pending_save = (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) || pipeline_cache_save_in_flight.load(std::memory_order_acquire);
 		}
 	}
 
@@ -20027,7 +20307,9 @@ bool RenderingDevice::release_transition_memory(bool p_flush_pipeline_cache, boo
 					!production_finalization_started.load(std::memory_order_acquire) &&
 					pipeline_cache_enabled && !pipeline_cache_ram_released &&
 					pipeline_cache_save_task == WorkerThreadPool::INVALID_TASK_ID &&
+					!pipeline_cache_save_in_flight.load(std::memory_order_acquire) &&
 					!pipeline_cache_sync_saving &&
+					(!p_flush_pipeline_cache || pipeline_cache_dirty_pipelines.load(std::memory_order_acquire) == 0) &&
 					!driver->pipeline_cache_has_active_compiles()) {
 				can_release_ram = true;
 			}
@@ -20065,36 +20347,135 @@ bool RenderingDevice::release_transition_memory(bool p_flush_pipeline_cache, boo
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
 
+	bool save_succeeded = false;
+	bool drop_dirty_on_failure = false;
+	bool retry_busy = false;
+	bool backoff_android_idle = false;
+	size_t saved_blob_size = 0;
+
+	auto finish = [&]() {
+		MutexLock lock(self->_thread_safe_);
+		if (save_succeeded) {
+			if (saved_blob_size > 0) {
+				self->pipeline_cache_size = saved_blob_size;
+			} else if (self->pipeline_cache_saving_target_size > 0) {
+				self->pipeline_cache_size = self->pipeline_cache_saving_target_size;
+			}
+		} else if (!drop_dirty_on_failure) {
+			self->pipeline_cache_dirty_pipelines.fetch_add(self->pipeline_cache_saving_dirty_pipelines, std::memory_order_acq_rel);
+			if (retry_busy && self->pipeline_cache_saving_was_explicit_flush) {
+				self->pipeline_cache_async_flush_requested.store(true, std::memory_order_release);
+			}
+#ifdef ANDROID_ENABLED
+			if (backoff_android_idle) {
+				_android_mark_pipeline_cache_dirty(self, self->frames_drawn);
+			}
+#else
+			(void)backoff_android_idle;
+#endif
+		}
+		self->pipeline_cache_saving_dirty_pipelines = 0;
+		self->pipeline_cache_saving_target_size = 0;
+		self->pipeline_cache_saving_was_explicit_flush = false;
+		self->pipeline_cache_save_in_flight.store(false, std::memory_order_release);
+	};
+
+	// Drivers without an RD-managed file path (e.g. Metal binary archives) persist
+	// directly inside driver->pipeline_cache_serialize() and return an empty blob.
+	if (self->pipeline_cache_file_path.is_empty()) {
+		(void)self->driver->pipeline_cache_serialize();
+		save_succeeded = true;
+		finish();
+		return;
+	}
+
+	constexpr uint64_t PIPELINE_CACHE_MAX_BYTES = 128ull * 1024ull * 1024ull;
+	Vector<uint8_t> cache_blob;
+	uint64_t existing_size = 0;
+	bool merged_with_disk = false;
+	bool replace_oversized_disk = false;
+	bool ever_released_ram = false;
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
+	ever_released_ram = self->pipeline_cache_ever_released_ram.load(std::memory_order_acquire);
+#endif
+
 	// Drivers serialize their own pipeline cache under driver-local locking
 	// (Vulkan pipeline_cache_mutex / Metal archive_mutex); avoid holding
 	// _thread_safe_ across potentially long driver cache serialization.
-	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
+	if (ever_released_ram && FileAccess::exists(self->pipeline_cache_file_path)) {
+		const int64_t fsize = FileAccess::get_size(self->pipeline_cache_file_path);
+		Vector<uint8_t> existing_disk_blob;
+		if (fsize > 0) {
+			existing_size = static_cast<uint64_t>(fsize);
+			if (existing_size <= PIPELINE_CACHE_MAX_BYTES) {
+				Error read_err = OK;
+				existing_disk_blob = FileAccess::get_file_as_bytes(self->pipeline_cache_file_path, &read_err);
+				if (read_err != OK) {
+					existing_disk_blob.clear();
+				}
+			}
+		}
 
-	if (cache_blob.is_empty() || self->pipeline_cache_file_path.is_empty()) {
-		return;
+		if (!existing_disk_blob.is_empty()) {
+			RDD::PipelineCacheSerializeStatus merge_status = RDD::PIPELINE_CACHE_SERIALIZE_FAILED;
+			cache_blob = self->driver->pipeline_cache_serialize_merged(existing_disk_blob, &merge_status);
+			if (!cache_blob.is_empty()) {
+				merged_with_disk = true;
+			} else if (merge_status == RDD::PIPELINE_CACHE_SERIALIZE_BUSY) {
+				retry_busy = true;
+				finish();
+				return;
+			} else if (merge_status == RDD::PIPELINE_CACHE_SERIALIZE_OVERSIZED ||
+					merge_status == RDD::PIPELINE_CACHE_SERIALIZE_INVALID_EXISTING) {
+				replace_oversized_disk = true;
+			}
+		}
 	}
-	constexpr uint64_t PIPELINE_CACHE_MAX_BYTES = 128ull * 1024ull * 1024ull;
+
+	if (cache_blob.is_empty()) {
+		RDD::PipelineCacheSerializeStatus status = RDD::PIPELINE_CACHE_SERIALIZE_FAILED;
+		cache_blob = self->driver->pipeline_cache_serialize_merged(Vector<uint8_t>(), &status);
+		if (cache_blob.is_empty()) {
+			if (status == RDD::PIPELINE_CACHE_SERIALIZE_BUSY) {
+				retry_busy = true;
+			} else if (status == RDD::PIPELINE_CACHE_SERIALIZE_OVERSIZED) {
+				DirAccess::remove_absolute(self->pipeline_cache_file_path);
+				drop_dirty_on_failure = true;
+			}
+			finish();
+			return;
+		}
+	}
+
 	if (static_cast<uint64_t>(cache_blob.size()) > PIPELINE_CACHE_MAX_BYTES) {
 		WARN_PRINT(vformat("Refusing to save oversized PSO cache (%.1f MiB > 128 MiB); removing existing cache file.", cache_blob.size() / (1024.0f * 1024.0f)));
 		DirAccess::remove_absolute(self->pipeline_cache_file_path);
+		drop_dirty_on_failure = true;
+		finish();
 		return;
 	}
 #if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
-	if (self->pipeline_cache_ever_released_ram.load(std::memory_order_acquire)) {
-		uint64_t existing_size = 0;
-		{
+	// Safety fallback ONLY when disk read or vkMergePipelineCaches failed; never
+	// discard a legitimately merged cache blob.
+	if (ever_released_ram && !merged_with_disk && !replace_oversized_disk) {
+		if (existing_size == 0) {
 			Ref<FileAccess> existing_file = FileAccess::open(self->pipeline_cache_file_path, FileAccess::READ);
 			if (existing_file.is_valid()) {
 				existing_size = existing_file->get_length();
 			}
 		}
 		if (should_skip_post_release_pipeline_cache_overwrite(true, static_cast<uint64_t>(cache_blob.size()), existing_size)) {
-			print_verbose(vformat("Skipping post-RAM-release PSO cache overwrite (%d bytes < existing %d bytes on disk).", int64_t(cache_blob.size()), int64_t(existing_size)));
+			print_verbose(vformat("Skipping post-RAM-release PSO cache overwrite after merge fallback (%d bytes < existing %d bytes on disk).", int64_t(cache_blob.size()), int64_t(existing_size)));
+			backoff_android_idle = true;
+			finish();
 			return;
 		}
 	}
+#else
+	(void)existing_size;
+	(void)replace_oversized_disk;
 #endif
-	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
+	print_verbose(vformat("Updated PSO cache (%.1f MiB%s)", cache_blob.size() / (1024.0f * 1024.0f), merged_with_disk ? ", merged" : ""));
 
 	DirAccess::make_dir_recursive_absolute(self->pipeline_cache_file_path.get_base_dir());
 	const String tmp_path = vformat("%s.tmp.%d.%x",
@@ -20111,12 +20492,16 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 		}
 	}
 	if (wrote_ok) {
-		if (DirAccess::rename_absolute(tmp_path, self->pipeline_cache_file_path) != OK) {
+		if (DirAccess::rename_absolute(tmp_path, self->pipeline_cache_file_path) == OK) {
+			save_succeeded = true;
+			saved_blob_size = static_cast<size_t>(cache_blob.size());
+		} else {
 			DirAccess::remove_absolute(tmp_path);
 		}
 	} else {
 		DirAccess::remove_absolute(tmp_path);
 	}
+	finish();
 }
 
 template <typename T>

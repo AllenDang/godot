@@ -1039,7 +1039,7 @@ layout(set = 0, binding = 2, std430) buffer CandidateStaging {
 } staging;
 
 layout(push_constant, std430) uniform PushParams {
-	uint slot_cap_and_offset; // low 16 = slot_capacity (<= 256), bits [23:16] = omni_offset, bits [31:24] = spot_offset
+	uint slot_cap_and_offset; // bits [13:0] = slot_capacity (<= 256), bit 14 = allow_omni, bit 15 = allow_spot, bits [23:16] = omni_offset, bits [31:24] = spot_offset
 	uint max_staged_and_ord;  // low 16 = max_staged (<= 8192), high 16 = emitter_ordinal
 	uint seq_lo;
 	uint seq_hi;
@@ -1065,7 +1065,9 @@ float clean_f32(uint u) {
 
 void main() {
 	uint tid = gl_LocalInvocationID.x;
-	uint slot_capacity = push_params.slot_cap_and_offset & 0xFFFFu;
+	uint slot_capacity = push_params.slot_cap_and_offset & 0x3FFFu;
+	bool allow_omni = (push_params.slot_cap_and_offset & 0x4000u) != 0u;
+	bool allow_spot = (push_params.slot_cap_and_offset & 0x8000u) != 0u;
 	uint omni_offset = (push_params.slot_cap_and_offset >> 16u) & 0xFFu;
 	uint spot_offset = (push_params.slot_cap_and_offset >> 24u) & 0xFFu;
 	uint max_staged = push_params.max_staged_and_ord & 0xFFFFu;
@@ -1119,9 +1121,10 @@ void main() {
 		float fog_s = clean_f32(w[14]);
 		uint spot_dir_oct = w[15];
 		bool is_spot = (flags_lo & 4u) != 0u;
-		bool kind_ok = is_spot
+		bool kind_allowed = is_spot ? allow_spot : allow_omni;
+		bool kind_ok = kind_allowed && (is_spot
 				? (outer_q16 > 0u && outer_q16 <= 32768u && inner_q16 < outer_q16)
-				: (outer_q16 == 0u && inner_q16 == 0u && spot_dir_oct == 0u);
+				: (outer_q16 == 0u && inner_q16 == 0u && spot_dir_oct == 0u));
 
 		float max_color = max(cr, max(cg, cb));
 		if (finite_pos &&
@@ -1374,9 +1377,11 @@ void main() {
 	uvec4 my_key = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x7FFFFFFFu);
 	bool my_is_spot = false;
 	uint my_kind_bit = 0u;
+	bool my_active = false;
 	if (my_idx < N) {
 		uint cbase = 4u + my_idx * 18u;
 		my_is_spot = (staging.words[cbase + 10u] & 4u) != 0u;
+		my_active = my_is_spot ? (reserved_spot > 0u) : (reserved_omni > 0u);
 		my_kind_bit = my_is_spot ? 0x80000000u : 0u;
 		uint prov = staging.words[cbase + 16u] & 0x7FFFFFFFu;
 		my_key = uvec4(staging.words[cbase + 11u] & 0xFFFFu, staging.words[cbase + 9u], staging.words[cbase + 8u], prov | my_kind_bit);
@@ -1396,7 +1401,7 @@ void main() {
 		}
 		barrier();
 
-		if (my_idx < N) {
+		if (my_active) {
 			uint tile_cnt = min(256u, N - tile_base);
 			if (my_partitioned) {
 				for (uint j = 0u; j < tile_cnt; ++j) {
@@ -1419,7 +1424,7 @@ void main() {
 
 	uint out_slot = my_partitioned ? (((my_key.w >> 16u) & 0xFFu) + rank) : rank;
 	uint kind_reserved = my_is_spot ? reserved_spot : reserved_omni;
-	if (my_idx < N && out_slot < kind_reserved) {
+	if (my_active && out_slot < kind_reserved) {
 		uint cbase = 4u + my_idx * 18u;
 		vec3 world_pos = vec3(
 				uintBitsToFloat(staging.words[cbase + 0u]),
@@ -2247,8 +2252,19 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	// sentinels and scene_forward_mobile.glsl breaks immediately on the first empty slot.
 	const bool mobile_force_active_omni_topk = (p_mobile_max_per_mesh > 0u) && (total_omni_cap > p_mobile_max_per_mesh || omni_emitter_count > 1u);
 	const bool mobile_force_active_spot_topk = (p_mobile_max_per_mesh > 0u) && (total_spot_cap > p_mobile_max_per_mesh || spot_emitter_count > 1u);
-	const bool partitioned_omni = !mobile_force_active_omni_topk && (reserved_omni > 0u) && (total_omni_cap <= reserved_omni) && (valid_slots.size() <= 256u);
-	const bool partitioned_spot = !mobile_force_active_spot_topk && (reserved_spot > 0u) && (total_spot_cap <= reserved_spot) && (valid_slots.size() <= 256u);
+	bool omni_offsets_fit_u8 = true;
+	bool spot_offsets_fit_u8 = true;
+	for (uint32_t i = 0; i < valid_slots.size(); ++i) {
+		const ValidHarvestSlot &vs = valid_slots[i];
+		if ((vs.reg.light_kind_mask & ExternalLightSlotRegistration::LIGHT_KIND_OMNI) != 0u && vs.omni_offset > 255u) {
+			omni_offsets_fit_u8 = false;
+		}
+		if ((vs.reg.light_kind_mask & ExternalLightSlotRegistration::LIGHT_KIND_SPOT) != 0u && vs.spot_offset > 255u) {
+			spot_offsets_fit_u8 = false;
+		}
+	}
+	const bool partitioned_omni = !mobile_force_active_omni_topk && (reserved_omni > 0u) && (total_omni_cap <= reserved_omni) && (valid_slots.size() <= 256u) && omni_offsets_fit_u8;
+	const bool partitioned_spot = !mobile_force_active_spot_topk && (reserved_spot > 0u) && (total_spot_cap <= reserved_spot) && (valid_slots.size() <= 256u) && spot_offsets_fit_u8;
 
 	RD::Uniform emit_u[6];
 	emit_u[0].uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
@@ -2374,10 +2390,16 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 		p_rd->compute_list_bind_compute_pipeline(cl, light_harvest_pipeline);
 		for (uint32_t i = 0; i < valid_slots.size(); ++i) {
 			const ValidHarvestSlot &vs = valid_slots[i];
-			const uint32_t omni_off_u8 = partitioned_omni ? (vs.omni_offset & 0xFFu) : 0u;
-			const uint32_t spot_off_u8 = partitioned_spot ? (vs.spot_offset & 0xFFu) : 0u;
+			const bool allow_omni = (reserved_omni > 0u) && ((vs.reg.light_kind_mask & ExternalLightSlotRegistration::LIGHT_KIND_OMNI) != 0u) && (!partitioned_omni || vs.omni_offset <= 255u);
+			const bool allow_spot = (reserved_spot > 0u) && ((vs.reg.light_kind_mask & ExternalLightSlotRegistration::LIGHT_KIND_SPOT) != 0u) && (!partitioned_spot || vs.spot_offset <= 255u);
+			if (!allow_omni && !allow_spot) {
+				continue;
+			}
+			const uint32_t omni_off_u8 = (partitioned_omni && allow_omni) ? MIN(vs.omni_offset, 255u) : 0u;
+			const uint32_t spot_off_u8 = (partitioned_spot && allow_spot) ? MIN(vs.spot_offset, 255u) : 0u;
+			const uint32_t kind_allow_bits = (allow_omni ? 0x4000u : 0u) | (allow_spot ? 0x8000u : 0u);
 			const uint32_t push[4] = {
-				(vs.reg.capacity & 0xFFFFu) | (omni_off_u8 << 16u) | (spot_off_u8 << 24u),
+				(vs.reg.capacity & 0x3FFFu) | kind_allow_bits | (omni_off_u8 << 16u) | (spot_off_u8 << 24u),
 				(MAX_STAGED_LIGHT_CANDIDATES & 0xFFFFu) | ((i & 0xFFFFu) << 16u),
 				uint32_t(vs.reg.present_seq & 0xFFFFFFFFull),
 				uint32_t(vs.reg.present_seq >> 32u),
