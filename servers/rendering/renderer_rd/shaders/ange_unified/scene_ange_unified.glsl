@@ -3090,6 +3090,8 @@ void main() {
 	if (!use_native_height_fog) {
 #ifdef HEIGHT_FOG_BLEND_ADD_SUB
 		out_rgb *= (1.0 - float(fog.a));
+#elif defined(HEIGHT_FOG_BLEND_PREMULTIPLIED) && !defined(PREMUL_ALPHA_USED)
+		out_rgb = mix(out_rgb, scene_rec709_to_working(vec3(fog.rgb), scene_data.flags) * float(alpha), float(fog.a));
 #else
 		out_rgb = mix(out_rgb, scene_rec709_to_working(vec3(fog.rgb), scene_data.flags), float(fog.a));
 #endif
@@ -3193,12 +3195,18 @@ void main() {
 		bvec3 invalid = bvec3(isnan(capture.x) || isinf(capture.x), isnan(capture.y) || isinf(capture.y), isnan(capture.z) || isinf(capture.z));
 		vec3 max_rgb = bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE) ? vec3(65024.0, 65024.0, 64512.0) : vec3(65000.0);
 		frag_color.rgb = clamp(mix(capture, vec3(0.0), invalid), vec3(0.0), max_rgb);
+		frag_color.a = (isnan(frag_color.a) || isinf(frag_color.a)) ? 0.0 : clamp(frag_color.a, 0.0, 1.0);
 	}
 
 	if (sc_use_material_debanding()) {
 		const vec2 dither_offset = vec2(0.535, 8.715);
 		vec3 dither = fract(vec3(dot(vec2(171.0, 231.0), gl_FragCoord.xy + dither_offset)) / vec3(103.0, 71.0, 97.0));
-		frag_color.rgb += (dither.rgb - 0.5) / 1023.0;
+#ifdef HEIGHT_FOG_BLEND_PREMULTIPLIED
+		float premul_w = clamp(max(frag_color.a, max(frag_color.r, max(frag_color.g, frag_color.b)) * 16.0), 0.0, 1.0);
+		frag_color.rgb = max(frag_color.rgb + ((dither.rgb - 0.5) / 1023.0) * premul_w, vec3(0.0));
+#else
+		frag_color.rgb = max(frag_color.rgb + (dither.rgb - 0.5) / 1023.0, vec3(0.0));
+#endif
 	}
 #endif
 

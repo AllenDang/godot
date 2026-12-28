@@ -2793,6 +2793,8 @@ void main() {
 	if (!use_native_height_fog) {
 #ifdef HEIGHT_FOG_BLEND_ADD_SUB
 		out_rgb *= (1.0 - float(fog.a));
+#elif defined(HEIGHT_FOG_BLEND_PREMULTIPLIED) && !defined(PREMUL_ALPHA_USED)
+		out_rgb = mix(out_rgb, scene_rec709_to_working(vec3(fog.rgb), scene_data.flags) * float(alpha), float(fog.a));
 #else
 		out_rgb = mix(out_rgb, scene_rec709_to_working(vec3(fog.rgb), scene_data.flags), float(fog.a));
 #endif
@@ -2840,7 +2842,8 @@ void main() {
 	if (any(isnan(out_rgb)) || any(isinf(out_rgb))) {
 		out_rgb = vec3(0.0);
 	}
-	frag_color = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), float(alpha));
+	float safe_alpha = (isnan(float(alpha)) || isinf(float(alpha))) ? 0.0 : clamp(float(alpha), 0.0, 1.0);
+	frag_color = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), safe_alpha);
 #ifdef SEPARATE_TRANSLUCENCY
 	transmittance = 1.0 - clamp(float(alpha), 0.0, 1.0);
 #endif
@@ -2879,7 +2882,12 @@ void main() {
 		// Use a dither strength of 100% rather than the 37.5% suggested by the original source.
 		// Assume that this shader always writes to a 10-bit buffer, so divide by 1023 to align
 		// to 10-bit quantization.
-		frag_color.rgb += (dither.rgb - 0.5) / 1023.0;
+#ifdef HEIGHT_FOG_BLEND_PREMULTIPLIED
+		float premul_w = clamp(max(frag_color.a, max(frag_color.r, max(frag_color.g, frag_color.b)) * 16.0), 0.0, 1.0);
+		frag_color.rgb = max(frag_color.rgb + ((dither.rgb - 0.5) / 1023.0) * premul_w, vec3(0.0));
+#else
+		frag_color.rgb = max(frag_color.rgb + (dither.rgb - 0.5) / 1023.0, vec3(0.0));
+#endif
 	}
 
 #endif //MODE_MULTIPLE_RENDER_TARGETS
