@@ -1027,7 +1027,19 @@ double RendererEnvironmentStorage::UnifiedLighting::default_water_budget_frame_m
 
 RendererEnvironmentStorage::UnifiedLighting RendererEnvironmentStorage::environment_get_unified_lighting(RID p_env) const {
 	const Environment *env = environment_owner.get_or_null(p_env);
-	return env ? env->unified_lighting : UnifiedLighting();
+	if (env) {
+		return env->unified_lighting;
+	}
+	// An empty/invalid environment RID (e.g., during world teardown/reload or UI-only viewports)
+	// must not turn on full WorldVoxelGI + RealtimeHybridGI and trigger cold mobile PSO storms.
+	UnifiedLighting fallback;
+	fallback.screen_ao = false;
+	fallback.screen_bounce = false;
+	fallback.screen_bent_normal = false;
+	fallback.world_bounce = false;
+	fallback.voxel_visibility = false;
+	fallback.world_reflections = 0;
+	return fallback;
 }
 
 void RendererEnvironmentStorage::environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px) {

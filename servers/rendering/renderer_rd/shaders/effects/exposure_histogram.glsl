@@ -49,7 +49,11 @@ void main() {
 		cursor += n;
 	}
 	vec4 history = texelFetch(previous, ivec2(0), 0);
-	float target = meter.snap != 0u ? meter.min_ev : history.b;
+	// On a snap frame with zero accepted luminance samples (e.g., blank transition frame during
+	// world reload), fall back to neutral EV100 (~log2(144.0) => E = 1.0 * compensation) instead
+	// of min_ev (-10.0 => P = 256.0 solid whiteout blowout).
+	float neutral_ev = clamp(log2(144.0), meter.min_ev, meter.max_ev);
+	float target = meter.snap != 0u ? neutral_ev : history.b;
 	if (accepted > 0.0) {
 		float target_key = sum / accepted;
 		// Larger EV100 means less exposure.
