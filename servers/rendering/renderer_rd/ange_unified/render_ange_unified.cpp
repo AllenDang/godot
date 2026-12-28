@@ -2282,7 +2282,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RD::get_singleton()->capture_draw_timestamp(SNAME("< Water surface"));
 		}
 	};
-	auto draw_transparents = [&](RD::DrawListID p_list, RD::FramebufferFormatID p_format, uint32_t p_subpass, bool p_refresh_back_buffers = false) {
+	auto draw_transparents = [&](RD::DrawListID p_list, RD::FramebufferFormatID p_format, uint32_t p_subpass, bool p_refresh_back_buffers = false, uint32_t p_alpha_from = UINT32_MAX, uint32_t p_alpha_to = UINT32_MAX, bool p_draw_water = true, bool p_draw_flora = true) {
 		if (has_alpha) {
 			RID rp_set = p_refresh_back_buffers
 					? _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true)
@@ -2304,22 +2304,26 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			params.base_specialization.omni_lights = SceneShaderAngeUnified::shader_count_for(tile_lights.types & 1u);
 			params.base_specialization.spot_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 1) & 1u);
 			params.base_specialization.area_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 2) & 1u);
-			if (water_count) {
+			if (p_draw_water && water_count) {
 				draw_water_prefix(p_list, p_format, params);
 			}
+			const uint32_t range_from = (p_alpha_from == UINT32_MAX) ? water_count : p_alpha_from;
+			const uint32_t range_to = MIN(uint32_t(params.element_count), p_alpha_to);
 			const bool capture_merged_vfx_ts = !p_refresh_back_buffers &&
 					capture_vfx_frag_ts_base && render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
 					timing_caps.draw_timestamps && !vulkan_tile && p_list != 0 &&
-					uint32_t(params.element_count) > water_count;
+					range_to > range_from;
 			if (capture_merged_vfx_ts) {
 				RD::get_singleton()->capture_draw_timestamp("ange_vfx_frag_b");
 			}
-			_render_list(p_list, p_format, &params, water_count, params.element_count);
+			if (range_to > range_from) {
+				_render_list(p_list, p_format, &params, range_from, range_to);
+			}
 			if (capture_merged_vfx_ts) {
 				RD::get_singleton()->capture_draw_timestamp("ange_vfx_frag_e");
 			}
 		}
-		if (has_translucent_flora()) {
+		if (p_draw_flora && has_translucent_flora()) {
 			// Flora encodes transparent draws as -2 - subpass. A zero list lets the
 			// extension open a pass only if it actually has translucent clusters.
 			if (p_list == 0) {
@@ -3280,6 +3284,46 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	// At this point opaque color (including its MSAA resolve) is available to effects and refractive materials.
 	RENDER_TIMESTAMP("Unified PreTransparent & Copies");
+	// Post-Translucency Distortion: materials with render_priority >= 100 reading SCREEN_TEXTURE
+	// defer the screen copy until after render_priority < 100 translucent draws (including flushed
+	// half-res particle runs), so shockwaves/lenses/heat-haze refract glowing translucent VFX behind them.
+	constexpr uint8_t kPostAlphaScreenCopyPriority = uint8_t(100 - RSE::MATERIAL_RENDER_PRIORITY_MIN);
+	auto ensure_screen_texture_mobile = [&]() {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		if (rb->has_internal_texture() && !rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR)) {
+			const Size2i internal_size = rb->get_internal_size();
+			const Size2i back_size(MAX(1, internal_size.x / 2), MAX(1, internal_size.y / 2));
+			const uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+			rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, rb->get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, back_size, 0U, 1U);
+		}
+#else
+		_render_buffers_ensure_screen_texture(p_render_data);
+#endif
+	};
+	auto copy_screen_texture_mobile = [&](const Span<char> p_label) {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		if (rb->has_internal_texture()) {
+			const Size2i dest_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, 0);
+			if (dest_size.x > 0 && dest_size.y > 0) {
+				RD::get_singleton()->draw_command_begin_label(p_label);
+				for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+					RID src_texture = rb->get_internal_texture(v);
+					RID dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, v, 0);
+					RID dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest);
+					if (src_texture.is_valid() && dest_fb.is_valid()) {
+						copy_effects->copy_to_fb_rect(src_texture, dest_fb, Rect2i(0, 0, dest_size.x, dest_size.y));
+					}
+				}
+				RD::get_singleton()->draw_command_end_label();
+			}
+		}
+#else
+		RD::get_singleton()->draw_command_begin_label(p_label);
+		_render_buffers_copy_screen_texture(p_render_data);
+		RD::get_singleton()->draw_command_end_label();
+#endif
+	};
+	bool screen_texture_copied_pre_transparent = false;
 	if (separate_transparents) {
 		if (ce_has_pre_transparent || scene_state.used_screen_texture) {
 			RENDER_TIMESTAMP("Pre-Transparent Copies & Effects");
@@ -3291,8 +3335,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 		}
 		if (scene_state.used_screen_texture) {
-			_render_buffers_ensure_screen_texture(p_render_data);
-			_render_buffers_copy_screen_texture(p_render_data);
+			ensure_screen_texture_mobile();
 		}
 	}
 	// Both destinations are single-view, full-size R32F color attachments.
@@ -3455,6 +3498,38 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 			const bool capture_vfx_frag_ts = capture_vfx_frag_ts_base && render_list[RENDER_LIST_ALPHA].has_external_surfaces;
 			const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
+			uint32_t post_alpha_split_idx = UINT32_MAX;
+			bool has_pre_split_screen_read = false;
+			if (scene_state.used_screen_texture && has_alpha && !is_reflection_probe) {
+				for (uint32_t ai = 0; ai < alpha_total; ++ai) {
+					const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ai];
+					if (!el) {
+						continue;
+					}
+					const bool reads_screen = (el->shader && el->shader->uses_screen_texture) ||
+							(el->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) != 0;
+					if (!reads_screen) {
+						continue;
+					}
+					if (ai < water_count || el->sort.priority < kPostAlphaScreenCopyPriority) {
+						has_pre_split_screen_read = true;
+					} else if (post_alpha_split_idx == UINT32_MAX) {
+						post_alpha_split_idx = ai;
+					}
+				}
+				if (post_alpha_split_idx <= water_count || post_alpha_split_idx >= alpha_total) {
+					if (post_alpha_split_idx == water_count) {
+						has_pre_split_screen_read = true;
+					}
+					post_alpha_split_idx = UINT32_MAX;
+				}
+			}
+			const bool has_post_alpha_split = (post_alpha_split_idx != UINT32_MAX) && !is_reflection_probe;
+			if (scene_state.used_screen_texture && !screen_texture_copied_pre_transparent && (!has_post_alpha_split || has_pre_split_screen_read)) {
+				ensure_screen_texture_mobile();
+				copy_screen_texture_mobile("Copy Screen Texture");
+				screen_texture_copied_pre_transparent = true;
+			}
 			const bool can_use_half_res_now = prepare_external_color && !using_engine_taau &&
 					render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
 					!is_reflection_probe && !is_multiview && !use_msaa &&
@@ -3576,7 +3651,26 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				};
 
 				LocalVector<AlphaDrawRun> alpha_runs;
-				plan_order_preserving_alpha_runs(half_flags.ptr(), alpha_total - water_count, kMaxHalfResPasses, alpha_runs);
+				uint32_t split_run_idx = UINT32_MAX;
+				if (has_post_alpha_split) {
+					LocalVector<AlphaDrawRun> pre_runs;
+					LocalVector<AlphaDrawRun> post_runs;
+					const uint32_t pre_count = post_alpha_split_idx - water_count;
+					const uint32_t post_count = alpha_total - post_alpha_split_idx;
+					plan_order_preserving_alpha_runs(half_flags.ptr(), pre_count, kMaxHalfResPasses, pre_runs);
+					plan_order_preserving_alpha_runs(half_flags.ptr() + pre_count, post_count, kMaxHalfResPasses, post_runs);
+					for (uint32_t i = 0; i < pre_runs.size(); ++i) {
+						alpha_runs.push_back(pre_runs[i]);
+					}
+					split_run_idx = alpha_runs.size();
+					for (uint32_t i = 0; i < post_runs.size(); ++i) {
+						AlphaDrawRun pr = post_runs[i];
+						pr.start += pre_count;
+						alpha_runs.push_back(pr);
+					}
+				} else {
+					plan_order_preserving_alpha_runs(half_flags.ptr(), alpha_total - water_count, kMaxHalfResPasses, alpha_runs);
+				}
 				uint32_t last_non_empty_run_idx = UINT32_MAX;
 				bool has_full_res_after_half_res = false;
 				{
@@ -3717,6 +3811,13 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				bool half_depth_needs_downsample = true;
 				bool back_depth_needs_refresh = false;
 				for (uint32_t ri = 0; ri < alpha_runs.size(); ++ri) {
+					if (has_post_alpha_split && ri == split_run_idx) {
+						if (pending_fused_half_res_composite.active) {
+							flush_standalone_half_res_composite(pending_fused_half_res_composite);
+						}
+						ensure_screen_texture_mobile();
+						copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
+					}
 					AlphaDrawRun run = alpha_runs[ri];
 					run.start += water_count;
 					if (run.count == 0) {
@@ -3779,6 +3880,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 						bool next_is_full_res_run = false;
 						for (uint32_t nj = ri + 1; nj < alpha_runs.size(); ++nj) {
+							if (has_post_alpha_split && nj == split_run_idx) {
+								break;
+							}
 							if (alpha_runs[nj].count == 0) {
 								continue;
 							}
@@ -3891,8 +3995,21 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					draw_reactive_opaque(RENDER_LIST_OPAQUE);
 					draw_reactive_opaque(RENDER_LIST_CUSTOM_FORWARD);
 				}
-				draw_transparents(dl, fb_fmt, 0, true);
-				RD::get_singleton()->draw_list_end();
+				if (has_post_alpha_split) {
+					draw_transparents(dl, fb_fmt, 0, true, water_count, post_alpha_split_idx, true, false);
+					RD::get_singleton()->draw_list_end();
+					ensure_screen_texture_mobile();
+					copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
+					RD::DrawListID dl_post = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_DEFAULT_ALL | stencil_flags, Vector<Color>(), 1.0f, 0, p_render_data->render_region);
+					draw_transparents(dl_post, fb_fmt, 0, true, post_alpha_split_idx, alpha_total, false, true);
+					RD::get_singleton()->draw_list_end();
+					if (dl_post == RD::INVALID_ID) {
+						dl = RD::INVALID_ID;
+					}
+				} else {
+					draw_transparents(dl, fb_fmt, 0, true);
+					RD::get_singleton()->draw_list_end();
+				}
 				if (capture_vfx_frag_ts) {
 					RD::get_singleton()->capture_timestamp("ange_vfx_frag_e");
 				}
@@ -3905,6 +4022,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 		} else if (use_flora_tile_vis && rb->has_flora_translucent()) {
 			draw_transparents(0, 0, 0, true);
+		}
+		if (scene_state.used_screen_texture && !screen_texture_copied_pre_transparent) {
+			ensure_screen_texture_mobile();
+			copy_screen_texture_mobile("Copy Screen Texture");
+			screen_texture_copied_pre_transparent = true;
 		}
 		rb_data->cleared_reactive_mask = empty_mask;
 		rb->set_reactive_mask_empty(empty_mask.is_valid());
