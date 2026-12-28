@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  instance192_inc.glsl                                                  */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 // Private Instance192 raster binding. G cannot publish this set directly: K
 // retains the guarded current/previous records and exact packet read lease.
 #ifdef USE_DOUBLE_PRECISION
@@ -74,6 +104,18 @@ vec4 instance192_row(uint index, uint row, bool previous) {
 	return transforms.data[offset];
 }
 
+#if !defined(USING_MOBILE_RENDERER) || defined(NORMAL_USED) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
+#define INSTANCE192_NEEDS_NORMAL 1
+#else
+#define INSTANCE192_NEEDS_NORMAL 0
+#endif
+
+#if defined(INV_MODEL_MATRIX_USED) || defined(ALPHA_HASH_USED)
+#define INSTANCE192_NEEDS_INVERSE 1
+#else
+#define INSTANCE192_NEEDS_INVERSE 0
+#endif
+
 Instance192Record instance192_read(uint index, bool previous) {
 	Instance192Record record;
 	if (instance64_compact) {
@@ -83,17 +125,52 @@ Instance192Record instance192_read(uint index, bool previous) {
 		vec4 row2 = transforms.data[base + 2u];
 		vec4 packed = transforms.data[base + 3u];
 		record.model = transpose(mat4(row0, row1, row2, vec4(0.0, 0.0, 0.0, 1.0)));
+#if INSTANCE192_NEEDS_NORMAL || INSTANCE192_NEEDS_INVERSE
 		mat3 m3 = mat3(record.model);
-		float det = determinant(m3);
-		if (abs(det) > 1e-12) {
-			mat3 inv3 = inverse(m3);
-			record.normal = transpose(inv3);
+		vec3 c0 = m3[0];
+		vec3 c1 = m3[1];
+		vec3 c2 = m3[2];
+		float l0 = dot(c0, c0);
+		float l1 = dot(c1, c1);
+		float l2 = dot(c2, c2);
+		float d01 = dot(c0, c1);
+		float d02 = dot(c0, c2);
+		float d12 = dot(c1, c2);
+		// Fast path for orthogonal rotation + positive/non-zero scale (billboards/particles):
+		// avoids 3x3 determinant() + inverse() when column basis is orthogonal and non-degenerate.
+		if (min(l0, min(l1, l2)) > 1e-12 &&
+				d01 * d01 <= 1e-8 * l0 * l1 &&
+				d02 * d02 <= 1e-8 * l0 * l2 &&
+				d12 * d12 <= 1e-8 * l1 * l2) {
+			mat3 normal_m = mat3(c0 / l0, c1 / l1, c2 / l2);
+			record.normal = normal_m;
+#if INSTANCE192_NEEDS_INVERSE
+			mat3 inv3 = transpose(normal_m);
 			vec3 inv_t = -(inv3 * vec3(row0.w, row1.w, row2.w));
 			record.inverse_model = mat4(vec4(inv3[0], 0.0), vec4(inv3[1], 0.0), vec4(inv3[2], 0.0), vec4(inv_t, 1.0));
-		} else {
-			record.normal = mat3(1.0);
+#else
 			record.inverse_model = mat4(1.0);
+#endif
+		} else {
+			float det = determinant(m3);
+			if (abs(det) > 1e-12) {
+				mat3 inv3 = inverse(m3);
+				record.normal = transpose(inv3);
+#if INSTANCE192_NEEDS_INVERSE
+				vec3 inv_t = -(inv3 * vec3(row0.w, row1.w, row2.w));
+				record.inverse_model = mat4(vec4(inv3[0], 0.0), vec4(inv3[1], 0.0), vec4(inv3[2], 0.0), vec4(inv_t, 1.0));
+#else
+				record.inverse_model = mat4(1.0);
+#endif
+			} else {
+				record.normal = mat3(1.0);
+				record.inverse_model = mat4(1.0);
+			}
 		}
+#else
+		record.normal = mat3(1.0);
+		record.inverse_model = mat4(1.0);
+#endif
 		record.color = vec4(unpackHalf2x16(floatBitsToUint(packed.x)), unpackHalf2x16(floatBitsToUint(packed.y)));
 		record.custom = vec4(unpackHalf2x16(floatBitsToUint(packed.z)), unpackHalf2x16(floatBitsToUint(packed.w)));
 		record.flags = det < 0.0 ? 5u : 1u;
@@ -102,15 +179,29 @@ Instance192Record instance192_read(uint index, bool previous) {
 	// Invalid history uses current geometry and never fetches stale previous.
 	previous = previous && instance192_has_history(instance192_flags(index));
 	record.model = transpose(mat4(instance192_row(index, 0u, previous), instance192_row(index, 1u, previous), instance192_row(index, 2u, previous), vec4(0.0, 0.0, 0.0, 1.0)));
+#if INSTANCE192_NEEDS_NORMAL
 	record.normal = transpose(mat3(instance192_row(index, 3u, previous).xyz, instance192_row(index, 4u, previous).xyz, instance192_row(index, 5u, previous).xyz));
+#else
+	record.normal = mat3(1.0);
+#endif
+#if INSTANCE192_NEEDS_INVERSE
 	record.inverse_model = transpose(mat4(instance192_row(index, 6u, previous), instance192_row(index, 7u, previous), instance192_row(index, 8u, previous), vec4(0.0, 0.0, 0.0, 1.0)));
+#else
+	record.inverse_model = mat4(1.0);
+#endif
 	record.color = instance192_row(index, 9u, previous);
 	record.custom = instance192_row(index, 10u, previous);
 	record.flags = floatBitsToUint(instance192_row(index, 11u, previous).z);
 	return record;
 }
 
+#undef INSTANCE192_NEEDS_NORMAL
+#undef INSTANCE192_NEEDS_INVERSE
+
 bool instance192_front_facing(bool raster_front, uint flags) {
+	if (instance64_compact) {
+		return raster_front; // Compact Instance64 records always have flags == 1u (never mirrored).
+	}
 	if (!instance192_triangle_topology) {
 		return raster_front; // Ordinary point/line material semantics.
 	}
@@ -118,6 +209,11 @@ bool instance192_front_facing(bool raster_front, uint flags) {
 }
 
 bool instance192_discard_face(bool logical_front) {
+#if defined(USING_MOBILE_RENDERER) && !defined(UBERSHADER)
+	if (instance64_compact) {
+		return false; // Non-ubershader ForwardMobile Instance64 uses hardware raster_state.cull_mode.
+	}
+#endif
 	if (!instance192_triangle_topology) {
 		return false; // Polygon culling does not discard native points/lines.
 	}

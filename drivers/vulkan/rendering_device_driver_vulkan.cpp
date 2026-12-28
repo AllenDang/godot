@@ -1170,7 +1170,6 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDeviceRayQueryFeaturesKHR ray_query_features = {};
 		VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control_features = {};
 		VkPhysicalDeviceMaintenance4Features maintenance_4_features = {};
-		VkPhysicalDeviceVulkanMemoryModelFeatures memory_model_features = {};
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR acceleration_structure_features = {};
 		VkPhysicalDeviceRayTracingPipelineFeaturesKHR raytracing_pipeline_features = {};
 		VkPhysicalDeviceSynchronization2FeaturesKHR sync_2_features = {};
@@ -1254,12 +1253,6 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			maintenance_4_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
 			maintenance_4_features.pNext = next_features;
 			next_features = &maintenance_4_features;
-		}
-
-		if (enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) {
-			memory_model_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
-			memory_model_features.pNext = next_features;
-			next_features = &memory_model_features;
 		}
 
 		if (enabled_device_extension_names.has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
@@ -1882,8 +1875,34 @@ Error RenderingDeviceDriverVulkan::_initialize_allocator() {
 	allocator_info.physicalDevice = physical_device;
 	allocator_info.device = vk_device;
 	allocator_info.instance = context_driver->instance_get();
-	const bool use_1_3_features = physical_device_properties.apiVersion >= VK_API_VERSION_1_3;
-	if (use_1_3_features) {
+	// Match the negotiated Vulkan API version: RenderingContextDriverVulkan creates VkInstance
+	// with app_info.apiVersion == 1.0 on Vulkan 1.0 loaders and 1.2 otherwise. Clamp to the
+	// physical device version and VMA's compile-time VMA_VULKAN_VERSION ceiling (drivers/vulkan/SCsub).
+	uint32_t max_vma_api_version = VK_API_VERSION_1_2;
+#if !defined(USE_VOLK)
+#if defined(ANDROID_ENABLED)
+	max_vma_api_version = VK_API_VERSION_1_0;
+#elif defined(MACOS_ENABLED) || defined(IOS_ENABLED)
+	max_vma_api_version = VK_API_VERSION_1_1;
+#endif
+#endif
+	uint32_t instance_max_version = VK_API_VERSION_1_0;
+	if (PFN_vkEnumerateInstanceVersion enumerate_instance_version = (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion")) {
+		uint32_t inst_ver = VK_API_VERSION_1_0;
+		if (enumerate_instance_version(&inst_ver) == VK_SUCCESS && inst_ver > VK_API_VERSION_1_0) {
+			instance_max_version = VK_API_VERSION_1_2;
+		}
+	}
+	const uint32_t device_major = VK_API_VERSION_MAJOR(physical_device_properties.apiVersion);
+	const uint32_t device_minor = VK_API_VERSION_MINOR(physical_device_properties.apiVersion);
+	uint32_t device_api_version = VK_API_VERSION_1_0;
+	if (device_major > 1 || device_minor >= 2) {
+		device_api_version = VK_API_VERSION_1_2;
+	} else if (device_minor == 1) {
+		device_api_version = VK_API_VERSION_1_1;
+	}
+	allocator_info.vulkanApiVersion = MIN(MIN(device_api_version, instance_max_version), max_vma_api_version);
+	if (enabled_device_extension_names.has(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
 		allocator_info.flags |= VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE5_BIT;
 	}
 	if (buffer_device_address_support) {
@@ -5919,11 +5938,11 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	const bool want_bda = buffer_device_address_support &&
 			has_bda_api &&
 			get_bda_fn != nullptr &&
-			!p_usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) &&
-			(p_usage.has_flag(BUFFER_USAGE_STORAGE_BIT) ||
-					p_usage.has_flag(BUFFER_USAGE_TRANSFER_FROM_BIT) ||
-					p_usage.has_flag(BUFFER_USAGE_TRANSFER_TO_BIT) ||
-					p_usage.has_flag(BUFFER_USAGE_DEVICE_ADDRESS_BIT));
+			(p_usage.has_flag(BUFFER_USAGE_DEVICE_ADDRESS_BIT) ||
+					(!p_usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) &&
+							(p_usage.has_flag(BUFFER_USAGE_STORAGE_BIT) ||
+									p_usage.has_flag(BUFFER_USAGE_TRANSFER_FROM_BIT) ||
+									p_usage.has_flag(BUFFER_USAGE_TRANSFER_TO_BIT))));
 	if (want_bda) {
 		create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	}
@@ -6065,12 +6084,17 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	buf_info->allocation.handle = allocation;
 	buf_info->allocation.size = alloc_info.size;
 	buf_info->size = original_size;
-	buf_info->is_host_visible = (p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU);
+	buf_info->is_host_visible = (p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU || p_allocation_type == MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE);
 	if (want_bda) {
 		VkBufferDeviceAddressInfo addr_info = {};
 		addr_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
 		addr_info.buffer = vk_buffer;
 		buf_info->device_address = get_bda_fn(vk_device, &addr_info);
+		buf_info->has_device_address = (buf_info->device_address != 0);
+		if (buf_info->has_device_address) {
+			MutexLock lock(bda_address_map_mutex);
+			bda_buffers_by_address.insert(buf_info->device_address, buf_info);
+		}
 	}
 
 	return BufferID(buf_info);
@@ -6098,6 +6122,13 @@ bool RenderingDeviceDriverVulkan::buffer_set_texel_format(BufferID p_buffer, Dat
 void RenderingDeviceDriverVulkan::buffer_free(BufferID p_buffer) {
 	BufferInfo *buf_info = (BufferInfo *)p_buffer.id;
 	ERR_FAIL_NULL(buf_info);
+	if (buf_info->has_device_address) {
+		MutexLock lock(bda_address_map_mutex);
+		HashMap<uint64_t, BufferInfo *>::Iterator it = bda_buffers_by_address.find(buf_info->device_address);
+		if (it && it->value == buf_info) {
+			bda_buffers_by_address.remove(it);
+		}
+	}
 	if (buf_info->vk_view) {
 		vkDestroyBufferView(vk_device, buf_info->vk_view, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_BUFFER_VIEW));
 	}
@@ -6213,16 +6244,10 @@ void RenderingDeviceDriverVulkan::buffer_flush(BufferID p_buffer) {
 uint64_t RenderingDeviceDriverVulkan::buffer_get_device_address(BufferID p_buffer) {
 	const BufferInfo *buf_info = (const BufferInfo *)p_buffer.id;
 	ERR_FAIL_NULL_V(buf_info, 0);
-	if (buf_info->device_address != 0) {
-		return buf_info->device_address;
+	if (!buf_info->has_device_address) {
+		return 0;
 	}
-	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, context_driver->functions_get());
-	ERR_FAIL_NULL_V(get_bda_fn, 0);
-	VkBufferDeviceAddressInfo address_info = {};
-	address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-	address_info.pNext = nullptr;
-	address_info.buffer = buf_info->vk_buffer;
-	return get_bda_fn(vk_device, &address_info);
+	return buf_info->device_address;
 }
 
 /*****************/
@@ -8718,6 +8743,7 @@ bool RenderingDeviceDriverVulkan::command_pool_reset(CommandPoolID p_cmd_pool) {
 		}
 	}
 	command_pool->bda_retired_scratch_buffers.clear();
+	command_pool->bda_retired_scratch_bytes = 0;
 
 	return true;
 }
@@ -8743,6 +8769,7 @@ void RenderingDeviceDriverVulkan::command_pool_free(CommandPoolID p_cmd_pool) {
 		}
 	}
 	command_pool->bda_retired_scratch_buffers.clear();
+	command_pool->bda_retired_scratch_bytes = 0;
 	if (command_pool->bda_scratch_buffer.id != 0) {
 		if (command_pool->bda_scratch_mapped != nullptr) {
 			buffer_unmap(command_pool->bda_scratch_buffer);
@@ -8833,16 +8860,16 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin_secondary(CommandBufferID
 
 void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffer) {
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
-	// Vulkan spec 7.9: flush compute shader stores (VK_ACCESS_SHADER_WRITE_BIT) to HOST_VISIBLE
+	// Vulkan spec 7.9: flush compute shader and transfer fallback writes to HOST_VISIBLE
 	// readback buffers once at command-buffer end instead of stalling mid-frame between waves.
 	if (command_buffer->needs_bda_host_read_barrier) {
 		VkMemoryBarrier host_mb = {};
 		host_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		host_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		host_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 		host_mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 				VK_PIPELINE_STAGE_HOST_BIT,
 				0, 1, &host_mb, 0, nullptr, 0, nullptr);
 		command_buffer->needs_bda_host_read_barrier = false;
@@ -11224,9 +11251,10 @@ bool RenderingDeviceDriverVulkan::_bda_scratch_upload(CommandBufferInfo *p_cmd_b
 		return false;
 	}
 	CommandPool *pool = p_cmd_buffer->owner_pool;
-	constexpr uint32_t INITIAL_BDA_SCRATCH_CAPACITY = 256u * 1024u; // 256 KiB initial (grows on demand up to 8 MiB).
-	constexpr uint32_t MAX_BDA_SCRATCH_CAPACITY = 8u * 1024u * 1024u; // 8 MiB max per frame pool.
-	if (unlikely(p_bytes > MAX_BDA_SCRATCH_CAPACITY)) {
+	constexpr uint32_t INITIAL_BDA_SCRATCH_CAPACITY = 256u * 1024u; // 256 KiB initial (grows on demand up to 8 MiB chunk).
+	constexpr uint32_t MAX_BDA_SCRATCH_CHUNK_CAPACITY = 8u * 1024u * 1024u; // 8 MiB max single retained chunk per pool.
+	constexpr uint64_t MAX_BDA_SCRATCH_FRAME_BYTES = 32ull * 1024ull * 1024ull; // 32 MiB bounded per-frame cap across active + retired chunks.
+	if (unlikely(p_bytes > MAX_BDA_SCRATCH_CHUNK_CAPACITY)) {
 		return false;
 	}
 	uint32_t aligned_off = (pool->bda_scratch_offset + 63u) & ~63u;
@@ -11234,17 +11262,24 @@ bool RenderingDeviceDriverVulkan::_bda_scratch_upload(CommandBufferInfo *p_cmd_b
 			(p_bytes > pool->bda_scratch_capacity) ||
 			(aligned_off > pool->bda_scratch_capacity - p_bytes);
 	if (unlikely(need_alloc)) {
-		uint32_t next_cap = pool->bda_scratch_capacity > 0u
-				? MIN(MAX_BDA_SCRATCH_CAPACITY, pool->bda_scratch_capacity * 2u)
-				: INITIAL_BDA_SCRATCH_CAPACITY;
-		while (next_cap < p_bytes && next_cap < MAX_BDA_SCRATCH_CAPACITY) {
-			next_cap = MIN(MAX_BDA_SCRATCH_CAPACITY, next_cap * 2u);
-		}
-		if (next_cap < p_bytes) {
+		const uint64_t used_frame_bytes = uint64_t(pool->bda_scratch_capacity) + pool->bda_retired_scratch_bytes;
+		if (unlikely(used_frame_bytes >= MAX_BDA_SCRATCH_FRAME_BYTES)) {
 			return false;
 		}
-		// Avoid unbounded per-frame growth once already at MAX_BDA_SCRATCH_CAPACITY.
-		if (pool->bda_scratch_buffer.id != 0 && pool->bda_scratch_capacity >= MAX_BDA_SCRATCH_CAPACITY) {
+		const uint64_t remaining_budget = MAX_BDA_SCRATCH_FRAME_BYTES - used_frame_bytes;
+		if (unlikely(uint64_t(p_bytes) > remaining_budget)) {
+			return false;
+		}
+		uint32_t next_cap = pool->bda_scratch_capacity > 0u
+				? MIN(MAX_BDA_SCRATCH_CHUNK_CAPACITY, pool->bda_scratch_capacity * 2u)
+				: INITIAL_BDA_SCRATCH_CAPACITY;
+		while (next_cap < p_bytes && next_cap < MAX_BDA_SCRATCH_CHUNK_CAPACITY) {
+			next_cap = MIN(MAX_BDA_SCRATCH_CHUNK_CAPACITY, next_cap * 2u);
+		}
+		if (uint64_t(next_cap) > remaining_budget) {
+			next_cap = uint32_t(remaining_budget);
+		}
+		if (unlikely(next_cap < p_bytes)) {
 			return false;
 		}
 		BufferID buf = buffer_create(
@@ -11268,6 +11303,7 @@ bool RenderingDeviceDriverVulkan::_bda_scratch_upload(CommandBufferInfo *p_cmd_b
 			// Keep the previous buffer alive until command_pool_reset() so already-recorded
 			// commands in this pool still read valid BDA descriptors.
 			pool->bda_retired_scratch_buffers.push_back({ pool->bda_scratch_buffer, pool->bda_scratch_mapped });
+			pool->bda_retired_scratch_bytes += uint64_t(pool->bda_scratch_capacity);
 		}
 		pool->bda_scratch_buffer = buf;
 		pool->bda_scratch_mapped = mapped;
@@ -11327,7 +11363,7 @@ void RenderingDeviceDriverVulkan::command_clear_buffer(CommandBufferID p_cmd_buf
 }
 
 void RenderingDeviceDriverVulkan::_command_clear_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears, bool p_wrap_compute_barriers) {
-	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
 	ERR_FAIL_NULL(command_buffer);
 	bool any_valid = false;
 	for (uint32_t i = 0; i < p_clears.size(); ++i) {
@@ -11350,6 +11386,7 @@ void RenderingDeviceDriverVulkan::_command_clear_buffer_batch_transfer(CommandBu
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
 				0, 1, &pre, 0, nullptr, 0, nullptr);
 	}
+	bool any_host_visible_dst = false;
 	VkBuffer zero_vk_buf = VK_NULL_HANDLE;
 	for (uint32_t i = 0; i < p_clears.size(); ++i) {
 		const BufferBatchClear &c = p_clears[i];
@@ -11361,6 +11398,9 @@ void RenderingDeviceDriverVulkan::_command_clear_buffer_batch_transfer(CommandBu
 		const bool size_aligned = (c.size == VK_WHOLE_SIZE) || ((c.size & 3ull) == 0ull);
 		if (likely(offset_aligned && size_aligned)) {
 			vkCmdFillBuffer(command_buffer->vk_command_buffer, buf_info->vk_buffer, c.offset, c.size, 0);
+			if (unlikely(buf_info->is_host_visible)) {
+				any_host_visible_dst = true;
+			}
 			continue;
 		}
 		// Vulkan VUID-vkCmdFillBuffer-dstOffset-00025 / size-00028 prohibit non-4B-aligned
@@ -11372,6 +11412,9 @@ void RenderingDeviceDriverVulkan::_command_clear_buffer_batch_transfer(CommandBu
 				: c.size;
 		if (rem == 0ull) {
 			continue;
+		}
+		if (unlikely(buf_info->is_host_visible)) {
+			any_host_visible_dst = true;
 		}
 		if (zero_vk_buf == VK_NULL_HANDLE) {
 			zero_vk_buf = _get_zero_staging_vk_buffer();
@@ -11407,6 +11450,9 @@ void RenderingDeviceDriverVulkan::_command_clear_buffer_batch_transfer(CommandBu
 				ERR_PRINT_ONCE("Vulkan zero staging buffer unavailable for unaligned clear tail.");
 			}
 		}
+	}
+	if (unlikely(any_host_visible_dst)) {
+		command_buffer->needs_bda_host_read_barrier = true;
 	}
 	if (p_wrap_compute_barriers) {
 		VkMemoryBarrier post = {};
@@ -11614,7 +11660,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer(CommandBufferID p_cmd_buff
 }
 
 void RenderingDeviceDriverVulkan::_command_copy_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies, bool p_wrap_compute_barriers) {
-	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
 	ERR_FAIL_NULL(command_buffer);
 
 	bool any_valid = false;
@@ -11642,6 +11688,7 @@ void RenderingDeviceDriverVulkan::_command_copy_buffer_batch_transfer(CommandBuf
 
 	// Coalesce consecutive copies sharing identical (source, destination) buffers into a
 	// single multi-region vkCmdCopyBuffer call while strictly preserving copy order.
+	bool any_host_visible_dst = false;
 	thread_local LocalVector<VkBufferCopy> batched_regions;
 	uint32_t i = 0;
 	while (i < p_copies.size()) {
@@ -11666,10 +11713,16 @@ void RenderingDeviceDriverVulkan::_command_copy_buffer_batch_transfer(CommandBuf
 			const BufferInfo *src_buf_info = (const BufferInfo *)first.source.id;
 			const BufferInfo *dst_buf_info = (const BufferInfo *)first.destination.id;
 			vkCmdCopyBuffer(command_buffer->vk_command_buffer, src_buf_info->vk_buffer, dst_buf_info->vk_buffer, batched_regions.size(), batched_regions.ptr());
+			if (unlikely(dst_buf_info->is_host_visible)) {
+				any_host_visible_dst = true;
+			}
 		}
 		i = j;
 	}
 
+	if (unlikely(any_host_visible_dst)) {
+		command_buffer->needs_bda_host_read_barrier = true;
+	}
 	if (p_wrap_compute_barriers) {
 		VkMemoryBarrier post = {};
 		post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -12088,7 +12141,74 @@ void RenderingDeviceDriverVulkan::command_particles_external_guard_fused_batch(C
 	const uint32_t desc_bytes = desc_count * uint32_t(sizeof(ParticlesExternalGuardFusedDesc));
 	uint64_t desc_addr = 0;
 	if (unlikely(!_bda_scratch_upload(command_buffer, p_descs.ptr(), desc_bytes, &desc_addr))) {
-		ERR_FAIL_MSG("Vulkan BDA scratch upload failed for particles external guard fused batch.");
+		// Defense-in-depth on OOM / scratch cap exhaustion: zero each item's indirect commands
+		// buffer via vkCmdFillBuffer so stale Frame N-1 indirect draw arguments never execute.
+		struct FallbackZeroTarget {
+			VkBuffer vk_buffer = VK_NULL_HANDLE;
+			uint64_t size_bytes = 0;
+			bool is_host_visible = false;
+		};
+		thread_local LocalVector<FallbackZeroTarget> tls_zero_targets;
+		tls_zero_targets.clear();
+		{
+			MutexLock lock(bda_address_map_mutex);
+			for (uint32_t i = 0; i < desc_count; ++i) {
+				const ParticlesExternalGuardFusedDesc &d = p_descs[i];
+				if (d.commands_addr == 0ull || d.commands_words == 0u) {
+					continue;
+				}
+				const BufferInfo *const *found = bda_buffers_by_address.getptr(d.commands_addr);
+				if (found && *found) {
+					const BufferInfo *cmd_buf = *found;
+					const uint64_t fill_bytes = MIN(uint64_t(d.commands_words) * 4ull, cmd_buf->size) & ~3ull;
+					if (fill_bytes > 0ull) {
+						bool merged = false;
+						for (uint32_t j = 0; j < tls_zero_targets.size(); ++j) {
+							if (tls_zero_targets[j].vk_buffer == cmd_buf->vk_buffer) {
+								tls_zero_targets[j].size_bytes = MAX(tls_zero_targets[j].size_bytes, fill_bytes);
+								tls_zero_targets[j].is_host_visible = tls_zero_targets[j].is_host_visible || cmd_buf->is_host_visible;
+								merged = true;
+								break;
+							}
+						}
+						if (!merged) {
+							tls_zero_targets.push_back({ cmd_buf->vk_buffer, fill_bytes, cmd_buf->is_host_visible });
+						}
+					}
+				}
+			}
+		}
+		if (!tls_zero_targets.is_empty()) {
+			VkMemoryBarrier pre = {};
+			pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+			pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+			pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			vkCmdPipelineBarrier(
+					command_buffer->vk_command_buffer,
+					VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+					VK_PIPELINE_STAGE_TRANSFER_BIT,
+					0, 1, &pre, 0, nullptr, 0, nullptr);
+			bool any_hv = p_any_host_visible_dst;
+			for (uint32_t i = 0; i < tls_zero_targets.size(); ++i) {
+				vkCmdFillBuffer(command_buffer->vk_command_buffer, tls_zero_targets[i].vk_buffer, 0, tls_zero_targets[i].size_bytes, 0);
+				if (tls_zero_targets[i].is_host_visible) {
+					any_hv = true;
+				}
+			}
+			VkMemoryBarrier post = {};
+			post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+			post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+			vkCmdPipelineBarrier(
+					command_buffer->vk_command_buffer,
+					VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+					0, 1, &post, 0, nullptr, 0, nullptr);
+			if (unlikely(any_hv)) {
+				command_buffer->needs_bda_host_read_barrier = true;
+			}
+		}
+		ERR_FAIL_MSG("Vulkan BDA scratch upload failed for particles external guard fused batch; zeroed indirect command buffers.");
 	}
 	BdaTransferPushConstants pc{ desc_addr, desc_count, 0u };
 	vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_particles_external_guard_fused_pipeline);

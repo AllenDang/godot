@@ -9930,7 +9930,7 @@ kernel void status_gather_reduce_batch(
 		}
 		NS::Error *pso_err = nullptr;
 		NS::SharedPtr<MTL::ComputePipelineState> pso = NS::TransferPtr(device->newComputePipelineState(fn.get(), &pso_err));
-		if (!pso || pso_err != nullptr) {
+		if (!pso) {
 			return {};
 		}
 		return pso;

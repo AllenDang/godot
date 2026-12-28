@@ -1452,9 +1452,11 @@ void main() {
 		model_normal_matrix = mat3(read_model_matrix);
 	}
 #ifdef USE_INSTANCE192_OUTPUT
+#if defined(MODEL_MATRIX_USED) || defined(MODEL_NORMAL_MATRIX_USED) || defined(INV_MODEL_MATRIX_USED) || defined(NODE_POSITION_WORLD_USED) || defined(NODE_POSITION_VIEW_USED) || defined(ALPHA_HASH_USED)
 	Instance192Record instance192_record = instance192_read(instance192_interp.x, false);
 	read_model_matrix = instance192_record.model;
 	model_normal_matrix = instance192_record.normal;
+#endif
 #endif
 
 #ifdef INV_MODEL_MATRIX_USED

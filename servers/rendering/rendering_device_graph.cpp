@@ -1756,6 +1756,9 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 					if (!_split_command_buffer(r_command_buffer, r_command_buffer_pool, r_current_label_index, r_current_label_level, r_compute_pass_open, true)) {
 						return false;
 					}
+					if (driver_workarounds.avoid_draw_after_compute) {
+						workarounds_state.compute_list_found = true;
+					}
 					driver->command_group_begin(r_command_buffer);
 					driver->command_begin_compute_pass(r_command_buffer);
 					r_compute_pass_open = true;
@@ -2114,17 +2117,31 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 		const uint32_t command_index = p_sorted_commands[i].index;
 		const uint32_t command_data_offset = command_data_offsets[command_index];
 		const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
-		if (i > 0 &&
-				((command->type == RecordedCommand::TYPE_COMPUTE_LIST && _cb_exceeds_compute_budget()) ||
-						(command->type == RecordedCommand::TYPE_DRAW_LIST && _should_split_compute_before_graphics()))) {
-			// Intra-level safety net: multiple independent PrecompiledComputeLists can sit in the
-			// same RDG level and accumulate internal compute barriers/dispatches past the driver cliff,
-			// or precede a draw list in the same level.
+		const bool is_compute_cmd = _is_compute_command(command->type);
+		const bool split_for_compute_after_draw = is_compute_cmd && driver_workarounds.avoid_compute_after_draw && workarounds_state.draw_list_found;
+		bool split_for_draw = false;
+		if (command->type == RecordedCommand::TYPE_DRAW_LIST) {
+			const RecordedDrawListCommand *draw_list_command = reinterpret_cast<const RecordedDrawListCommand *>(command);
+			split_for_draw = draw_list_command->split_cmd_buffer ||
+					(driver_workarounds.avoid_draw_after_compute && workarounds_state.compute_list_found);
+		}
+		const bool split_for_intra_level_budget = i > 0 &&
+				((is_compute_cmd && _cb_exceeds_compute_budget()) ||
+						(command->type == RecordedCommand::TYPE_DRAW_LIST && _should_split_compute_before_graphics()));
+		if (split_for_compute_after_draw || split_for_draw || split_for_intra_level_budget) {
+			// Split into a fresh command buffer before recording this command.
+			// Covers:
+			// - avoid_compute_after_draw (Adreno 6xx) for TYPE_COMPUTE_LIST and BDA compute batch transfers.
+			// - draw_list_command->split_cmd_buffer and avoid_draw_after_compute (Adreno 8xx).
+			// - Intra-level compute budget / compute-before-graphics splits when i > 0.
 			// Between commands in this loop no render pass is active and a command group is open.
 			if (!_split_command_buffer(r_command_buffer, r_command_buffer_pool, r_current_label_index, r_current_label_level, r_compute_pass_open, true)) {
 				return;
 			}
 			driver->command_group_begin(r_command_buffer);
+		}
+		if (is_compute_cmd && driver_workarounds.avoid_draw_after_compute) {
+			workarounds_state.compute_list_found = true;
 		}
 		if (r_compute_pass_open && command_label_count > 0 && (command->label_index != r_current_label_index || p_level != r_current_label_level)) {
 			driver->command_end_compute_pass(r_command_buffer);
@@ -2194,7 +2211,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 			} break;
 			case RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH:
 			case RecordedCommand::TYPE_BUFFER_UPDATE_BATCH: {
-				if (command->type == RecordedCommand::TYPE_BUFFER_UPDATE_BATCH && driver_coalesce_compute_transfers && !r_compute_pass_open) {
+				if (driver_coalesce_compute_transfers && !r_compute_pass_open) {
 					driver->command_begin_compute_pass(r_command_buffer);
 					r_compute_pass_open = true;
 				}
@@ -2278,42 +2295,6 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				_run_raytracing_list_command(r_command_buffer, raytracing_list_command->instruction_data(), raytracing_list_command->instruction_data_size);
 			} break;
 			case RecordedCommand::TYPE_COMPUTE_LIST: {
-				if (driver_workarounds.avoid_compute_after_draw && workarounds_state.draw_list_found) {
-					if (r_compute_pass_open) {
-						driver->command_end_compute_pass(r_command_buffer);
-						r_compute_pass_open = false;
-					}
-					// Avoid compute after draw workaround. Refer to the comment that enables this in the Vulkan driver for more information.
-					workarounds_state.draw_list_found = false;
-					workarounds_state.cb_has_buffer_readback = false;
-					workarounds_state.cb_barrier_count = 0;
-					workarounds_state.cb_compute_dispatch_count = 0;
-
-					// Create or reuse a command buffer and finish recording the current one.
-					driver->command_buffer_end(r_command_buffer);
-
-					while (r_command_buffer_pool.buffers_used >= r_command_buffer_pool.buffers.size()) {
-						RDD::CommandBufferID command_buffer = driver->command_buffer_create(r_command_buffer_pool.pool);
-						RDD::SemaphoreID command_semaphore = driver->semaphore_create();
-						r_command_buffer_pool.buffers.push_back(command_buffer);
-						r_command_buffer_pool.semaphores.push_back(command_semaphore);
-					}
-
-					// Start recording on the next usable command buffer from the pool.
-					uint32_t command_buffer_index = r_command_buffer_pool.buffers_used++;
-					r_command_buffer = r_command_buffer_pool.buffers[command_buffer_index];
-					const bool begun = driver->command_buffer_begin(r_command_buffer);
-					command_buffer_begun.push_back(begun);
-					if (!begun) {
-						command_buffer_begin_failed = true;
-						return;
-					}
-				}
-
-				if (driver_workarounds.avoid_draw_after_compute) {
-					workarounds_state.compute_list_found = true;
-				}
-
 				const RecordedComputeListCommand *compute_list_command = reinterpret_cast<const RecordedComputeListCommand *>(command);
 				if (!r_compute_pass_open) {
 					driver->command_begin_compute_pass(r_command_buffer);
@@ -2330,36 +2311,6 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				}
 
 				const RecordedDrawListCommand *draw_list_command = reinterpret_cast<const RecordedDrawListCommand *>(command);
-				bool should_split = draw_list_command->split_cmd_buffer;
-				if (driver_workarounds.avoid_draw_after_compute && workarounds_state.compute_list_found) {
-					workarounds_state.compute_list_found = false;
-					should_split = true;
-				}
-
-				if (should_split) {
-					workarounds_state.cb_has_buffer_readback = false;
-					workarounds_state.cb_barrier_count = 0;
-					workarounds_state.cb_compute_dispatch_count = 0;
-					// Create or reuse a command buffer and finish recording the current one.
-					driver->command_buffer_end(r_command_buffer);
-
-					while (r_command_buffer_pool.buffers_used >= r_command_buffer_pool.buffers.size()) {
-						RDD::CommandBufferID command_buffer = driver->command_buffer_create(r_command_buffer_pool.pool);
-						RDD::SemaphoreID command_semaphore = driver->semaphore_create();
-						r_command_buffer_pool.buffers.push_back(command_buffer);
-						r_command_buffer_pool.semaphores.push_back(command_semaphore);
-					}
-
-					// Start recording on the next usable command buffer from the pool.
-					uint32_t command_buffer_index = r_command_buffer_pool.buffers_used++;
-					r_command_buffer = r_command_buffer_pool.buffers[command_buffer_index];
-					const bool begun = driver->command_buffer_begin(r_command_buffer);
-					command_buffer_begun.push_back(begun);
-					if (!begun) {
-						command_buffer_begin_failed = true;
-						return;
-					}
-				}
 
 				const VectorView clear_values(draw_list_command->clear_values(), draw_list_command->clear_values_count);
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -2452,6 +2403,7 @@ bool RenderingDeviceGraph::_split_command_buffer(RDD::CommandBufferID &r_command
 	}
 
 	workarounds_state.draw_list_found = false;
+	workarounds_state.compute_list_found = false;
 	workarounds_state.cb_has_buffer_readback = false;
 	workarounds_state.cb_barrier_count = 0;
 	workarounds_state.cb_compute_dispatch_count = 0;

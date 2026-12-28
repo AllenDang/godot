@@ -1180,6 +1180,19 @@ private:
 	RecordHandle _add_draw_list_begin(FramebufferCache *p_framebuffer_cache, RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<AttachmentOperation> p_attachment_stencil_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer);
 	void _run_secondary_command_buffer_task(const SecondaryCommandBuffer *p_secondary);
 	void _wait_for_secondary_command_buffer_tasks();
+	_FORCE_INLINE_ bool _is_compute_command(RecordedCommand::Type p_type) const {
+		if (p_type == RecordedCommand::TYPE_COMPUTE_LIST) {
+			return true;
+		}
+		if (driver_compute_batch_transfers) {
+			return p_type == RecordedCommand::TYPE_BUFFER_CLEAR_BATCH ||
+					p_type == RecordedCommand::TYPE_BUFFER_UPDATE_BATCH ||
+					p_type == RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH ||
+					p_type == RecordedCommand::TYPE_WAVE_STATUS_GATHER ||
+					p_type == RecordedCommand::TYPE_WAVE_STATUS_GATHER_BATCH;
+		}
+		return false;
+	}
 	_FORCE_INLINE_ bool _is_compute_coalesceable_command(RecordedCommand::Type p_type) const {
 		if (p_type == RecordedCommand::TYPE_COMPUTE_LIST) {
 			return true;
@@ -1187,6 +1200,7 @@ private:
 		if (driver_coalesce_compute_transfers) {
 			return p_type == RecordedCommand::TYPE_BUFFER_CLEAR_BATCH ||
 					p_type == RecordedCommand::TYPE_BUFFER_UPDATE_BATCH ||
+					p_type == RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH ||
 					p_type == RecordedCommand::TYPE_WAVE_STATUS_GATHER ||
 					p_type == RecordedCommand::TYPE_WAVE_STATUS_GATHER_BATCH;
 		}
