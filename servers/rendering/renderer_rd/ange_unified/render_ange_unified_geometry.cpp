@@ -1126,6 +1126,15 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		uint32_t ubershader_iterations = disable_ubershaders ? 1 : 2;
 		bool pipeline_valid = false;
 
+		const bool material_set_required = shader->ubo_size > 0 || !shader->texture_uniforms.is_empty();
+		if (material_set_required && (!material_uniform_set.is_valid() || !rd->uniform_set_is_valid(material_uniform_set))) {
+			if constexpr (p_pass_mode == PASS_MODE_SHADOW) {
+				p_params->incomplete_shadow = true;
+			}
+			should_request_redraw = true;
+			continue;
+		}
+
 		while (pipeline_key.ubershader < ubershader_iterations) {
 			uint64_t input_mask = shader->get_vertex_input_mask(pipeline_key.version, pipeline_key.ubershader, pipeline_key.indexed144);
 			if (surf->owner->mesh_instance.is_valid()) {
