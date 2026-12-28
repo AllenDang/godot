@@ -101,6 +101,8 @@ protected:
 	static void release_completion_record(CompletionRecord *p_record);
 
 	std::atomic<uint64_t> next_native_call_serial{ 1 };
+	std::atomic<uint32_t> open_command_buffers{ 0 };
+	std::atomic<uint32_t> submitting_command_buffers{ 0 };
 	uint64_t reserve_native_call_serials(uint32_t p_count);
 	static thread_local uint64_t active_native_serial;
 	static thread_local uint32_t active_native_serial_count;
@@ -489,13 +491,19 @@ protected:
 	bool _enable_debug_labels = false;
 
 	struct MDArgBufferArena {
-		static constexpr uint32_t CHUNK_SIZE = 4u * 1024u * 1024u;
+		static constexpr uint32_t DEFAULT_CHUNK_SIZE = 4u * 1024u * 1024u;
+		static constexpr uint32_t IOS_CHUNK_SIZE = 1u * 1024u * 1024u;
+		static constexpr uint32_t IOS_4GB_CHUNK_SIZE = 512u * 1024u;
 		static constexpr uint32_t BUCKET_COUNT = 8;
 		static constexpr uint32_t BUCKET_SIZES[BUCKET_COUNT] = { 64, 128, 192, 256, 384, 512, 768, 1024 };
 
 		struct Chunk {
 			MetalBuffer buffer;
 			uint32_t head = 0;
+			uint32_t capacity = 0;
+			uint32_t live_count = 0;
+			uint64_t empty_epoch = 0;
+			uint64_t empty_serial = 0;
 		};
 		struct FreeSlot {
 			uint16_t chunk_index = 0;
@@ -504,13 +512,17 @@ protected:
 
 		Mutex mutex;
 		uint32_t min_align = 64;
+		uint32_t chunk_size = DEFAULT_CHUNK_SIZE;
+		uint64_t idle_epoch = 0;
 		LocalVector<Chunk> chunks;
 		LocalVector<FreeSlot> free_lists[BUCKET_COUNT];
 
 		bool allocate(uint32_t p_size, MetalAllocator *p_allocator, MTL::ResourceOptions p_base_hazard_tracking, bool p_debug_labels, MTL::Buffer *&r_buffer, uint32_t &r_offset, uint16_t &r_bucket, uint16_t &r_chunk);
-		void release(uint16_t p_bucket, uint16_t p_chunk, uint32_t p_offset);
+		void release(uint16_t p_bucket, uint16_t p_chunk, uint32_t p_offset, uint64_t p_current_serial);
+		void trim_idle(MetalAllocator *p_allocator, uint64_t p_min_idle_epochs, uint64_t p_min_inflight_serial, uint64_t p_snapshot_next_serial, bool p_all_gpu_idle);
 		void clear(MetalAllocator *p_allocator);
 	} _arg_buffer_arena;
+	void _trim_arg_buffer_arena_idle();
 
 #pragma mark - Copy Queue
 
@@ -602,10 +614,12 @@ public:
 	MTL::ComputePipelineState *get_scatter_clear_bulk_pipeline();
 	MTL::ComputePipelineState *get_status_gather_reduce_pipeline();
 	MTL::ComputePipelineState *get_status_gather_reduce_batch_pipeline();
+	MTL::ComputePipelineState *get_particles_external_guard_fused_batch_pipeline();
 
 private:
 	void _ensure_scatter_transfer_pipelines_initialized();
 	void _ensure_status_gather_reduce_pipelines_initialized();
+	void _ensure_particles_external_guard_fused_batch_pipeline_initialized();
 	Mutex scatter_transfer_pipelines_mutex;
 	NS::SharedPtr<MTL::ComputePipelineState> scatter_copy_pipeline;
 	NS::SharedPtr<MTL::ComputePipelineState> scatter_clear_small_pipeline;
@@ -620,6 +634,10 @@ private:
 	std::atomic<MTL::ComputePipelineState *> status_gather_reduce_pipeline_raw{ nullptr };
 	std::atomic<MTL::ComputePipelineState *> status_gather_reduce_batch_pipeline_raw{ nullptr };
 	std::atomic<bool> status_gather_reduce_pipeline_attempted{ false };
+	Mutex particles_external_guard_fused_batch_pipeline_mutex;
+	NS::SharedPtr<MTL::ComputePipelineState> particles_external_guard_fused_batch_pipeline;
+	std::atomic<MTL::ComputePipelineState *> particles_external_guard_fused_batch_pipeline_raw{ nullptr };
+	std::atomic<bool> particles_external_guard_fused_batch_pipeline_attempted{ false };
 
 protected:
 	virtual Error _create_device();
@@ -930,6 +948,8 @@ public:
 			CommandBufferID p_cmd_buffer,
 			VectorView<WaveStatusGatherBatchItem> p_items,
 			VectorView<WaveStatusGatherDesc> p_all_gathers) override final;
+	virtual bool supports_particles_external_guard_fused_batch() const override final;
+	virtual void command_particles_external_guard_fused_batch(CommandBufferID p_cmd_buffer, VectorView<ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst) override final;
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) override final;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) override final;

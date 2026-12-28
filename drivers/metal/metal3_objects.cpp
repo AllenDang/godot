@@ -72,6 +72,10 @@ MDCommandBuffer::MDCommandBuffer(MTL::CommandQueue *p_queue, ::RenderingDeviceDr
 }
 
 MDCommandBuffer::~MDCommandBuffer() {
+	if (tracked_open && device_driver != nullptr) {
+		device_driver->open_command_buffers.fetch_sub(1u, std::memory_order_acq_rel);
+		tracked_open = false;
+	}
 	_cancel_pending_wave_completions();
 }
 
@@ -258,6 +262,10 @@ void MDCommandBuffer::_begin() {
 	_cancel_pending_wave_completions();
 	queue_order_wait_value = 0;
 	state_begin = true;
+	if (!tracked_open && device_driver != nullptr) {
+		device_driver->open_command_buffers.fetch_add(1u, std::memory_order_acq_rel);
+		tracked_open = true;
+	}
 	_fence_wait_current_level = false;
 	compute.barrier_since_last_compute_write = false;
 	binding_cache.clear();
@@ -326,6 +334,10 @@ void MDCommandBuffer::_commit() {
 	commandBuffer.reset();
 	queue_order_wait_value = 0;
 	state_begin = false;
+	if (tracked_open && device_driver != nullptr) {
+		device_driver->open_command_buffers.fetch_sub(1u, std::memory_order_acq_rel);
+		tracked_open = false;
+	}
 }
 
 MTL::CommandBuffer *MDCommandBuffer::command_buffer() {
@@ -543,23 +555,7 @@ void MDCommandBuffer::bind_pipeline(RDD::PipelineID p_pipeline) {
 			}
 			compute.mark_uniforms_dirty();
 			compute.pipeline = cp;
-			bool writes_tex = false;
-			if (const MDComputeShader *cshader = compute.pipeline->shader; cshader != nullptr) {
-				for (uint32_t s = 0; s < uint32_t(cshader->sets.size()) && !writes_tex; ++s) {
-					const LocalVector<UniformInfo> &uniforms = cshader->sets[s].uniforms;
-					for (uint32_t u = 0; u < uniforms.size(); ++u) {
-						const UniformInfo &ui = uniforms[u];
-						if ((ui.usage & MTL::ResourceUsageWrite) != 0 &&
-								(ui.dataType == MTL::DataTypeTexture ||
-										ui.slot.texture != UINT32_MAX ||
-										ui.arg_buffer.texture != UINT32_MAX)) {
-							writes_tex = true;
-							break;
-						}
-					}
-				}
-			}
-			compute.current_pipeline_writes_texture = writes_tex;
+			compute.current_pipeline_writes_texture = (cp->shader != nullptr && cp->shader->writes_texture);
 		}
 	}
 }
@@ -742,11 +738,11 @@ void MDCommandBuffer::clear_buffer_batch(VectorView<RDD::BufferBatchClear> p_cle
 			static constexpr uint64_t SMALL_CLEAR_MAX_BYTES = 1024ull;
 			static constexpr uint64_t SMALL_CLEAR_CHUNK_BYTES = 256ull;
 			static constexpr uint64_t BULK_CLEAR_CHUNK_BYTES = 4096ull;
-			static constexpr uint32_t MAX_SMALL_CLEAR_DESCS = 16384u; // 256 KiB scratch (<= MDRingBuffer::DEFAULT_BUFFER_SIZE)
+			static constexpr uint32_t MAX_SMALL_CLEAR_DESCS = 16384u; // 256 KiB scratch
 			static constexpr uint32_t MAX_BULK_CLEAR_DESCS = 16384u; // 256 KiB scratch, up to 64 MiB bulk clear per batch
-			static_assert(MAX_SMALL_CLEAR_DESCS * sizeof(ScatterClearDesc) <= MDRingBuffer::DEFAULT_BUFFER_SIZE,
+			static_assert(MAX_SMALL_CLEAR_DESCS * sizeof(ScatterClearDesc) <= MDRingBuffer::MAX_SINGLE_ALLOCATION_SIZE,
 					"Small clear descriptor table must fit in a single MDRingBuffer segment");
-			static_assert(MAX_BULK_CLEAR_DESCS * sizeof(ScatterClearDesc) <= MDRingBuffer::DEFAULT_BUFFER_SIZE,
+			static_assert(MAX_BULK_CLEAR_DESCS * sizeof(ScatterClearDesc) <= MDRingBuffer::MAX_SINGLE_ALLOCATION_SIZE,
 					"Bulk clear descriptor table must fit in a single MDRingBuffer segment");
 
 			thread_local LocalVector<ScatterClearDesc> tls_small_descs;
@@ -1900,8 +1896,8 @@ bool MDCommandBuffer::wave_status_gather_batch(
 				const uint64_t waves_bytes64 = uint64_t(gpu_wave_count) * uint64_t(sizeof(StatusGatherBatchWaveHeader));
 				const uint32_t total_descs = tls_descs.size();
 				const uint64_t descs_bytes64 = uint64_t(total_descs) * uint64_t(sizeof(StatusGatherGpuDesc));
-				if (likely(waves_bytes64 <= MDRingBuffer::DEFAULT_BUFFER_SIZE &&
-							descs_bytes64 <= MDRingBuffer::DEFAULT_BUFFER_SIZE)) {
+				if (likely(waves_bytes64 <= MDRingBuffer::MAX_SINGLE_ALLOCATION_SIZE &&
+							descs_bytes64 <= MDRingBuffer::MAX_SINGLE_ALLOCATION_SIZE)) {
 					MDRingBuffer::Allocation waves_alloc = _scratch.allocate(uint32_t(waves_bytes64));
 					MDRingBuffer::Allocation descs_alloc;
 					bool alloc_ok = waves_alloc.is_valid();
@@ -2011,6 +2007,71 @@ bool MDCommandBuffer::wave_status_gather_batch(
 		}
 	}
 	return true;
+}
+
+void MDCommandBuffer::particles_external_guard_fused_batch(VectorView<RDD::ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst) {
+	(void)p_any_host_visible_dst;
+	const uint32_t total_count = p_descs.size();
+	if (unlikely(total_count == 0u)) {
+		return;
+	}
+	if (unlikely(sync_mode != RDM::SyncMode::Barriers || !device_driver->get_device_properties().features.supports_gpu_address)) {
+		ERR_FAIL_MSG("Metal 3 particles external guard fused batch requires Barriers mode and GPU address support.");
+	}
+	MTL::ComputePipelineState *pso = device_driver->get_particles_external_guard_fused_batch_pipeline();
+	ERR_FAIL_NULL_MSG(pso, "Metal 3 particles external guard fused batch pipeline is unavailable.");
+
+	static_assert(sizeof(RDD::ParticlesExternalGuardFusedDesc) == 144, "ParticlesExternalGuardFusedDesc must match MSL GuardFusedDesc size");
+	constexpr uint32_t MAX_DESCS_PER_CHUNK = MDRingBuffer::MAX_SINGLE_ALLOCATION_SIZE / uint32_t(sizeof(RDD::ParticlesExternalGuardFusedDesc));
+	static_assert(MAX_DESCS_PER_CHUNK > 0u, "MDRingBuffer::MAX_SINGLE_ALLOCATION_SIZE must hold at least one guard descriptor");
+
+	struct ChunkAlloc {
+		MDRingBuffer::Allocation alloc;
+		uint32_t count = 0;
+	};
+	thread_local LocalVector<ChunkAlloc> tls_chunks;
+	tls_chunks.clear();
+	for (uint32_t off = 0u; off < total_count; off += MAX_DESCS_PER_CHUNK) {
+		const uint32_t cnt = MIN(MAX_DESCS_PER_CHUNK, total_count - off);
+		const uint32_t bytes = cnt * uint32_t(sizeof(RDD::ParticlesExternalGuardFusedDesc));
+		MDRingBuffer::Allocation alloc = _scratch.allocate(bytes);
+		if (unlikely(!alloc.is_valid())) {
+			ERR_FAIL_MSG("Metal 3 ring buffer allocation failed for particles external guard fused batch.");
+		}
+		memcpy(alloc.ptr, p_descs.ptr() + off, bytes);
+		tls_chunks.push_back({ alloc, cnt });
+	}
+
+	compute_begin_pass();
+	MTL::ComputeCommandEncoder *enc = compute.encoder.get();
+	if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
+		_encode_residency(enc);
+	}
+	enc->setComputePipelineState(pso);
+	const uint32_t tg_x = MAX(1u, MIN(64u, uint32_t(pso->maxTotalThreadsPerThreadgroup())));
+	for (uint32_t ci = 0u; ci < tls_chunks.size(); ++ci) {
+		const ChunkAlloc &chunk = tls_chunks[ci];
+		enc->setBuffer(chunk.alloc.buffer, chunk.alloc.offset, 0);
+		enc->setBytes(&chunk.count, sizeof(uint32_t), 1);
+		enc->dispatchThreadgroups(MTL::Size((chunk.count + tg_x - 1u) / tg_x, 1, 1), MTL::Size(tg_x, 1, 1));
+	}
+	compute.barrier_since_last_compute_write = false;
+
+	compute.pipeline = nullptr;
+	compute.current_pipeline_writes_texture = false;
+	compute.dirty.set_flag(ComputeState::DIRTY_PIPELINE);
+	compute.dirty.clear_flag(ComputeState::DIRTY_PUSH);
+	push_constant_binding = MetalPushConstantBinding();
+	push_constant_data_len = 0;
+	compute.uniform_sets.clear();
+	compute.uniform_set_mask = 0;
+	compute.dynamic_offsets = 0;
+	compute.dirty.clear_flag(ComputeState::DIRTY_UNIFORMS);
+	memset(compute.bound_arg_buffers, 0, sizeof(compute.bound_arg_buffers));
+	memset(compute.bound_arg_offsets, 0, sizeof(compute.bound_arg_offsets));
+	compute.last_push_binding = UINT32_MAX;
+	compute.last_push_len = 0;
+	binding_cache.clear();
 }
 
 void MDCommandBuffer::copy_texture(RDD::TextureID p_src_texture, RDD::TextureID p_dst_texture, VectorView<RDD::TextureCopyRegion> p_regions) {
@@ -3582,6 +3643,7 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers(MDUniformSet *p_set, MDSha
 		// Allocate from the ring buffer.
 		uint32_t buffer_size = p_set->arg_buffer_data.size();
 		MDRingBuffer::Allocation alloc = allocate_arg_buffer(buffer_size);
+		ERR_FAIL_COND(!alloc.is_valid());
 
 		// Copy the base argument buffer data.
 		memcpy(alloc.ptr, p_set->arg_buffer_data.ptr(), buffer_size);
@@ -3779,6 +3841,7 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers_compute(MDUniformSet *p_se
 		// Allocate from the ring buffer.
 		uint32_t buffer_size = p_set->arg_buffer_data.size();
 		MDRingBuffer::Allocation alloc = allocate_arg_buffer(buffer_size);
+		ERR_FAIL_COND(!alloc.is_valid());
 
 		// Copy the base argument buffer data.
 		memcpy(alloc.ptr, p_set->arg_buffer_data.ptr(), buffer_size);

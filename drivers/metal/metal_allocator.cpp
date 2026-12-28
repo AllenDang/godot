@@ -30,6 +30,8 @@
 
 #include "drivers/metal/metal_allocator.h"
 
+#include "core/os/os.h"
+
 namespace {
 
 class SpinLockGuard {
@@ -126,23 +128,27 @@ bool _is_tight_4gb_ios_device(MTL::Device *p_device) {
 	return false;
 #endif
 }
+
+bool _use_tight_4gb_ios_shared_2mb(MTL::Device *p_device) {
+	if (!_is_tight_4gb_ios_device(p_device)) {
+		return false;
+	}
+	static const bool force_4mb = (OS::get_singleton() != nullptr && OS::get_singleton()->get_environment("GODOT_METAL_SHARED_BLOCK_4MB") == "1");
+	return !force_4mb;
+}
 } // namespace
 
 std::atomic<uint64_t> MetalHeapAllocator::total_buffer_recycle_hits{ 0 };
 
 uint64_t MetalHeapAllocator::_preferred_block_size(uint32_t p_pool) const {
-#if defined(IOS_ENABLED)
-	const bool tight_4gb_ios = (device != nullptr && device->recommendedMaxWorkingSetSize() <= 3ull * 1024 * 1024 * 1024);
-#else
-	const bool tight_4gb_ios = false;
-#endif
+	const bool tight_4gb_ios = _is_tight_4gb_ios_device(device);
 	if (local_device || tight_4gb_ios) {
 		switch (p_pool) {
 			case POOL_PRIVATE:
 				return tight_4gb_ios ? (2ull * 1024 * 1024) : (8ull * 1024 * 1024);
 			case POOL_SHARED:
 			case POOL_SHARED_WC:
-				return 4ull * 1024 * 1024;
+				return _use_tight_4gb_ios_shared_2mb(device) ? (2ull * 1024 * 1024) : (4ull * 1024 * 1024);
 			case POOL_PRIVATE_SMALL:
 			case POOL_SHARED_SMALL:
 			case POOL_SHARED_WC_SMALL:
@@ -523,14 +529,16 @@ MetalBuffer MetalHeapAllocator::new_buffer(NS::UInteger p_length, MTL::ResourceO
 	MetalBuffer result;
 	MTL::Heap *heap = nullptr;
 	uint64_t dedicated_threshold = _preferred_block_size(pool_index) / 2;
-#if defined(IOS_ENABLED)
-	if (pool_index == POOL_PRIVATE && device != nullptr && device->recommendedMaxWorkingSetSize() <= (3ull << 30)) {
+	if (pool_index == POOL_PRIVATE && _is_tight_4gb_ios_device(device)) {
 		// W55: On tight 4 GB iOS devices, route >512 KiB GPU-private buffers to exact-sized
 		// dedicated heaps so [FROZEN_ALIAS]-evicted 512 KiB-2 MiB slabs immediately return
 		// backing pages instead of pinning 4 MiB shared placement blocks.
 		dedicated_threshold = MIN(dedicated_threshold, 512ull * 1024);
+	} else if ((pool_index == POOL_SHARED || pool_index == POOL_SHARED_WC) && _use_tight_4gb_ios_shared_2mb(device)) {
+		// On tight 4 GB iOS devices, also route >512 KiB shared buffers to exact-sized
+		// dedicated heaps so transient 512 KiB-1 MiB shared allocations do not pin 2 MiB blocks.
+		dedicated_threshold = MIN(dedicated_threshold, 512ull * 1024);
 	}
-#endif
 	if (sa.size > dedicated_threshold) {
 		if (!_dedicated_allocate(pool_index, sa.size, result.allocation, heap)) {
 			return result;

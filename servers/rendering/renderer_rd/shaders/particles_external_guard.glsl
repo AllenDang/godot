@@ -390,7 +390,9 @@ uint validate_record(uint ordinal, bool previous, out uint first_failure) {
 			vec2 world_x = affine_interval(row0, x, y, z, numeric_valid);
 			vec2 world_y = affine_interval(row1, x, y, z, numeric_valid);
 			vec2 world_z = affine_interval(row2, x, y, z, numeric_valid);
-			bool inside_cull = contained(world_x, world_y, world_z, proof.cull_min.xyz, proof.cull_max.xyz);
+			// Frame N-1 motion-history records live in Frame N-1's world volume (validated
+			// against previous_decl_min..previous_decl_max), not Frame N's recentered cull box.
+			bool inside_cull = previous || contained(world_x, world_y, world_z, proof.cull_min.xyz, proof.cull_max.xyz);
 			// Inverse each corner interval separately. Never inverse a collapsed world AABB.
 			if (proof.source_accessor.w == 2u) {
 				vec4 inverse0 = previous ? proof.previous_host_inverse_rows[0] : proof.current_host_inverse_rows[0];
