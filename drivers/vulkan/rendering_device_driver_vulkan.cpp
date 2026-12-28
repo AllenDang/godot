@@ -9337,8 +9337,28 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	if (swappy_frame_pacer_enable) {
 		SwappyVk_initAndGetRefreshCycleDuration(get_jni_env(), static_cast<OS_Android *>(OS::get_singleton())->get_godot_java()->get_activity(), physical_device,
 				vk_device, swap_chain->vk_swapchain, &swap_chain->refresh_duration);
+		// When recreating the swapchain after returning from an external Activity (e.g. Android SAF
+		// file picker), the display may still be transitioning back from 60 Hz. Prefer the shortest
+		// supported refresh period so Swappy does not lock a high-refresh panel down to 60 Hz.
+		int supported_count = SwappyVk_getSupportedRefreshPeriodsNS(nullptr, 0, swap_chain->vk_swapchain);
+		if (supported_count > 0) {
+			TightLocalVector<uint64_t> supported_periods;
+			supported_periods.resize(supported_count);
+			int fetched = MIN(SwappyVk_getSupportedRefreshPeriodsNS(supported_periods.ptr(), supported_count, swap_chain->vk_swapchain), supported_count);
+			uint64_t best_period = swap_chain->refresh_duration;
+			for (int i = 0; i < fetched; i++) {
+				if (supported_periods[i] > 0 && (best_period == 0 || supported_periods[i] < best_period)) {
+					best_period = supported_periods[i];
+				}
+			}
+			if (best_period > 0 && (swap_chain->refresh_duration == 0 || best_period < swap_chain->refresh_duration)) {
+				swap_chain->refresh_duration = best_period;
+			}
+		}
 		SwappyVk_setWindow(vk_device, swap_chain->vk_swapchain, static_cast<OS_Android *>(OS::get_singleton())->get_native_window());
-		SwappyVk_setSwapIntervalNS(vk_device, swap_chain->vk_swapchain, swap_chain->refresh_duration);
+		const int max_fps = Engine::get_singleton() ? Engine::get_singleton()->get_max_fps() : 0;
+		const uint64_t max_time = max_fps > 0 ? uint64_t((1000.0 * 1000.0 * 1000.0) / max_fps) : 0;
+		SwappyVk_setSwapIntervalNS(vk_device, swap_chain->vk_swapchain, MAX(swap_chain->refresh_duration, max_time));
 
 		enum SwappyModes {
 			PIPELINE_FORCED_ON,

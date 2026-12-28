@@ -52,6 +52,12 @@ internal class VkThread(private val vkSurfaceView: VkSurfaceView, private val vk
 	private val eventQueue = ArrayList<Runnable>()
 
 	/**
+	 * Callbacks passed by [android.view.SurfaceHolder.Callback2.surfaceRedrawNeededAsync]
+	 * waiting for the first frame to be drawn onto a recreated or resized surface.
+	 */
+	private val pendingFinishDrawing = ArrayList<Runnable>()
+
+	/**
 	 * Used to synchronize interaction with other threads (e.g: main thread).
 	 */
 	private val lock = ReentrantLock()
@@ -64,6 +70,7 @@ internal class VkThread(private val vkSurfaceView: VkSurfaceView, private val vk
 	private var hasSurface = false
 	private var width = 0
 	private var height = 0
+	private var frameDrawGeneration = 0L
 
 	/**
 	 * Determine when drawing can occur on the thread. This usually occurs after the
@@ -72,14 +79,31 @@ internal class VkThread(private val vkSurfaceView: VkSurfaceView, private val vk
 	private val readyToDraw
 		get() = hasSurface && resumed
 
+	private fun drainPendingFinishDrawingLocked(): List<Runnable> {
+		if (pendingFinishDrawing.isEmpty()) {
+			return emptyList()
+		}
+		val callbacks = ArrayList(pendingFinishDrawing)
+		pendingFinishDrawing.clear()
+		return callbacks
+	}
+
+	private fun runFinishDrawingCallbacks(callbacks: List<Runnable>) {
+		for (callback in callbacks) {
+			callback.run()
+		}
+	}
+
 	private fun threadExiting() {
-		lock.withLock {
+		val callbacks = lock.withLock {
 			Log.d(TAG, "Exiting render thread")
 			vkRenderer.onRenderThreadExiting()
 
 			exited = true
 			lockCondition.signalAll()
+			drainPendingFinishDrawingLocked()
 		}
+		runFinishDrawingCallbacks(callbacks)
 	}
 
 	/**
@@ -148,10 +172,12 @@ internal class VkThread(private val vkSurfaceView: VkSurfaceView, private val vk
 	 * Invoked when the app pauses.
 	 */
 	fun onPause() {
-		lock.withLock {
+		val callbacks = lock.withLock {
 			resumed = false
 			lockCondition.signalAll()
+			drainPendingFinishDrawingLocked()
 		}
+		runFinishDrawingCallbacks(callbacks)
 	}
 
 	/**
@@ -180,9 +206,60 @@ internal class VkThread(private val vkSurfaceView: VkSurfaceView, private val vk
 	 * Invoked when the [android.view.Surface] is no longer available.
 	 */
 	fun onSurfaceDestroyed() {
-		lock.withLock {
+		val callbacks = lock.withLock {
 			hasSurface = false
 			lockCondition.signalAll()
+			drainPendingFinishDrawingLocked()
+		}
+		runFinishDrawingCallbacks(callbacks)
+	}
+
+	/**
+	 * Requests that [finishDrawing] be invoked once the next frame has finished drawing
+	 * onto the current surface, allowing WindowManager to synchronize surface transitions
+	 * without exposing an undrawn black frame.
+	 */
+	fun requestRedrawAndNotify(finishDrawing: Runnable) {
+		if (currentThread() == this) {
+			finishDrawing.run()
+			return
+		}
+		val runImmediately = lock.withLock {
+			if (shouldExit || exited || !hasSurface) {
+				true
+			} else {
+				pendingFinishDrawing.add(finishDrawing)
+				lockCondition.signalAll()
+				false
+			}
+		}
+		if (runImmediately) {
+			finishDrawing.run()
+		}
+	}
+
+	/**
+	 * Bounded synchronous fallback for pre-API 26 [android.view.SurfaceHolder.Callback2.surfaceRedrawNeeded].
+	 */
+	fun requestRedrawAndWait(timeoutMs: Long = 500L) {
+		if (currentThread() == this) {
+			return
+		}
+		lock.withLock {
+			if (shouldExit || exited || !readyToDraw) {
+				return
+			}
+			val startGeneration = frameDrawGeneration
+			var remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+			lockCondition.signalAll()
+			while (!shouldExit && !exited && readyToDraw && frameDrawGeneration == startGeneration && remainingNanos > 0L) {
+				try {
+					remainingNanos = lockCondition.awaitNanos(remainingNanos)
+				} catch (_: InterruptedException) {
+					currentThread().interrupt()
+					return
+				}
+			}
 		}
 	}
 
@@ -193,6 +270,7 @@ internal class VkThread(private val vkSurfaceView: VkSurfaceView, private val vk
 		try {
 			while (true) {
 				var event: Runnable? = null
+				var finishDrawingCallbacks: List<Runnable> = emptyList()
 				lock.withLock {
 					while (true) {
 						// Code path for exiting the thread loop.
@@ -220,6 +298,9 @@ internal class VkThread(private val vkSurfaceView: VkSurfaceView, private val vk
 									surfaceChanged = false
 								}
 
+								// Snapshot pending surface redraw callbacks that will be satisfied by this frame.
+								finishDrawingCallbacks = drainPendingFinishDrawingLocked()
+
 								// Break out of the loop so drawing can occur without holding onto the lock.
 								break
 							}
@@ -239,7 +320,15 @@ internal class VkThread(private val vkSurfaceView: VkSurfaceView, private val vk
 				}
 
 				// Draw only when there no more queued events.
-				vkRenderer.onVkDrawFrame()
+				try {
+					vkRenderer.onVkDrawFrame()
+				} finally {
+					lock.withLock {
+						frameDrawGeneration++
+						lockCondition.signalAll()
+					}
+					runFinishDrawingCallbacks(finishDrawingCallbacks)
+				}
 			}
 		} catch (ex: InterruptedException) {
 			Log.i(TAG, "InterruptedException", ex)
