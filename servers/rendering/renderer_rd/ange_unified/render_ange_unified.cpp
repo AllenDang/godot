@@ -1591,6 +1591,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	// Fill lists: RENDER_LIST_OPAQUE (Subpass 0 G-Buffer), RENDER_LIST_CUSTOM_FORWARD (Subpass 2), RENDER_LIST_ALPHA (Subpass 2)
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, is_reflection_probe || use_msaa ? PASS_MODE_COLOR : PASS_MODE_GBUFFER, false, prepare_deferred_fog, &generated_surfaces);
+	bool has_late_particle_depth_phase = false;
 	if (!is_reflection_probe && rb.is_valid()) {
 		RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton();
 		RendererRD::ParticlesCollisionSceneRD *collision_scene = ps ? ps->get_collision_scene_rd() : nullptr;
@@ -1598,7 +1599,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		const bool has_late_transparent_depth_phase = GDExtensionDeviceExit::has_active_late_transparent_depth_phase(RD::get_singleton(), scene_viewport);
 		if (has_late_transparent_depth_phase ||
 				(collision_scene && collision_scene->has_pending_depth_snapshot_request(scene_viewport, frame))) {
-			scene_state.used_depth_texture = true;
+			has_late_particle_depth_phase = true;
+			// On MSAA, dispatch_late_particle_collision_phase needs a 1x resolved depth copy
+			// (RB_TEX_BACK_DEPTH). On non-MSAA, it samples RB_TEX_DEPTH directly (with cached
+			// depth slice for D24S8/D32S8) into the collision snapshot without paying for a
+			// redundant full-res RB_TEX_BACK_DEPTH copy pass.
+			if (use_msaa) {
+				scene_state.used_depth_texture = true;
+			}
 		}
 		if (ps && p_render_data->instances && has_late_transparent_depth_phase) {
 			bool ext_screen_tex = false;
@@ -2015,10 +2023,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			break;
 		}
 	}
-	// Keep scene_state.used_depth_texture separate from has_half_res_external_alpha so standalone
-	// color-only half-res composite can sample RB_TEX_DEPTH directly into half_depth_fb and
-	// color_only_fb without paying for an extra full-resolution RB_TEX_BACK_DEPTH copy pass.
-	const bool other_split = screen_air || scene_state.used_lake || scene_state.used_linear_hiz || compact_export || using_engine_taau || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || has_half_res_external_alpha || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha);
+	// Keep scene_state.used_depth_texture separate from has_half_res_external_alpha and
+	// has_late_particle_depth_phase so non-MSAA standalone color-only half-res composite and
+	// late particle collision depth snapshots can sample RB_TEX_DEPTH directly without paying
+	// for an extra full-resolution RB_TEX_BACK_DEPTH copy pass.
+	const bool other_split = screen_air || scene_state.used_lake || scene_state.used_linear_hiz || compact_export || using_engine_taau || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || has_half_res_external_alpha || has_late_particle_depth_phase || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha);
 
 	const bool override_depth = use_msaa && render_target.is_valid() && texture_storage->render_target_get_override_depth(render_target).is_valid();
 	const bool resolve_depth = use_msaa && !is_reflection_probe &&

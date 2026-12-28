@@ -602,6 +602,8 @@ void ParticlesCollisionSceneRD::shutdown() {
 
 	Ref<SphereSnapshot> snap_to_drop;
 	LocalVector<Ref<DepthSnapshotGeneration>> depth_to_drop;
+	LocalVector<RID> copy_cache_usets_to_clean;
+	LocalVector<RID> copy_cache_slices_to_clean;
 	Ref<LiveDeviceGuard> guard_to_retire;
 	RenderingDevice *rd_to_clean = nullptr;
 	StandaloneNearestCopyPipeline copy_to_clean;
@@ -616,7 +618,9 @@ void ParticlesCollisionSceneRD::shutdown() {
 		}
 		dummy_normal_to_clean = dummy_normal_texture;
 		dummy_normal_texture = RID();
+		drain_retired_copy_cache_locked(copy_cache_usets_to_clean, copy_cache_slices_to_clean);
 		for (KeyValue<uint64_t, ViewportDepthSlot> &kv : depth_snapshots_by_viewport) {
+			extract_all_copy_cache_rids(kv.value.copy_cache, copy_cache_usets_to_clean, copy_cache_slices_to_clean);
 			if (kv.value.current_snapshot.is_valid()) {
 				depth_to_drop.push_back(kv.value.current_snapshot);
 			}
@@ -658,6 +662,7 @@ void ParticlesCollisionSceneRD::shutdown() {
 			depth_to_drop[i]->release_gpu_resources();
 		}
 		if (rd_to_clean) {
+			release_copy_cache_rids(rd_to_clean, copy_cache_usets_to_clean, copy_cache_slices_to_clean);
 			if (dummy_normal_to_clean.is_valid()) {
 				(void)GDExtensionDeviceExit::production_persistent_sets_evict_for_external_rids_rt(rd_to_clean, &dummy_normal_to_clean, 1);
 				rd_to_clean->free_rid(dummy_normal_to_clean);
@@ -755,17 +760,93 @@ void ParticlesCollisionSceneRD::release_retired_depth_snapshots(LocalVector<Ref<
 	}
 }
 
+void ParticlesCollisionSceneRD::extract_depth_copy_cache_rids(ViewportDepthSlot::CopySourceCache &r_cache, LocalVector<RID> &r_usets, LocalVector<RID> &r_slices) {
+	if (r_cache.depth_uset.is_valid()) {
+		r_usets.push_back(r_cache.depth_uset);
+	}
+	if (r_cache.temp_slice.is_valid()) {
+		r_slices.push_back(r_cache.temp_slice);
+	}
+	r_cache.src_depth_rid = RID();
+	r_cache.temp_slice = RID();
+	r_cache.depth_uset = RID();
+	r_cache.depth_shader = RID();
+	r_cache.depth_sampler = RID();
+	r_cache.src_depth_width = 0;
+	r_cache.src_depth_height = 0;
+	r_cache.src_depth_format = 0;
+	r_cache.src_depth_texture_type = 0;
+	r_cache.src_depth_array_layers = 0;
+	r_cache.uses_temp_slice = false;
+}
+
+void ParticlesCollisionSceneRD::extract_normal_copy_cache_rids(ViewportDepthSlot::CopySourceCache &r_cache, LocalVector<RID> &r_usets) {
+	if (r_cache.normal_uset.is_valid()) {
+		r_usets.push_back(r_cache.normal_uset);
+	}
+	r_cache.src_normal_rid = RID();
+	r_cache.normal_uset = RID();
+	r_cache.normal_shader = RID();
+	r_cache.normal_sampler = RID();
+}
+
+void ParticlesCollisionSceneRD::extract_all_copy_cache_rids(ViewportDepthSlot::CopySourceCache &r_cache, LocalVector<RID> &r_usets, LocalVector<RID> &r_slices) {
+	extract_depth_copy_cache_rids(r_cache, r_usets, r_slices);
+	extract_normal_copy_cache_rids(r_cache, r_usets);
+}
+
+void ParticlesCollisionSceneRD::drain_retired_copy_cache_locked(LocalVector<RID> &r_usets, LocalVector<RID> &r_slices) {
+	for (uint32_t i = 0; i < retired_copy_cache_uniform_sets.size(); ++i) {
+		if (retired_copy_cache_uniform_sets[i].is_valid()) {
+			r_usets.push_back(retired_copy_cache_uniform_sets[i]);
+		}
+	}
+	retired_copy_cache_uniform_sets.clear();
+	for (uint32_t i = 0; i < retired_copy_cache_textures.size(); ++i) {
+		if (retired_copy_cache_textures[i].is_valid()) {
+			r_slices.push_back(retired_copy_cache_textures[i]);
+		}
+	}
+	retired_copy_cache_textures.clear();
+	retired_copy_cache_count.set(0u);
+}
+
+void ParticlesCollisionSceneRD::release_copy_cache_rids(RenderingDevice *p_rd, LocalVector<RID> &r_usets, LocalVector<RID> &r_slices) {
+	if (p_rd) {
+		// Free uniform sets BEFORE shared slice textures they reference. Guard with
+		// is_valid checks because RD auto-frees dependents if the caller freed a source texture.
+		for (uint32_t i = 0; i < r_usets.size(); ++i) {
+			if (r_usets[i].is_valid() && p_rd->uniform_set_is_valid(r_usets[i])) {
+				p_rd->free_rid(r_usets[i]);
+			}
+		}
+		for (uint32_t i = 0; i < r_slices.size(); ++i) {
+			if (r_slices[i].is_valid() && p_rd->texture_is_valid(r_slices[i])) {
+				p_rd->free_rid(r_slices[i]);
+			}
+		}
+	}
+	r_usets.clear();
+	r_slices.clear();
+}
+
 void ParticlesCollisionSceneRD::reap_retired_depth_snapshots() {
 	LocalVector<Ref<DepthSnapshotGeneration>> to_release;
+	LocalVector<RID> copy_usets_to_release;
+	LocalVector<RID> copy_slices_to_release;
+	RenderingDevice *live_rd = nullptr;
 	bool can_release_gpu = false;
 	{
 		MutexLock lock(snapshot_mutex);
 		can_release_gpu = device != nullptr && is_on_device_owner_thread(device, live_device_guard.ptr());
 		if (can_release_gpu) {
+			live_rd = device;
 			reap_retired_depth_snapshots_locked(to_release);
+			drain_retired_copy_cache_locked(copy_usets_to_release, copy_slices_to_release);
 		}
 	}
 	if (can_release_gpu) {
+		release_copy_cache_rids(live_rd, copy_usets_to_release, copy_slices_to_release);
 		release_retired_depth_snapshots(to_release);
 	}
 	to_release.clear();
@@ -1714,79 +1795,194 @@ Error ParticlesCollisionSceneRD::capture_viewport_depth_snapshot(
 			src_fmt.format == RD::DATA_FORMAT_D16_UNORM_S8_UINT ||
 			src_fmt.texture_type != RD::TEXTURE_TYPE_2D ||
 			src_fmt.array_layers > 1u);
-	RID temp_slice;
-	if (needs_depth_slice) {
-		temp_slice = live_rd->texture_create_shared_from_slice(RD::TextureView(), p_src_depth_texture, 0u, 0u, 1u, RD::TEXTURE_SLICE_2D);
-		if (temp_slice.is_null()) {
-			return ERR_CANT_CREATE;
-		}
-	}
-	const RID sample_tex = temp_slice.is_valid() ? temp_slice : p_src_depth_texture;
 
+	RID depth_shader;
+	RID depth_sampler;
+	RID depth_pipeline;
+	RID cached_depth_uset;
+	RID cached_temp_slice;
+	LocalVector<RID> stale_usets;
+	LocalVector<RID> stale_slices;
 	{
 		MutexLock lock(snapshot_mutex);
+		drain_retired_copy_cache_locked(stale_usets, stale_slices);
 		err = ensure_standalone_nearest_copy_pipeline(live_rd, live_rd->framebuffer_get_format(target_gen->framebuffer_rid));
-	}
-	if (err != OK) {
-		if (temp_slice.is_valid()) {
-			live_rd->free_rid(temp_slice);
+		if (err == OK) {
+			depth_shader = standalone_copy.shader;
+			depth_sampler = standalone_copy.sampler;
+			depth_pipeline = standalone_copy.pipeline;
+			if (ViewportDepthSlot *slot = depth_snapshots_by_viewport.getptr(p_viewport.get_id())) {
+				const ViewportDepthSlot::CopySourceCache &cc = slot->copy_cache;
+				if (cc.src_depth_rid == p_src_depth_texture &&
+						cc.depth_shader == depth_shader &&
+						cc.depth_sampler == depth_sampler &&
+						cc.uses_temp_slice == needs_depth_slice &&
+						cc.src_depth_width == src_fmt.width &&
+						cc.src_depth_height == src_fmt.height &&
+						cc.src_depth_format == uint32_t(src_fmt.format) &&
+						cc.src_depth_texture_type == uint32_t(src_fmt.texture_type) &&
+						cc.src_depth_array_layers == src_fmt.array_layers &&
+						cc.depth_uset.is_valid() &&
+						(!needs_depth_slice || cc.temp_slice.is_valid())) {
+					cached_depth_uset = cc.depth_uset;
+					cached_temp_slice = cc.temp_slice;
+				}
+			}
 		}
+	}
+	release_copy_cache_rids(live_rd, stale_usets, stale_slices);
+	if (err != OK) {
 		return err;
 	}
 
-	RD::Uniform u_src;
-	u_src.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
-	u_src.binding = 0;
-	u_src.append_id(standalone_copy.sampler);
-	u_src.append_id(sample_tex);
-	Vector<RD::Uniform> uniforms;
-	uniforms.push_back(u_src);
-	const RID uniform_set = live_rd->uniform_set_create(uniforms, standalone_copy.shader, 0u);
-	if (uniform_set.is_null()) {
-		if (temp_slice.is_valid()) {
-			live_rd->free_rid(temp_slice);
+	RID uniform_set;
+	bool free_depth_uset_after_draw = false;
+	RID uncached_temp_slice;
+	if (cached_depth_uset.is_valid() &&
+			live_rd->uniform_set_is_valid(cached_depth_uset) &&
+			(!needs_depth_slice || live_rd->texture_is_valid(cached_temp_slice))) {
+		uniform_set = cached_depth_uset;
+	} else {
+		RID new_temp_slice;
+		if (needs_depth_slice) {
+			new_temp_slice = live_rd->texture_create_shared_from_slice(RD::TextureView(), p_src_depth_texture, 0u, 0u, 1u, RD::TEXTURE_SLICE_2D);
+			if (new_temp_slice.is_null()) {
+				return ERR_CANT_CREATE;
+			}
 		}
-		return ERR_CANT_CREATE;
+		const RID sample_tex = new_temp_slice.is_valid() ? new_temp_slice : p_src_depth_texture;
+		RD::Uniform u_src;
+		u_src.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+		u_src.binding = 0;
+		u_src.append_id(depth_sampler);
+		u_src.append_id(sample_tex);
+		Vector<RD::Uniform> uniforms;
+		uniforms.push_back(u_src);
+		const RID new_uset = live_rd->uniform_set_create(uniforms, depth_shader, 0u);
+		if (new_uset.is_null()) {
+			if (new_temp_slice.is_valid()) {
+				live_rd->free_rid(new_temp_slice);
+			}
+			return ERR_CANT_CREATE;
+		}
+		{
+			MutexLock lock(snapshot_mutex);
+			if (ViewportDepthSlot *slot = depth_snapshots_by_viewport.getptr(p_viewport.get_id())) {
+				extract_depth_copy_cache_rids(slot->copy_cache, stale_usets, stale_slices);
+				slot->copy_cache.src_depth_rid = p_src_depth_texture;
+				slot->copy_cache.temp_slice = new_temp_slice;
+				slot->copy_cache.depth_uset = new_uset;
+				slot->copy_cache.depth_shader = depth_shader;
+				slot->copy_cache.depth_sampler = depth_sampler;
+				slot->copy_cache.src_depth_width = src_fmt.width;
+				slot->copy_cache.src_depth_height = src_fmt.height;
+				slot->copy_cache.src_depth_format = uint32_t(src_fmt.format);
+				slot->copy_cache.src_depth_texture_type = uint32_t(src_fmt.texture_type);
+				slot->copy_cache.src_depth_array_layers = src_fmt.array_layers;
+				slot->copy_cache.uses_temp_slice = needs_depth_slice;
+			} else {
+				free_depth_uset_after_draw = true;
+				uncached_temp_slice = new_temp_slice;
+			}
+		}
+		release_copy_cache_rids(live_rd, stale_usets, stale_slices);
+		uniform_set = new_uset;
 	}
 
 	const RD::DrawListID dl = live_rd->draw_list_begin(target_gen->framebuffer_rid, RD::DRAW_IGNORE_ALL, Vector<Color>(), 1.0f, 0u, Rect2i(0, 0, int(p_width), int(p_height)));
-	live_rd->draw_list_bind_render_pipeline(dl, standalone_copy.pipeline);
+	live_rd->draw_list_bind_render_pipeline(dl, depth_pipeline);
 	live_rd->draw_list_bind_uniform_set(dl, uniform_set, 0u);
 	live_rd->draw_list_draw(dl, false, 1u, 3u);
 	live_rd->draw_list_end();
 
-	live_rd->free_rid(uniform_set);
-	if (temp_slice.is_valid()) {
-		live_rd->free_rid(temp_slice);
+	if (free_depth_uset_after_draw) {
+		live_rd->free_rid(uniform_set);
+		if (uncached_temp_slice.is_valid()) {
+			live_rd->free_rid(uncached_temp_slice);
+		}
 	}
 
 	bool has_normal_buffer = false;
 	if (p_src_normal_texture.is_valid() && target_gen->normal_framebuffer_rid.is_valid()) {
+		RID normal_shader;
+		RID normal_sampler;
+		RID normal_pipeline;
+		RID cached_normal_uset;
 		{
 			MutexLock lock(snapshot_mutex);
 			err = ensure_standalone_normal_copy_pipeline(live_rd, live_rd->framebuffer_get_format(target_gen->normal_framebuffer_rid));
+			if (err == OK) {
+				normal_shader = standalone_copy.normal_shader;
+				normal_sampler = standalone_copy.sampler;
+				normal_pipeline = standalone_copy.normal_pipeline;
+				if (ViewportDepthSlot *slot = depth_snapshots_by_viewport.getptr(p_viewport.get_id())) {
+					const ViewportDepthSlot::CopySourceCache &cc = slot->copy_cache;
+					if (cc.src_normal_rid == p_src_normal_texture &&
+							cc.normal_shader == normal_shader &&
+							cc.normal_sampler == normal_sampler &&
+							cc.normal_uset.is_valid()) {
+						cached_normal_uset = cc.normal_uset;
+					}
+				}
+			}
 		}
 		if (err != OK) {
 			return err;
 		}
-		RD::Uniform u_nsrc;
-		u_nsrc.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
-		u_nsrc.binding = 0;
-		u_nsrc.append_id(standalone_copy.sampler);
-		u_nsrc.append_id(p_src_normal_texture);
-		Vector<RD::Uniform> n_uniforms;
-		n_uniforms.push_back(u_nsrc);
-		const RID n_uset = live_rd->uniform_set_create(n_uniforms, standalone_copy.normal_shader, 0u);
-		if (n_uset.is_null()) {
-			return ERR_CANT_CREATE;
+
+		RID n_uset;
+		bool free_normal_uset_after_draw = false;
+		if (cached_normal_uset.is_valid() && live_rd->uniform_set_is_valid(cached_normal_uset)) {
+			n_uset = cached_normal_uset;
+		} else {
+			RD::Uniform u_nsrc;
+			u_nsrc.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+			u_nsrc.binding = 0;
+			u_nsrc.append_id(normal_sampler);
+			u_nsrc.append_id(p_src_normal_texture);
+			Vector<RD::Uniform> n_uniforms;
+			n_uniforms.push_back(u_nsrc);
+			const RID new_n_uset = live_rd->uniform_set_create(n_uniforms, normal_shader, 0u);
+			if (new_n_uset.is_null()) {
+				return ERR_CANT_CREATE;
+			}
+			{
+				MutexLock lock(snapshot_mutex);
+				if (ViewportDepthSlot *slot = depth_snapshots_by_viewport.getptr(p_viewport.get_id())) {
+					extract_normal_copy_cache_rids(slot->copy_cache, stale_usets);
+					slot->copy_cache.src_normal_rid = p_src_normal_texture;
+					slot->copy_cache.normal_uset = new_n_uset;
+					slot->copy_cache.normal_shader = normal_shader;
+					slot->copy_cache.normal_sampler = normal_sampler;
+				} else {
+					free_normal_uset_after_draw = true;
+				}
+			}
+			release_copy_cache_rids(live_rd, stale_usets, stale_slices);
+			n_uset = new_n_uset;
 		}
+
 		const RD::DrawListID ndl = live_rd->draw_list_begin(target_gen->normal_framebuffer_rid, RD::DRAW_IGNORE_ALL, Vector<Color>(), 1.0f, 0u, Rect2i(0, 0, int(p_width), int(p_height)));
-		live_rd->draw_list_bind_render_pipeline(ndl, standalone_copy.normal_pipeline);
+		live_rd->draw_list_bind_render_pipeline(ndl, normal_pipeline);
 		live_rd->draw_list_bind_uniform_set(ndl, n_uset, 0u);
 		live_rd->draw_list_draw(ndl, false, 1u, 3u);
 		live_rd->draw_list_end();
-		live_rd->free_rid(n_uset);
+		if (free_normal_uset_after_draw) {
+			live_rd->free_rid(n_uset);
+		}
 		has_normal_buffer = true;
+	} else {
+		{
+			MutexLock lock(snapshot_mutex);
+			if (ViewportDepthSlot *slot = depth_snapshots_by_viewport.getptr(p_viewport.get_id())) {
+				if (slot->copy_cache.normal_uset.is_valid() || slot->copy_cache.src_normal_rid.is_valid()) {
+					extract_normal_copy_cache_rids(slot->copy_cache, stale_usets);
+				}
+			}
+		}
+		if (!stale_usets.is_empty()) {
+			release_copy_cache_rids(live_rd, stale_usets, stale_slices);
+		}
 	}
 
 	return finalize_viewport_depth_snapshot_target(
@@ -1798,15 +1994,26 @@ void ParticlesCollisionSceneRD::invalidate_viewport_depth_snapshot(RID p_viewpor
 		return;
 	}
 	LocalVector<Ref<DepthSnapshotGeneration>> to_release;
+	LocalVector<RID> copy_usets_to_release;
+	LocalVector<RID> copy_slices_to_release;
+	RenderingDevice *live_rd = nullptr;
 	bool can_release_gpu = false;
 	{
 		MutexLock lock(snapshot_mutex);
 		can_release_gpu = device != nullptr && is_on_device_owner_thread(device, live_device_guard.ptr());
 		if (can_release_gpu) {
+			live_rd = device;
 			reap_retired_depth_snapshots_locked(to_release);
+			drain_retired_copy_cache_locked(copy_usets_to_release, copy_slices_to_release);
 		}
 		ViewportDepthSlot *slot = depth_snapshots_by_viewport.getptr(p_viewport.get_id());
 		if (slot) {
+			if (can_release_gpu) {
+				extract_all_copy_cache_rids(slot->copy_cache, copy_usets_to_release, copy_slices_to_release);
+			} else {
+				extract_all_copy_cache_rids(slot->copy_cache, retired_copy_cache_uniform_sets, retired_copy_cache_textures);
+				retired_copy_cache_count.set(retired_copy_cache_uniform_sets.size() + retired_copy_cache_textures.size());
+			}
 			if (slot->current_snapshot.is_valid()) {
 				if (slot->current_snapshot->active_leases.get() > 0u || !can_release_gpu) {
 					retired_depth_snapshots.push_back(slot->current_snapshot);
@@ -1843,16 +2050,20 @@ void ParticlesCollisionSceneRD::invalidate_viewport_depth_snapshot(RID p_viewpor
 		}
 	}
 	if (can_release_gpu) {
+		release_copy_cache_rids(live_rd, copy_usets_to_release, copy_slices_to_release);
 		release_retired_depth_snapshots(to_release);
 	}
 	to_release.clear();
 }
 
 void ParticlesCollisionSceneRD::sweep_idle_depth_snapshots(uint64_t p_frame_number, uint32_t p_idle_threshold) {
-	if (depth_snapshot_slot_count.get() == 0u) {
+	if (depth_snapshot_slot_count.get() == 0u && retired_copy_cache_count.get() == 0u) {
 		return;
 	}
 	LocalVector<Ref<DepthSnapshotGeneration>> to_release;
+	LocalVector<RID> copy_usets_to_release;
+	LocalVector<RID> copy_slices_to_release;
+	RenderingDevice *live_rd = nullptr;
 	bool can_release_gpu = false;
 	{
 		MutexLock lock(snapshot_mutex);
@@ -1864,7 +2075,9 @@ void ParticlesCollisionSceneRD::sweep_idle_depth_snapshots(uint64_t p_frame_numb
 		if (!can_release_gpu) {
 			return;
 		}
+		live_rd = device;
 		reap_retired_depth_snapshots_locked(to_release);
+		drain_retired_copy_cache_locked(copy_usets_to_release, copy_slices_to_release);
 		LocalVector<uint64_t> empty_keys;
 		for (KeyValue<uint64_t, ViewportDepthSlot> &kv : depth_snapshots_by_viewport) {
 			ViewportDepthSlot &slot = kv.value;
@@ -1886,6 +2099,7 @@ void ParticlesCollisionSceneRD::sweep_idle_depth_snapshots(uint64_t p_frame_numb
 			if (++slot.idle_frames < p_idle_threshold) {
 				continue;
 			}
+			extract_all_copy_cache_rids(slot.copy_cache, copy_usets_to_release, copy_slices_to_release);
 			if (slot.current_snapshot.is_valid()) {
 				to_release.push_back(slot.current_snapshot);
 				slot.current_snapshot.unref();
@@ -1907,6 +2121,7 @@ void ParticlesCollisionSceneRD::sweep_idle_depth_snapshots(uint64_t p_frame_numb
 		}
 		depth_snapshot_slot_count.set(depth_snapshots_by_viewport.size());
 	}
+	release_copy_cache_rids(live_rd, copy_usets_to_release, copy_slices_to_release);
 	release_retired_depth_snapshots(to_release);
 	to_release.clear();
 }
