@@ -939,6 +939,16 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 					strstr(p_device_properties.deviceName, "Adreno (TM) 8") != nullptr) &&
 			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
 
+	// Workaround for Qualcomm proprietary Adreno Vulkan drivers (observed on Adreno 830,
+	// driver 0800.73.1 / QCC E031.47.18.50): probing VkPipelineCache with
+	// VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT on a cache miss causes the
+	// driver to log misleading "AdrenoVK-0: Shader compilation failed / Failed to link shaders /
+	// Pipeline create failed" errors for every cold pipeline (hundreds on first boot) and
+	// incurs redundant driver entry before the immediately following compile succeeds.
+	adreno_disable_pipeline_cache_control_probe =
+			p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
+			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
+
 	// Workaround for Qualcomm Adreno proprietary Vulkan/KGSL command-buffer barrier/dispatch cliff:
 	// Adreno 740 hits severe KGSL submission/CP stalls when a single VkCommandBuffer accumulates
 	// too many compute barriers/dispatches (~60-115 barriers). Splitting at level and intra-level
@@ -1346,7 +1356,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		}
 
 		if (enabled_device_extension_names.has(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME)) {
-			pipeline_cache_control_support = pipeline_cache_control_features.pipelineCreationCacheControl;
+			pipeline_cache_control_support = pipeline_cache_control_features.pipelineCreationCacheControl && !adreno_disable_pipeline_cache_control_probe;
 		}
 
 		if (enabled_device_extension_names.has(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
@@ -14852,7 +14862,7 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 	if (compute_cache_hit) {
 		return PipelineID(vk_pipeline);
 	}
-	ERR_FAIL_COND_V_MSG(err, PipelineID(), vformat("Couldn't create Vulkan compute pipelines (VkResult error %d).", err));
+	ERR_FAIL_COND_V_MSG(err, PipelineID(), vformat("Couldn't create Vulkan compute pipelines for shader '%s' (VkResult error %d).", shader_info->name, err));
 
 	if (pipeline_cache_control_support) {
 		prewarm_dirty_pipelines.fetch_add(1u, std::memory_order_release);

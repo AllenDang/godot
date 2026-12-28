@@ -888,6 +888,7 @@ private:
 
 	bool adreno_5xx_empty_descriptor_set_layout_workaround = false;
 	bool adreno_8xx_disable_respv_workaround = false;
+	bool adreno_disable_pipeline_cache_control_probe = false;
 	Error last_uniform_set_create_error = OK;
 
 public:
