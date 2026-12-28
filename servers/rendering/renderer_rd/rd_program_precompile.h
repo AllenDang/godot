@@ -59,6 +59,7 @@ class RDProgramPrecompile : public RefCounted {
 	String name;
 	String error;
 	bool compute = false;
+	bool borrowed_shader = false;
 	WorkerThreadPool::TaskID shader_task = WorkerThreadPool::INVALID_TASK_ID;
 	PipelineHashMapRD<Pipeline, RDProgramPrecompile, void (RDProgramPrecompile::*)(Pipeline)> pipelines;
 	uint32_t last_pipeline = 0;
@@ -73,6 +74,8 @@ protected:
 public:
 	// Start before the first render pass. A missing fragment denotes compute.
 	bool start(const String &p_source, const String &p_fragment, const String &p_name);
+	// The caller retains the compute shader until this program is released.
+	bool start_compute_variant(RID p_shader, const TypedArray<RDPipelineSpecializationConstant> &p_constants);
 	bool is_ready();
 	RID get_shader();
 	String get_compile_error();

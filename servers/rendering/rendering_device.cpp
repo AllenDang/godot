@@ -22190,6 +22190,7 @@ RDProgramPrecompile::Pipeline RDProgramPrecompile::snapshot(const Ref<RDPipeline
 
 void RDProgramPrecompile::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("start", "source", "fragment", "name"), &RDProgramPrecompile::start);
+	ClassDB::bind_method(D_METHOD("start_compute_variant", "shader", "constants"), &RDProgramPrecompile::start_compute_variant);
 	ClassDB::bind_method(D_METHOD("is_ready"), &RDProgramPrecompile::is_ready);
 	ClassDB::bind_method(D_METHOD("get_shader"), &RDProgramPrecompile::get_shader);
 	ClassDB::bind_method(D_METHOD("get_compile_error"), &RDProgramPrecompile::get_compile_error);
@@ -22217,6 +22218,21 @@ bool RDProgramPrecompile::start(const String &p_source, const String &p_fragment
 			static_cast<RDProgramPrecompile *>(p_owner)->compile_shader();
 		}, this, false, "RD shader compilation");
 	}
+	return true;
+}
+
+bool RDProgramPrecompile::start_compute_variant(RID p_shader, const TypedArray<RDPipelineSpecializationConstant> &p_constants) {
+	RD *rd = RD::get_singleton();
+	ERR_FAIL_COND_V(device || !rd || !rd->native_immutable_is_render_thread() || p_shader.is_null(), false);
+	device = rd;
+	compute = true;
+	borrowed_shader = true;
+	shader = p_shader;
+	Pipeline key;
+	key.id = ++last_pipeline;
+	key.constants = _get_spec_constants(p_constants);
+	pipelines.set_creation_object_and_function(this, &RDProgramPrecompile::create_pipeline);
+	pipelines.compile_pipeline(key, key.id, RSE::PIPELINE_SOURCE_SURFACE, true);
 	return true;
 }
 
@@ -22277,9 +22293,11 @@ String RDProgramPrecompile::get_compile_error() {
 void RDProgramPrecompile::create_pipeline(Pipeline p_key) {
 	RID pipeline;
 	if (compute) {
-		compile_shader();
+		if (!borrowed_shader) {
+			compile_shader();
+		}
 		if (shader.is_valid()) {
-			pipeline = device->compute_pipeline_create(shader);
+			pipeline = device->compute_pipeline_create(shader, p_key.constants);
 		}
 	} else {
 		pipeline = device->render_pipeline_create(shader, p_key.format, RD::INVALID_ID, RD::RENDER_PRIMITIVE_TRIANGLES,
@@ -22314,7 +22332,7 @@ RID RDProgramPrecompile::get_pipeline(uint32_t p_id) {
 RDProgramPrecompile::~RDProgramPrecompile() {
 	join_shader();
 	pipelines.clear_pipelines();
-	if (device && device == RD::get_singleton() && shader.is_valid()) {
+	if (!borrowed_shader && device && device == RD::get_singleton() && shader.is_valid()) {
 		device->free_rid(shader);
 	}
 }

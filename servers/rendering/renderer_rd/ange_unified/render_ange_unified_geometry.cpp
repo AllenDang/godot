@@ -804,15 +804,21 @@ static _FORCE_INLINE_ void _set_spatial_target(SceneShaderAngeUnified::ShaderDat
 	r_key.half_res_add_zero_alpha = false;
 }
 
-template <RenderAngeUnified::PassMode p_pass_mode>
+void RenderAngeUnified::_queue_gbuffer_pipelines(RenderListParameters *p_params) {
+	_render_list_template<PASS_MODE_GBUFFER, true>(RD::INVALID_ID, p_params->framebuffer_format, p_params, 0, p_params->element_count);
+}
+
+template <RenderAngeUnified::PassMode p_pass_mode, bool p_prepare>
 void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element) {
 	RD *rd = RD::get_singleton();
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RendererRD::ParticlesStorage *particles_storage = RendererRD::ParticlesStorage::get_singleton();
 
-	rd->draw_list_bind_uniform_set(p_draw_list, render_base_uniform_set, SCENE_UNIFORM_SET);
-	rd->draw_list_bind_uniform_set(p_draw_list, p_params->render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
-	rd->draw_list_bind_uniform_set(p_draw_list, scene_shader.default_vec4_xform_uniform_set, TRANSFORMS_UNIFORM_SET);
+	if constexpr (!p_prepare) {
+		rd->draw_list_bind_uniform_set(p_draw_list, render_base_uniform_set, SCENE_UNIFORM_SET);
+		rd->draw_list_bind_uniform_set(p_draw_list, p_params->render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
+		rd->draw_list_bind_uniform_set(p_draw_list, scene_shader.default_vec4_xform_uniform_set, TRANSFORMS_UNIFORM_SET);
+	}
 
 	RID prev_material_uniform_set;
 	RID prev_vertex_array_rd;
@@ -932,7 +938,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 #endif
 				material_uniform_set = surf->material_uniform_set;
 				shader = surf->shader;
-				surf->material->set_as_used();
+				if constexpr (!p_prepare) {
+					surf->material->set_as_used();
+				}
 #ifdef DEBUG_ENABLED
 			}
 #endif
@@ -942,7 +950,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		if (!mesh_surface) {
 			continue;
 		}
-		if (shader->uses_time) {
+		if (!p_prepare && shader->uses_time) {
 			should_request_redraw = true;
 		}
 
@@ -1236,6 +1244,10 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			}
 
 			uint32_t pipeline_hash = pipeline_key.hash();
+			if constexpr (p_prepare) {
+				shader->pipeline_hash_map.compile_pipeline(pipeline_key, pipeline_hash, RSE::PIPELINE_SOURCE_SPECIALIZATION, true);
+				break;
+			}
 			if (shader != prev_shader || pipeline_hash != prev_pipeline_hash || prev_pipeline_hash == 0) {
 				RSE::PipelineSource src = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
 				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader == (ubershader_iterations - 1), src);
@@ -1266,6 +1278,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				prev_pipeline_valid = true;
 				break;
 			}
+		}
+		if constexpr (p_prepare) {
+			continue;
 		}
 
 		if constexpr (p_pass_mode == PASS_MODE_SHADOW) {
@@ -2077,31 +2092,17 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 		return status;
 	}
 	r_shader_ready = true;
-	if (!surface || shader->single_layer_water || after_dof || (!observed && !gbuffer)) {
-		// Forward PSOs need the directional light count and cascade bits.
-		// The defaults cannot match even a zero-light view. Leave the
-		// target-dependent specialization to the regular draw path.
+	// Forward and alpha shading depend on per-instance light/probe pairings.
+	// A framebuffer match alone is insufficient. An unpaired guess can occupy
+	// the driver compiler while an actual shadow draw waits for its PSO.
+	if (!surface || shader->single_layer_water || after_dof || !gbuffer) {
 		return OK;
 	}
 
 	if (!observed) {
-		// No draw has selected this pass yet. Predict a single baseline layout,
-		// never allocate a framebuffer or render a probe to discover one.
-		const RD::DataFormat color = rb.is_valid() ? rb->get_base_data_format() : _render_buffers_get_preferred_color_format();
-		layout.format = _get_ange_main_multipass_fb_format_for_pipeline(color, views);
-		layout.subpass = 0;
-		RID environment;
-		if (viewport && viewport->scenario.is_valid() && RSG::scene->is_scenario(viewport->scenario)) {
-			environment = RSG::scene->scenario_get_environment(viewport->scenario);
-		}
-		view.specialization = scene_shader.default_specialization;
-		_set_spatial_fog_specialization(view.specialization, environment);
-		view.specialization.scene_roughness_limiter_enabled = screen_space_roughness_limiter_is_active();
-		view.specialization.luminance_multiplier = rb.is_valid() ? rb->get_luminance_multiplier() : 1.0f;
-		view.features = SceneShaderAngeUnified::FWD_NO_DEBUG_DISABLED;
-	}
-	if (layout.format == RD::INVALID_FORMAT_ID) {
-		return ERR_UNAVAILABLE;
+		// Only the shader is known. The culled draw list will supply the actual
+		// framebuffer, vertex layout, pairing, subpass and specialization.
+		return OK;
 	}
 
 	ShaderData::PipelineKey key = {};
@@ -2110,20 +2111,18 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 	key.primitive_type = meshes->mesh_surface_get_primitive(surface);
 	const bool mirrored = bool(p_request.get(SNAME("mirrored"), false)) != view.reverse_cull;
 	key.cull_mode = shader->get_cull_mode_from_cull_variant(mirrored ? ShaderData::CULL_VARIANT_REVERSED : ShaderData::CULL_VARIANT_NORMAL);
-	key.forward_features = _spatial_view_features(view.features, gbuffer, !alpha);
+	key.forward_features = _spatial_view_features(view.features, true, false);
 	if (key.forward_features & SceneShaderAngeUnified::FWD_CAMERA_WATER) {
 		key.forward_features |= view.features & SceneShaderAngeUnified::FWD_WATER_SHAFTS_PRECOMPUTED;
 	}
 
-	// Light/probe/decal pairings are established by culling. Prewarm the
-	// unpaired surface only, leaving other specializations to normal draws.
+	// Only unpaired GBuffer surfaces can be prepared from a material
+	// request. Decal pairings use the exact key from the culled list.
 	auto &spec = key.shader_specialization;
 	spec = view.specialization;
-	if (gbuffer) {
-		_specialize_gbuffer(spec);
-		if (shader->unshaded && !defer_fog && spec.use_fog_sun_scatter) {
-			spec.directional_lights = view.specialization.directional_lights;
-		}
+	_specialize_gbuffer(spec);
+	if (shader->unshaded && !defer_fog && spec.use_fog_sun_scatter) {
+		spec.directional_lights = view.specialization.directional_lights;
 	}
 	spec.multimesh = bool(p_request.get(SNAME("multimesh"), false));
 	spec.multimesh_format_2d = spec.multimesh && bool(p_request.get(SNAME("multimesh_2d"), false));
@@ -2131,7 +2130,7 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 	spec.multimesh_has_custom_data = spec.multimesh && bool(p_request.get(SNAME("multimesh_custom_data"), false));
 	const bool instanced = !spec.multimesh && meshes->mesh_needs_instance(mesh, bool(p_request.get(SNAME("skinned"), false)));
 	key.vertex_format_id = meshes->mesh_surface_get_vertex_format(surface, input_mask, instanced, false, shader->uses_point_size && scene_shader.emulate_point_size);
-	if (key.vertex_format_id == RD::INVALID_FORMAT_ID || key.vertex_format_id == 0) {
+	if (key.vertex_format_id == RD::INVALID_FORMAT_ID) {
 		return ERR_INVALID_DATA;
 	}
 	const Error pipeline = shader->pipeline_hash_map.request_pipeline(key, RSE::PIPELINE_SOURCE_SURFACE);
