@@ -97,7 +97,7 @@ void main() {
 #VERSION_DEFINES
 
 #ifdef MODE_BILATERAL_UPSAMPLE
-void bilateral_accum_tap(vec4 c_k, float raw_h, float bil_w_k, bool is_ortho, float z_near, float z_far, float z_mul, float z_diff, float lin_full, float inv_sigma_sq16, inout vec4 accum, inout float w_sum, inout vec4 best_col, inout float best_diff) {
+void bilateral_accum_tap(vec4 c_k, float raw_h, float bil_w_k, bool is_ortho, float z_near, float z_far, float z_mul, float z_diff, float lin_full, float inv_sigma_sq16, inout vec4 accum, inout float w_sum, inout vec4 best_col, inout float best_diff, inout float best_lin_h) {
 	float lin_h = is_ortho
 			? mix(z_far, z_near, raw_h)
 			: z_mul / max(z_near + raw_h * z_diff, 1e-6);
@@ -105,6 +105,7 @@ void bilateral_accum_tap(vec4 c_k, float raw_h, float bil_w_k, bool is_ortho, fl
 	if (abs_diff < best_diff) {
 		best_diff = abs_diff;
 		best_col = c_k;
+		best_lin_h = lin_h;
 	}
 	float rel_diff = abs_diff / max(min(lin_full, lin_h), 0.1);
 	float w_depth = 1.0 / (1.0 + rel_diff * rel_diff * inv_sigma_sq16);
@@ -227,7 +228,11 @@ void main() {
 #endif /* MODE_PANORAMA_TO_DP */
 
 #ifdef MODE_COPY_DEPTH
-	gl_FragDepth = textureLod(source_color, uv, 0.0).r;
+	vec4 d_quad = textureGather(source_color, uv, 0);
+	bool use_min_d = ((int(gl_FragCoord.x) ^ int(gl_FragCoord.y)) & 1) != 0;
+	float d_min = min(min(d_quad.x, d_quad.y), min(d_quad.z, d_quad.w));
+	float d_max = max(max(d_quad.x, d_quad.y), max(d_quad.z, d_quad.w));
+	gl_FragDepth = use_min_d ? d_min : d_max;
 #else
 #ifdef USE_MULTIVIEW
 	vec4 color = textureLod(source_color, uv, 0.0);
@@ -255,10 +260,11 @@ void main() {
 
 	// Fetch the 4 half-res color taps first and discard empty sky/arena pixels before touching
 	// full-res 2K depth, half-res depth, or ROP premul blend (skips 50-75% of 2K pixels on mobile).
-	vec4 c_tap0 = clamp(textureLod(source_color, tap_uv0, 0.0), vec4(0.0), vec4(65504.0));
-	vec4 c_tap1 = clamp(textureLod(source_color, tap_uv1, 0.0), vec4(0.0), vec4(65504.0));
-	vec4 c_tap2 = clamp(textureLod(source_color, tap_uv2, 0.0), vec4(0.0), vec4(65504.0));
-	vec4 c_tap3 = clamp(textureLod(source_color, tap_uv3, 0.0), vec4(0.0), vec4(65504.0));
+	const vec4 HALF_RES_MAX = vec4(65504.0, 65504.0, 65504.0, 1.0);
+	vec4 c_tap0 = clamp(textureLod(source_color, tap_uv0, 0.0), vec4(0.0), HALF_RES_MAX);
+	vec4 c_tap1 = clamp(textureLod(source_color, tap_uv1, 0.0), vec4(0.0), HALF_RES_MAX);
+	vec4 c_tap2 = clamp(textureLod(source_color, tap_uv2, 0.0), vec4(0.0), HALF_RES_MAX);
+	vec4 c_tap3 = clamp(textureLod(source_color, tap_uv3, 0.0), vec4(0.0), HALF_RES_MAX);
 	vec4 c_sum = c_tap0 + c_tap1 + c_tap2 + c_tap3;
 	if (dot(c_sum, vec4(1.0)) <= 1.0e-5) {
 		discard;
@@ -290,15 +296,17 @@ void main() {
 	float w_sum = 0.0;
 	vec4 best_col = vec4(0.0);
 	float best_diff = 1e30;
-	bilateral_accum_tap(c_tap0, raw_h_gather.w, bil_w0, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff);
-	bilateral_accum_tap(c_tap1, raw_h_gather.z, bil_w1, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff);
-	bilateral_accum_tap(c_tap2, raw_h_gather.x, bil_w2, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff);
-	bilateral_accum_tap(c_tap3, raw_h_gather.y, bil_w3, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff);
-	vec4 color = (w_sum > 1e-4) ? (accum / w_sum) : best_col;
+	float best_lin_h = lin_full;
+	bilateral_accum_tap(c_tap0, raw_h_gather.w, bil_w0, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff, best_lin_h);
+	bilateral_accum_tap(c_tap1, raw_h_gather.z, bil_w1, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff, best_lin_h);
+	bilateral_accum_tap(c_tap2, raw_h_gather.x, bil_w2, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff, best_lin_h);
+	bilateral_accum_tap(c_tap3, raw_h_gather.y, bil_w3, is_ortho, z_near, z_far, z_mul, z_diff, lin_full, inv_sigma_sq16, accum, w_sum, best_col, best_diff, best_lin_h);
+	bool fg_occluder_only_bg = (w_sum <= 1e-4) && (lin_full < best_lin_h) && (best_diff > max(lin_full, 0.1) * 0.5);
+	vec4 color = (w_sum > 1e-4) ? (accum / w_sum) : (fg_occluder_only_bg ? vec4(0.0) : best_col);
 	if (any(isnan(color)) || any(isinf(color))) {
 		color = vec4(0.0);
 	}
-	color = clamp(color, vec4(0.0), vec4(65504.0));
+	color = clamp(color, vec4(0.0), HALF_RES_MAX);
 #else /* MODE_BILATERAL_UPSAMPLE */
 	vec4 color = textureLod(source_color, uv, 0.0);
 #ifdef MODE_TWO_SOURCES
