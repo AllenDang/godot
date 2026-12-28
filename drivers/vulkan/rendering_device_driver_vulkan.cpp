@@ -949,6 +949,15 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 			p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
 			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
 
+	// Workaround for Qualcomm proprietary Adreno Vulkan QCC compiler bug (observed on Adreno 830,
+	// driver 0800.73.1 / QCC E031.47.18.50): shaders computing both signed integer division (/) and
+	// remainder (%) on clamped 32-bit signed integers (int / ivecN) in vertex or fragment stages
+	// leave an unlowered LLVM `sdiv i32` instruction that fails backend instruction selection and
+	// aborts vkCreateGraphicsPipelines with VkResult -13 (VK_ERROR_UNKNOWN).
+	driver_workarounds.avoid_signed_int_div_mod =
+			p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
+			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
+
 	// Workaround for Qualcomm Adreno proprietary Vulkan/KGSL command-buffer barrier/dispatch cliff:
 	// Adreno 740 hits severe KGSL submission/CP stalls when a single VkCommandBuffer accumulates
 	// too many compute barriers/dispatches (~60-115 barriers). Splitting at level and intra-level

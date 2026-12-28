@@ -30,11 +30,91 @@
 
 #include "shader_compiler.h"
 
+#include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/shader_types.h"
 
 #define SL ShaderLanguage
+
+static bool _is_signed_int_type(SL::DataType p_type) {
+	return p_type >= SL::TYPE_INT && p_type <= SL::TYPE_IVEC4;
+}
+
+static uint32_t _signed_int_type_bit(SL::DataType p_type) {
+	return 1u << uint32_t(int(p_type) - int(SL::TYPE_INT));
+}
+
+String ShaderCompiler::_build_signed_int_div_mod_helpers(uint32_t p_div_mask, uint32_t p_mod_mask, uint32_t p_div_assign_mask, uint32_t p_mod_assign_mask) {
+	const uint32_t need_div = p_div_mask | p_div_assign_mask;
+	const uint32_t need_mod = p_mod_mask | p_mod_assign_mask;
+	if ((need_div | need_mod) == 0u) {
+		return String();
+	}
+	static const char *const kSignedTypes[4] = { "int", "ivec2", "ivec3", "ivec4" };
+	static const char *const kUnsignedTypes[4] = { "uint", "uvec2", "uvec3", "uvec4" };
+	String helpers;
+	for (uint32_t i = 0; i < 4; ++i) {
+		const uint32_t bit = 1u << i;
+		const String st = kSignedTypes[i];
+		const String ut = kUnsignedTypes[i];
+		if (need_div & bit) {
+			if (i == 0) {
+				helpers += "int _godot_sdiv(int a, int b) {\n"
+						   "\tuint ua = (a < 0) ? (0u - uint(a)) : uint(a);\n"
+						   "\tuint ub = (b < 0) ? (0u - uint(b)) : uint(b);\n"
+						   "\tuint q = ua / ub;\n"
+						   "\treturn ((a ^ b) < 0) ? int(0u - q) : int(q);\n"
+						   "}\n";
+			} else {
+				helpers += st + " _godot_sdiv(" + st + " a, " + st + " b) {\n"
+																	 "\t" +
+						ut + " ua = mix(" + ut + "(a), " + ut + "(0u) - " + ut + "(a), lessThan(a, " + st + "(0)));\n"
+																											"\t" +
+						ut + " ub = mix(" + ut + "(b), " + ut + "(0u) - " + ut + "(b), lessThan(b, " + st + "(0)));\n"
+																											"\t" +
+						ut + " q = ua / ub;\n"
+							 "\treturn " +
+						st + "(mix(q, " + ut + "(0u) - q, lessThan(a ^ b, " + st + "(0))));\n"
+																				   "}\n";
+			}
+		}
+		if (need_mod & bit) {
+			if (i == 0) {
+				helpers += "int _godot_smod(int a, int b) {\n"
+						   "\tuint ua = (a < 0) ? (0u - uint(a)) : uint(a);\n"
+						   "\tuint ub = (b < 0) ? (0u - uint(b)) : uint(b);\n"
+						   "\tuint r = ua % ub;\n"
+						   "\treturn (a < 0) ? int(0u - r) : int(r);\n"
+						   "}\n";
+			} else {
+				helpers += st + " _godot_smod(" + st + " a, " + st + " b) {\n"
+																	 "\t" +
+						ut + " ua = mix(" + ut + "(a), " + ut + "(0u) - " + ut + "(a), lessThan(a, " + st + "(0)));\n"
+																											"\t" +
+						ut + " ub = mix(" + ut + "(b), " + ut + "(0u) - " + ut + "(b), lessThan(b, " + st + "(0)));\n"
+																											"\t" +
+						ut + " r = ua % ub;\n"
+							 "\treturn " +
+						st + "(mix(r, " + ut + "(0u) - r, lessThan(a, " + st + "(0))));\n"
+																			   "}\n";
+			}
+		}
+		if (p_div_assign_mask & bit) {
+			helpers += st + " _godot_sdiv_assign(inout " + st + " a, " + st + " b) {\n"
+																			  "\ta = _godot_sdiv(a, b);\n"
+																			  "\treturn a;\n"
+																			  "}\n";
+		}
+		if (p_mod_assign_mask & bit) {
+			helpers += st + " _godot_smod_assign(inout " + st + " a, " + st + " b) {\n"
+																			  "\ta = _godot_smod(a, b);\n"
+																			  "\treturn a;\n"
+																			  "}\n";
+		}
+	}
+	return helpers;
+}
 
 static String _mktab(int p_level) {
 	return String("\t").repeat(p_level);
@@ -764,7 +844,9 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 					gcode += "]";
 				}
 				gcode += "=";
+				++const_expr_depth;
 				gcode += _dump_node_code(cnode.initializer, p_level, r_gen_code, p_actions, p_default_actions, p_assigning);
+				--const_expr_depth;
 				gcode += ";\n";
 				for (int j = 0; j < STAGE_MAX; j++) {
 					r_gen_code.stage_globals[j] += gcode;
@@ -780,6 +862,14 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				current_func_name = fnode->name;
 				function_code[fnode->name] = _dump_node_code(fnode->body, p_level + 1, r_gen_code, p_actions, p_default_actions, p_assigning);
 				function = nullptr;
+			}
+
+			if (used_signed_int_div_mask || used_signed_int_mod_mask || used_signed_int_div_assign_mask || used_signed_int_mod_assign_mask) {
+				const String sdiv_helpers = _build_signed_int_div_mod_helpers(
+						used_signed_int_div_mask, used_signed_int_mod_mask, used_signed_int_div_assign_mask, used_signed_int_mod_assign_mask);
+				for (int j = 0; j < STAGE_MAX; j++) {
+					r_gen_code.stage_globals[j] += sdiv_helpers;
+				}
 			}
 
 			//place functions in actual code
@@ -854,13 +944,18 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				if (is_array) {
 					declaration += "[";
 					if (vdnode->declarations[i].size_expression != nullptr) {
+						++const_expr_depth;
 						declaration += _dump_node_code(vdnode->declarations[i].size_expression, p_level, r_gen_code, p_actions, p_default_actions, p_assigning);
+						--const_expr_depth;
 					} else {
 						declaration += itos(vdnode->declarations[i].size);
 					}
 					declaration += "]";
 				}
 
+				if (vdnode->is_const) {
+					++const_expr_depth;
+				}
 				if (!is_array || vdnode->declarations[i].single_expression) {
 					if (!vdnode->declarations[i].initializer.is_empty()) {
 						declaration += "=";
@@ -887,6 +982,9 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 						}
 						declaration += ")";
 					}
+				}
+				if (vdnode->is_const) {
+					--const_expr_depth;
 				}
 			}
 
@@ -1139,14 +1237,33 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 			SL::OperatorNode *onode = (SL::OperatorNode *)p_node;
 
 			switch (onode->op) {
+				case SL::OP_ASSIGN_DIV:
+				case SL::OP_ASSIGN_MOD: {
+					if (avoid_signed_int_div_mod && const_expr_depth == 0 && _is_signed_int_type(onode->return_cache)) {
+						const SL::DataType ret_type = onode->return_cache;
+						const uint32_t bit = _signed_int_type_bit(ret_type);
+						String lhs = _dump_node_code(onode->arguments[0], p_level, r_gen_code, p_actions, p_default_actions, true);
+						String rhs = _dump_node_code(onode->arguments[1], p_level, r_gen_code, p_actions, p_default_actions, p_assigning);
+						if (ret_type != SL::TYPE_INT && onode->arguments[1]->get_datatype() == SL::TYPE_INT) {
+							rhs = _typestr(ret_type) + "(" + rhs + ")";
+						}
+						if (onode->op == SL::OP_ASSIGN_DIV) {
+							used_signed_int_div_assign_mask |= bit;
+							code = "_godot_sdiv_assign(" + lhs + ", " + rhs + ")";
+						} else {
+							used_signed_int_mod_assign_mask |= bit;
+							code = "_godot_smod_assign(" + lhs + ", " + rhs + ")";
+						}
+					} else {
+						code = _dump_node_code(onode->arguments[0], p_level, r_gen_code, p_actions, p_default_actions, true) + _opstr(onode->op) + _dump_node_code(onode->arguments[1], p_level, r_gen_code, p_actions, p_default_actions, p_assigning);
+					}
+				} break;
 				case SL::OP_ASSIGN:
 				case SL::OP_ASSIGN_ADD:
 				case SL::OP_ASSIGN_SUB:
 				case SL::OP_ASSIGN_MUL:
-				case SL::OP_ASSIGN_DIV:
 				case SL::OP_ASSIGN_SHIFT_LEFT:
 				case SL::OP_ASSIGN_SHIFT_RIGHT:
-				case SL::OP_ASSIGN_MOD:
 				case SL::OP_ASSIGN_BIT_AND:
 				case SL::OP_ASSIGN_BIT_OR:
 				case SL::OP_ASSIGN_BIT_XOR:
@@ -1454,6 +1571,28 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				} break;
 
 				default: {
+					if (avoid_signed_int_div_mod && const_expr_depth == 0 && (onode->op == SL::OP_DIV || onode->op == SL::OP_MOD) &&
+							_is_signed_int_type(onode->return_cache) &&
+							!(onode->arguments[0]->type == SL::Node::NODE_TYPE_CONSTANT && onode->arguments[1]->type == SL::Node::NODE_TYPE_CONSTANT)) {
+						const SL::DataType ret_type = onode->return_cache;
+						const uint32_t bit = _signed_int_type_bit(ret_type);
+						String lhs = _dump_node_code(onode->arguments[0], p_level, r_gen_code, p_actions, p_default_actions, p_assigning);
+						String rhs = _dump_node_code(onode->arguments[1], p_level, r_gen_code, p_actions, p_default_actions, p_assigning);
+						if (ret_type != SL::TYPE_INT && onode->arguments[0]->get_datatype() == SL::TYPE_INT) {
+							lhs = _typestr(ret_type) + "(" + lhs + ")";
+						}
+						if (ret_type != SL::TYPE_INT && onode->arguments[1]->get_datatype() == SL::TYPE_INT) {
+							rhs = _typestr(ret_type) + "(" + rhs + ")";
+						}
+						if (onode->op == SL::OP_DIV) {
+							used_signed_int_div_mask |= bit;
+							code += "_godot_sdiv(" + lhs + ", " + rhs + ")";
+						} else {
+							used_signed_int_mod_mask |= bit;
+							code += "_godot_smod(" + lhs + ", " + rhs + ")";
+						}
+						break;
+					}
 					if (p_use_scope) {
 						code += "(";
 					}
@@ -1479,7 +1618,9 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				code += _mktab(p_level) + "switch (" + _dump_node_code(cfnode->expressions[0], p_level, r_gen_code, p_actions, p_default_actions, p_assigning) + ")\n";
 				code += _dump_node_code(cfnode->blocks[0], p_level + 1, r_gen_code, p_actions, p_default_actions, p_assigning);
 			} else if (cfnode->flow_op == SL::FLOW_OP_CASE) {
+				++const_expr_depth;
 				code += _mktab(p_level) + "case " + _dump_node_code(cfnode->expressions[0], p_level, r_gen_code, p_actions, p_default_actions, p_assigning) + ":\n";
+				--const_expr_depth;
 				code += _dump_node_code(cfnode->blocks[0], p_level + 1, r_gen_code, p_actions, p_default_actions, p_assigning);
 			} else if (cfnode->flow_op == SL::FLOW_OP_DEFAULT) {
 				code += _mktab(p_level) + "default:\n";
@@ -1690,6 +1831,14 @@ Error ShaderCompiler::compile(RSE::ShaderMode p_mode, const String &p_code, Iden
 	used_rmode_defines.clear();
 	used_flag_pointers.clear();
 	fragment_varyings.clear();
+
+	const RenderingDevice *rd = RenderingDevice::get_singleton();
+	avoid_signed_int_div_mod = (rd != nullptr && rd->get_driver_workarounds().avoid_signed_int_div_mod);
+	const_expr_depth = 0;
+	used_signed_int_div_mask = 0;
+	used_signed_int_mod_mask = 0;
+	used_signed_int_div_assign_mask = 0;
+	used_signed_int_mod_assign_mask = 0;
 
 	shader = parser.get_shader();
 	function = nullptr;
