@@ -30,8 +30,14 @@
 
 #pragma once
 
+#ifdef __cplusplus
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#else
 #include <stddef.h>
 #include <stdint.h>
+#endif
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -43,7 +49,6 @@
 #endif
 
 #ifdef __cplusplus
-#include <atomic>
 extern "C" {
 #endif
 
