@@ -1818,7 +1818,7 @@ inline void Registry::QualificationBridge::collect_retired_children_locked(uint3
 			if (can_collect_resource(child)) {
 				const ResourceOriginKey key{ child->source, child->origin.create_attempt };
 				GDExtensionQualificationTextureCreateV1 origin_copy = child->origin;
-				bridge->retired_texture_origins.insert(key, std::move(origin_copy), resource_retired_cap);
+				bridge->retired_texture_origins.insert(key, origin_copy, resource_retired_cap);
 				const uint32_t slot = child->resource_slot;
 				bridge->unindex_texture_slot_locked(slot, child);
 				memdelete(child);
@@ -1829,7 +1829,7 @@ inline void Registry::QualificationBridge::collect_retired_children_locked(uint3
 			if (can_collect_resource(child)) {
 				const ResourceOriginKey key{ child->source, child->origin.create_attempt };
 				GDExtensionQualificationSamplerCreateV1 origin_copy = child->origin;
-				bridge->retired_sampler_origins.insert(key, std::move(origin_copy), resource_retired_cap);
+				bridge->retired_sampler_origins.insert(key, origin_copy, resource_retired_cap);
 				const uint32_t slot = child->resource_slot;
 				bridge->unindex_sampler_slot_locked(slot, child);
 				memdelete(child);
