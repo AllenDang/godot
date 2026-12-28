@@ -1388,6 +1388,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			}
 		}
 
+		const bool full_res_alpha_reads_depth = scene_state.used_depth_texture;
 		const bool warm_ext_screen_tex = !is_reflection_probe && global_surface_data.screen_texture_used && !external_screen_texture_warmed;
 		const bool warm_ext_depth_tex = !is_reflection_probe && global_surface_data.depth_texture_used && !external_depth_texture_warmed;
 
@@ -1426,17 +1427,16 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				break;
 			}
 		}
-		if (has_half_res_external_alpha) {
-			scene_state.used_depth_texture = true;
-		}
-
-		if (scene_state.used_screen_texture || scene_state.used_depth_texture || warm_ext_screen_tex || warm_ext_depth_tex || has_half_res_external_alpha) {
+		// Keep full_res_alpha_reads_depth separate from has_half_res_external_alpha so standalone
+		// half-res alpha can sample RB_TEX_DEPTH directly into half_depth_fb and color-only composite
+		// without paying for an extra RB_TEX_BACK_DEPTH copy pass.
+		if (scene_state.used_screen_texture || full_res_alpha_reads_depth || warm_ext_screen_tex || warm_ext_depth_tex || has_half_res_external_alpha) {
 			// can't use our last two subpasses because we're reading from screen texture or depth texture
 			merge_transparent_pass = false;
 			using_subpass_post_process = false;
 		}
 
-		if (use_msaa && (scene_state.used_depth_texture || warm_ext_depth_tex)) {
+		if (use_msaa && (full_res_alpha_reads_depth || warm_ext_depth_tex)) {
 			resolve_depth_buffer = true;
 		}
 
@@ -1936,28 +1936,99 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				RID half_depth_fb;
 				Size2i half_size;
 				RID half_fb = rb_data->ensure_half_res_alpha_fb(half_color_tex, half_depth_tex, half_depth_fb, half_size);
-				if (!p_depth_copied_this_frame || !rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
-					_render_buffers_ensure_depth_texture(p_render_data);
-					_render_buffers_copy_depth_texture(p_render_data, use_msaa && !supports_depth_resolve);
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+				// Mobile TBDR (Adreno GMEM / Mali Tile / Apple Tile): cap at 2 half-res
+				// passes per frame so multi-emitter combat scenes do not fragment Adreno
+				// GMEM sub-passes (+4.85 ms SubVP split regression observed at 4u).
+				constexpr uint32_t kMaxHalfResPasses = 2u;
+#else
+				constexpr uint32_t kMaxHalfResPasses = 3u;
+#endif
+				const bool can_fuse_half_res_composite =
+						p_target_fb.is_valid() &&
+						p_target_fb_format != RD::INVALID_FORMAT_ID &&
+						!using_subpass_post_process &&
+						!is_multiview &&
+						!use_msaa &&
+						p_render_data->scene_data->view_count == 1 &&
+						rb->get_view_count() == 1 &&
+						rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED &&
+						rb->get_vrs_mode() == RSE::VIEWPORT_VRS_DISABLED &&
+						!rb->has_texture(RB_SCOPE_VRS, RB_TEXTURE) &&
+						RD::get_singleton()->framebuffer_format_get_texture_samples(p_target_fb_format, 0) == RD::TEXTURE_SAMPLES_1;
+
+				// Resolve the color-only composite FB upfront so we can prove whether standalone
+				// bilateral composite avoids attaching RB_TEX_DEPTH (zero Vulkan/Metal feedback hazard).
+				RID color_only_fb;
+				if (rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->get_view_count() == 1) {
+					RID color_only_tex = rb->get_internal_texture();
+					if (color_only_tex.is_valid()) {
+						color_only_fb = FramebufferCacheRD::get_singleton()->get_cache(color_only_tex);
+					}
 				}
-				RID full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+
+				bool has_valid_back_depth = p_depth_copied_this_frame && rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
+				if (!has_valid_back_depth) {
+					// Fused composite renders into p_target_fb (which attaches RB_TEX_DEPTH), so
+					// bilateral sampling in a fused draw list MUST sample RB_TEX_BACK_DEPTH rather
+					// than RB_TEX_DEPTH. When only standalone color-only composite runs and no shader
+					// or late depth phase requires RB_TEX_BACK_DEPTH, we can sample RB_TEX_DEPTH
+					// directly into half_depth_fb and color_only_fb with zero feedback loop.
+					bool need_back_depth_copy = use_msaa || !color_only_fb.is_valid() || scene_state.used_depth_texture;
+					if (!need_back_depth_copy && can_fuse_half_res_composite) {
+						if (p_invoke_flora_translucent && rb->has_flora_translucent()) {
+							need_back_depth_copy = true;
+						} else {
+							auto segment_has_full_res_after_half_res = [&](uint32_t p_seg_start, uint32_t p_seg_count) -> bool {
+								if (p_seg_count == 0u) {
+									return false;
+								}
+								LocalVector<AlphaDrawRun> preview_runs;
+								plan_order_preserving_alpha_runs(half_flags.ptr() + p_seg_start, p_seg_count, kMaxHalfResPasses, preview_runs);
+								bool seen_half = false;
+								for (uint32_t ri = 0; ri < preview_runs.size(); ++ri) {
+									if (preview_runs[ri].count == 0) {
+										continue;
+									}
+									if (preview_runs[ri].use_half_res) {
+										seen_half = true;
+									} else if (seen_half) {
+										return true;
+									}
+								}
+								return false;
+							};
+							if (p_has_post_alpha_split) {
+								need_back_depth_copy =
+										segment_has_full_res_after_half_res(0u, p_post_alpha_split_idx) ||
+										segment_has_full_res_after_half_res(p_post_alpha_split_idx, alpha_total - p_post_alpha_split_idx);
+							} else {
+								need_back_depth_copy = segment_has_full_res_after_half_res(0u, alpha_total);
+							}
+						}
+					}
+					if (need_back_depth_copy) {
+						_render_buffers_ensure_depth_texture(p_render_data);
+						_render_buffers_copy_depth_texture(p_render_data, use_msaa && !supports_depth_resolve);
+						has_valid_back_depth = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
+					}
+				}
+
+				// Never read a stale RB_TEX_BACK_DEPTH from a prior frame when !has_valid_back_depth.
+				RID full_back_depth_tex = has_valid_back_depth
 						? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
 						: RID();
+				RID raw_scene_depth_tex = rb->get_depth_texture(0);
+				if (raw_scene_depth_tex.is_null()) {
+					raw_scene_depth_tex = rb->get_depth_texture();
+				}
 				RID src_depth_tex = full_back_depth_tex.is_valid()
 						? full_back_depth_tex
-						: rb->get_depth_texture();
+						: raw_scene_depth_tex;
 				NativePassSelection half_native_pass;
 				const bool half_ready = half_fb.is_valid() && half_color_tex.is_valid() && half_depth_tex.is_valid() && half_depth_fb.is_valid() && src_depth_tex.is_valid() &&
 						_select_native_pass(alpha_mode, 1, false, RD::get_singleton()->framebuffer_get_format(half_fb), 0, half_native_pass);
 				if (half_ready) {
-#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
-					// Mobile TBDR (Adreno GMEM / Mali Tile / Apple Tile): cap at 2 half-res
-					// passes per frame so multi-emitter combat scenes do not fragment Adreno
-					// GMEM sub-passes (+4.85 ms SubVP split regression observed at 4u).
-					constexpr uint32_t kMaxHalfResPasses = 2u;
-#else
-					constexpr uint32_t kMaxHalfResPasses = 3u;
-#endif
 					copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
 					_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, opaque_render_buffers, false, radiance_texture);
 					half_res_alpha_modified_scene_ubo = true;
@@ -1981,25 +2052,16 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					};
 					PendingHalfResComposite pending_fused_half_res_composite;
 
-					const bool can_fuse_half_res_composite =
-							p_target_fb.is_valid() &&
-							p_target_fb_format != RD::INVALID_FORMAT_ID &&
-							!using_subpass_post_process &&
-							!is_multiview &&
-							!use_msaa &&
-							p_render_data->scene_data->view_count == 1 &&
-							rb->get_view_count() == 1 &&
-							rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED &&
-							rb->get_vrs_mode() == RSE::VIEWPORT_VRS_DISABLED &&
-							!rb->has_texture(RB_SCOPE_VRS, RB_TEXTURE) &&
-							RD::get_singleton()->framebuffer_format_get_texture_samples(p_target_fb_format, 0) == RD::TEXTURE_SAMPLES_1;
+					// Structural safety gate: fused composite into p_target_fb (which attaches
+					// RB_TEX_DEPTH) is only permitted when RB_TEX_BACK_DEPTH was copied this frame.
+					const bool allow_fused_half_res_composite = can_fuse_half_res_composite && has_valid_back_depth;
 
 					auto composite_in_open_draw_list = [&](RD::DrawListID p_draw_list, PendingHalfResComposite &p_pending) {
 						if (!p_pending.active) {
 							return;
 						}
 						RD::get_singleton()->draw_command_begin_label("Half-Res Composite (Fused)");
-						if (p_pending.use_bilateral && p_pending.full_back_depth.is_valid() && p_pending.half_depth.is_valid()) {
+						if (p_pending.use_bilateral && has_valid_back_depth && p_pending.full_back_depth.is_valid() && p_pending.half_depth.is_valid()) {
 							copy_effects->composite_premul_bilateral_in_draw_list(p_draw_list, p_target_fb_format, p_pending.half_color, p_pending.half_depth, p_pending.full_back_depth, p_pending.composite_half_size, p_pending.z_near, p_pending.z_far, p_pending.is_orthogonal);
 						} else {
 							copy_effects->composite_premul_in_draw_list(p_draw_list, p_target_fb_format, p_pending.half_color);
@@ -2013,18 +2075,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 							return;
 						}
 						// Use a color-only framebuffer when non-MSAA so mobile TBDR GPUs (Adreno/Mali)
-						// do not load/store full-res depth out of GMEM during the bilateral color composite.
-						RID composite_fb = p_target_fb;
-						if (rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->get_view_count() == 1) {
-							RID color_only_tex = rb->get_internal_texture();
-							if (color_only_tex.is_valid()) {
-								RID candidate_fb = FramebufferCacheRD::get_singleton()->get_cache(color_only_tex);
-								if (candidate_fb.is_valid()) {
-									composite_fb = candidate_fb;
-								}
-							}
-						}
-						if (p_pending.use_bilateral && p_pending.full_back_depth.is_valid() && p_pending.half_depth.is_valid()) {
+						// do not load/store full-res depth out of GMEM during the bilateral color composite,
+						// and so sampling RB_TEX_DEPTH directly has zero attachment overlap.
+						RID composite_fb = color_only_fb.is_valid() ? color_only_fb : p_target_fb;
+						const bool composite_attaches_scene_depth = (composite_fb == p_target_fb);
+						if (p_pending.use_bilateral && (!composite_attaches_scene_depth || has_valid_back_depth) && p_pending.full_back_depth.is_valid() && p_pending.half_depth.is_valid()) {
 							copy_effects->composite_premul_bilateral_to_fb(p_pending.half_color, p_pending.half_depth, p_pending.full_back_depth, p_pending.composite_half_size, p_pending.z_near, p_pending.z_far, p_pending.is_orthogonal, composite_fb, p_render_data->render_region);
 						} else {
 							copy_effects->composite_premul_to_fb(p_pending.half_color, composite_fb, p_render_data->render_region);
@@ -2057,13 +2112,15 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 								}
 								RD::get_singleton()->draw_command_begin_label("Half-Res Translucent Particles Run");
 								if (half_depth_dirty) {
-									_render_buffers_copy_depth_texture(p_render_data, false);
-									full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-											? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-											: RID();
-									RID cur_depth_tex = full_back_depth_tex.is_valid() ? full_back_depth_tex : rb->get_depth_texture();
-									if (cur_depth_tex.is_valid()) {
-										copy_effects->copy_depth_to_fb(cur_depth_tex, half_depth_fb);
+									if (has_valid_back_depth) {
+										_render_buffers_copy_depth_texture(p_render_data, false);
+										full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+												? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+												: RID();
+										src_depth_tex = full_back_depth_tex.is_valid() ? full_back_depth_tex : raw_scene_depth_tex;
+									}
+									if (src_depth_tex.is_valid()) {
+										copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
 									}
 									half_depth_dirty = false;
 								}
@@ -2081,10 +2138,10 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 								PendingHalfResComposite composite_req;
 								composite_req.active = true;
-								composite_req.use_bilateral = full_back_depth_tex.is_valid() && half_depth_tex.is_valid();
+								composite_req.use_bilateral = src_depth_tex.is_valid() && half_depth_tex.is_valid();
 								composite_req.half_color = half_color_tex;
 								composite_req.half_depth = half_depth_tex;
-								composite_req.full_back_depth = full_back_depth_tex;
+								composite_req.full_back_depth = src_depth_tex;
 								composite_req.composite_half_size = half_size;
 								composite_req.z_near = bilateral_z_near;
 								composite_req.z_far = bilateral_z_far;
@@ -2099,12 +2156,12 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 									break;
 								}
 
-								if (can_fuse_half_res_composite && next_is_full_res_run) {
+								if (allow_fused_half_res_composite && next_is_full_res_run) {
 									// Fuse the half-res composite directly into the start of the immediately
 									// following full-res transparent render pass on `p_target_fb` to avoid a
 									// full-resolution color GMEM load+store round-trip on mobile TBDR GPUs.
 									pending_fused_half_res_composite = composite_req;
-								} else if (can_fuse_half_res_composite && is_final_run && p_invoke_flora_translucent && rb->has_flora_translucent()) {
+								} else if (allow_fused_half_res_composite && is_final_run && p_invoke_flora_translucent && rb->has_flora_translucent()) {
 									// Fuse the final half-res composite directly with Flora's translucent pass
 									// on `p_target_fb` so mobile TBDR GPUs avoid an extra full-res color round-trip.
 									RD::DrawListID fused_draw_list = RD::get_singleton()->draw_list_begin(p_target_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
@@ -2271,7 +2328,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					RD::get_singleton()->draw_command_end_label(); // Render 3D Pass
 					RD::get_singleton()->draw_list_end();
 
-					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe, false);
 				} else {
 					RD::get_singleton()->draw_list_end();
 					RD::get_singleton()->draw_command_end_label(); // Render 3D Pass
@@ -2298,7 +2355,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						depth_copied_this_frame = true;
 					}
 
-					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe, depth_copied_this_frame);
 					_append_late_generated_alpha_surfaces(p_render_data, generated_surfaces);
 
 					uint32_t post_alpha_split_idx = UINT32_MAX;
@@ -2374,7 +2431,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				}
 
 				if (merge_transparent_pass) {
-					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe, false);
 				} else {
 					if (ce_has_pre_transparent) {
 						_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
@@ -2395,7 +2452,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						_render_buffers_copy_depth_texture(p_render_data, false);
 						depth_copied_this_frame = true;
 					}
-					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe, depth_copied_this_frame);
 					_append_late_generated_alpha_surfaces(p_render_data, generated_surfaces);
 
 					uint32_t post_alpha_split_idx = UINT32_MAX;
@@ -2549,7 +2606,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 				RD::get_singleton()->draw_list_end();
 
-				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe, false);
 
 				// note, if MSAA is used we should get an automatic resolve of the color buffer here.
 
@@ -2594,7 +2651,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					depth_copied_this_frame = true;
 				}
 
-				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe, depth_copied_this_frame);
 				_append_late_generated_alpha_surfaces(p_render_data, generated_surfaces);
 
 				uint32_t post_alpha_split_idx = UINT32_MAX;

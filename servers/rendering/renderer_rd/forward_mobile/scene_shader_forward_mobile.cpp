@@ -530,7 +530,9 @@ SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwar
 	}
 
 	RD::PipelineRasterizationState raster_state;
-	raster_state.cull_mode = (p_pipeline_key.instance192 || p_pipeline_key.ubershader) ? RD::POLYGON_CULL_DISABLED : p_pipeline_key.cull_mode;
+	// Compact Instance64 records always have flags == 1u (non-mirrored positive winding), so
+	// non-ubershader pipelines can use hardware backface culling and preserve Early-Z / LRZ / HSR.
+	raster_state.cull_mode = ((p_pipeline_key.instance192 && !p_pipeline_key.instance64) || p_pipeline_key.ubershader) ? RD::POLYGON_CULL_DISABLED : p_pipeline_key.cull_mode;
 	raster_state.wireframe = wireframe || p_pipeline_key.wireframe;
 
 	RD::PipelineMultisampleState multisample_state;
@@ -1452,6 +1454,10 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 
 		actions.usage_defines["MODEL_MATRIX"] = "#define MODEL_MATRIX_USED\n";
 		actions.usage_defines["INV_MODEL_MATRIX"] = "#define INV_MODEL_MATRIX_USED\n#define MODEL_MATRIX_USED\n";
+		actions.usage_defines["MODEL_NORMAL_MATRIX"] = "#define MODEL_NORMAL_MATRIX_USED\n";
+		actions.usage_defines["MODELVIEW_NORMAL_MATRIX"] = "#define MODELVIEW_NORMAL_MATRIX_USED\n";
+		actions.usage_defines["NODE_POSITION_WORLD"] = "#define NODE_POSITION_WORLD_USED\n";
+		actions.usage_defines["NODE_POSITION_VIEW"] = "#define NODE_POSITION_VIEW_USED\n";
 
 		actions.usage_defines["POINT_SIZE"] = "#define POINT_SIZE_USED\n";
 		actions.usage_defines["POINT_COORD"] = "#define POINT_COORD_USED\n";

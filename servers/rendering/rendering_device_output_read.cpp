@@ -316,13 +316,30 @@ Error RenderingDevice::_production_output_replay_adopted_record(RendererRD::Exte
 		}
 	} scope_return{ *this };
 	RDAdoptedIndirectCoalesce::set_busy(true);
-	draw_list_bind_render_pipeline(list, row.created_pipeline);
-	draw_list_bind_vertex_array(list, retained_va);
-	draw_list_bind_index_array(list, retained_ia);
-	if (material.uniform_set.is_valid()) {
+	// Pending adopted indirect batch was already flushed above and set_busy(true) is active,
+	// so FLUSH_PENDING_ADOPTED_REPLAY() is a no-op. Deduplicate unchanged pipeline, vertex/index
+	// arrays, and already-bound uniform sets directly against draw_list.state across emitters.
+	if (draw_list.state.pipeline != row.created_pipeline) {
+		draw_list_bind_render_pipeline(list, row.created_pipeline);
+	}
+	if (!retained_va.is_valid() || draw_list.state.vertex_array != retained_va) {
+		draw_list_bind_vertex_array(list, retained_va);
+	}
+	if (!retained_ia.is_valid() || draw_list.state.index_array != retained_ia) {
+		draw_list_bind_index_array(list, retained_ia);
+	}
+	if (material.uniform_set.is_valid() &&
+			!(material.uniform_set_index < draw_list.state.set_count &&
+					material.uniform_set_index < MAX_UNIFORM_SETS &&
+					draw_list.state.sets[material.uniform_set_index].bound &&
+					draw_list.state.sets[material.uniform_set_index].uniform_set == material.uniform_set)) {
 		draw_list_bind_uniform_set(list, material.uniform_set, material.uniform_set_index);
 	}
-	draw_list_bind_uniform_set(list, row.transforms_uniform_set, 2);
+	if (!(2u < draw_list.state.set_count &&
+				draw_list.state.sets[2].bound &&
+				draw_list.state.sets[2].uniform_set == row.transforms_uniform_set)) {
+		draw_list_bind_uniform_set(list, row.transforms_uniform_set, 2);
+	}
 	if (push && push_bytes) {
 		draw_list_set_push_constant(list, push, push_bytes);
 	}

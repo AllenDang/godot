@@ -2666,7 +2666,7 @@ RID RendererSceneRenderRD::_acquire_particle_depth_slice_from_cache(
 	return p_slots[hit_idx].slice_texture;
 }
 
-void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, const RenderDataRD *p_render_data, bool p_is_reflection_probe) {
+void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, const RenderDataRD *p_render_data, bool p_is_reflection_probe, bool p_allow_back_depth) {
 	if (!p_rd || !p_render_data || p_is_reflection_probe || p_render_data->render_buffers.is_null() || !copy_effects) {
 		return;
 	}
@@ -2702,7 +2702,7 @@ void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, cons
 	}
 
 	RID src_depth;
-	if (rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
+	if (p_allow_back_depth && rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
 		src_depth = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0u, 0u);
 	} else if (rb->has_depth_texture()) {
 		src_depth = rb->get_depth_texture(0u);
@@ -2844,15 +2844,15 @@ void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, cons
 			has_normal_buffer);
 }
 
-void RendererSceneRenderRD::dispatch_late_particle_collision_phase(RD *p_rd, const RenderDataRD *p_render_data, bool p_is_reflection_probe) {
+void RendererSceneRenderRD::dispatch_late_particle_collision_phase(RD *p_rd, const RenderDataRD *p_render_data, bool p_is_reflection_probe, bool p_allow_back_depth) {
 	if (!p_rd || !p_render_data || p_is_reflection_probe || p_render_data->render_buffers.is_null()) {
 		return;
 	}
-	capture_particle_scene_depth_snapshot(p_rd, p_render_data, p_is_reflection_probe);
+	capture_particle_scene_depth_snapshot(p_rd, p_render_data, p_is_reflection_probe, p_allow_back_depth);
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	RID readable_depth;
 	Size2i depth_size = rb->get_internal_size();
-	if (rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
+	if (p_allow_back_depth && rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
 		readable_depth = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
 		const Size2i back_depth_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0);
 		if (back_depth_size.x > 0 && back_depth_size.y > 0) {

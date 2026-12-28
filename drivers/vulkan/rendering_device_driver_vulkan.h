@@ -300,6 +300,7 @@ public:
 		uint32_t frame_idx = UINT32_MAX;
 		uint32_t map_count = 0;
 		bool is_host_visible = false;
+		bool has_device_address = false;
 
 		bool is_dynamic() const { return frame_idx != UINT32_MAX; }
 	};
@@ -316,6 +317,10 @@ private:
 	Mutex zero_staging_buffer_mutex;
 	BufferID zero_staging_buffer;
 	std::atomic<const BufferInfo *> zero_staging_buffer_info{ nullptr };
+	// Reverse map from BDA GPU virtual address to live BufferInfo for OOM defense-in-depth
+	// fallback zeroing in command_particles_external_guard_fused_batch().
+	Mutex bda_address_map_mutex;
+	HashMap<uint64_t, BufferInfo *> bda_buffers_by_address;
 
 public:
 	virtual BufferID buffer_create(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, uint64_t p_frames_drawn) override final;
@@ -565,6 +570,7 @@ private:
 		uint64_t bda_scratch_address = 0;
 		uint32_t bda_scratch_capacity = 0;
 		uint32_t bda_scratch_offset = 0;
+		uint64_t bda_retired_scratch_bytes = 0;
 		LocalVector<RetiredBdaScratch> bda_retired_scratch_buffers;
 	};
 
@@ -582,8 +588,9 @@ private:
 		Framebuffer *active_framebuffer = nullptr;
 		RenderPassInfo *active_render_pass = nullptr;
 		LocalVector<PendingWaveCompletion> pending_wave_completions;
-		// Deferred COMPUTE_SHADER_BIT (SHADER_WRITE) -> HOST_BIT (HOST_READ) barrier for BDA
-		// batch transfers targeting HOST_VISIBLE readback buffers; flushed once at command_buffer_end.
+		// Deferred COMPUTE_SHADER_BIT|TRANSFER_BIT (SHADER_WRITE|TRANSFER_WRITE) -> HOST_BIT (HOST_READ)
+		// barrier for BDA batch transfers and transfer fallbacks targeting HOST_VISIBLE readback buffers;
+		// flushed once at command_buffer_end.
 		bool needs_bda_host_read_barrier = false;
 		// True when this command buffer recorded a render pass targeting an acquired swapchain framebuffer.
 		bool uses_swap_chain_framebuffer = false;
