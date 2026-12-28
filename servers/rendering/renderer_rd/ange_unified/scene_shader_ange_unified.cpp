@@ -631,7 +631,9 @@ SceneShaderAngeUnified::ShaderData::NativePipelineValueState SceneShaderAngeUnif
 			: primitive_rd_table[p_pipeline_key.primitive_type];
 
 	RD::PipelineRasterizationState raster_state;
-	raster_state.cull_mode = (p_pipeline_key.instance192 || p_pipeline_key.ubershader) ? RD::POLYGON_CULL_DISABLED : p_pipeline_key.cull_mode;
+	// Compact Instance64 records always have flags == 1u (non-mirrored positive winding), so
+	// non-ubershader pipelines can use hardware backface culling and preserve Early-Z / LRZ / HSR.
+	raster_state.cull_mode = ((p_pipeline_key.instance192 && !p_pipeline_key.instance64) || p_pipeline_key.ubershader) ? RD::POLYGON_CULL_DISABLED : p_pipeline_key.cull_mode;
 	raster_state.wireframe = wireframe || p_pipeline_key.wireframe;
 
 	RD::PipelineMultisampleState multisample_state;

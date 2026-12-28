@@ -82,12 +82,7 @@ struct Instance192Record {
 
 uint instance192_flags(uint index) {
 	if (instance64_compact) {
-		uint base = index * 4u;
-		vec4 row0 = transforms.data[base + 0u];
-		vec4 row1 = transforms.data[base + 1u];
-		vec4 row2 = transforms.data[base + 2u];
-		float det = determinant(mat3(row0.xyz, row1.xyz, row2.xyz));
-		return det < 0.0 ? 5u : 1u;
+		return 1u; // Compact Instance64 records always have flags == 1u (non-mirrored positive winding).
 	}
 	return floatBitsToUint(transforms.data[index * 12u + 11u].z);
 }
@@ -173,7 +168,7 @@ Instance192Record instance192_read(uint index, bool previous) {
 #endif
 		record.color = vec4(unpackHalf2x16(floatBitsToUint(packed.x)), unpackHalf2x16(floatBitsToUint(packed.y)));
 		record.custom = vec4(unpackHalf2x16(floatBitsToUint(packed.z)), unpackHalf2x16(floatBitsToUint(packed.w)));
-		record.flags = det < 0.0 ? 5u : 1u;
+		record.flags = 1u;
 		return record;
 	}
 	// Invalid history uses current geometry and never fetches stale previous.
