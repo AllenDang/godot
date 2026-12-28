@@ -2190,7 +2190,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		uint32_t bh = hash_murmur3_one_64(p_shader_rd.get_id());
 		bh = hash_murmur3_one_32((uint32_t(p_list) << 8) | (p_use_dir_shadow ? 0x80u : 0u), bh);
 		bh = hash_murmur3_one_64(key.scene_ubo.get_id(), bh);
-		const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_BUCKETS - 1u);
+		const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_HASH_BUCKETS - 1u);
 		return _resolve_cached_render_pass_uset(key, bucket, samplers);
 	};
 
@@ -2263,7 +2263,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				}
 				key.water_scene_color_full = water_scene_color_full;
 			}
-			water_params.render_pass_uniform_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 1, samplers);
+			water_params.render_pass_uniform_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_WATER_BUCKET, samplers);
 			// Soft waterfall particles can reuse the populated linear depth pyramid.
 			if (water_pyramid) {
 				p_params.render_pass_uniform_set = water_params.render_pass_uniform_set;
@@ -3440,7 +3440,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			rd->buffer_update(refl.dispatch, 0, sizeof(args), args);
 		}
 		key.water_hiz = cache.depth_mip[cache.produced_slot][0];
-		RID pre_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 2, samplers);
+		RID pre_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_WATER_PREPASS_BUCKET, samplers);
 		RenderListParameters pre(alpha_elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), water_count, reverse_cull,
 				PASS_MODE_COLOR_TRANSPARENT, pre_set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier,
 				p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, true);
@@ -3764,8 +3764,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						}
 						key.water_scene_color_full = water_scene_color_full;
 						// Keep full-res and half-res water_pyramid alpha uniform sets in distinct
-						// 2-way ping-pong buckets so alternating produced_slot (0/1) hits 100%.
-						const uint32_t water_bucket = p_scene_ubo_override.is_valid() ? (RP_USET_MEMO_BUCKETS - 3u) : (RP_USET_MEMO_BUCKETS - 1u);
+						// dedicated 2-way ping-pong buckets outside the hashed range so alternating
+						// produced_slot (0/1) hits 100% with zero hash-bucket collisions.
+						const uint32_t water_bucket = p_scene_ubo_override.is_valid() ? RP_USET_MEMO_WATER_HALF_RES_BUCKET : RP_USET_MEMO_WATER_BUCKET;
 						return _resolve_cached_render_pass_uset(key, water_bucket, samplers);
 					}
 					if (p_scene_ubo_override.is_valid()) {

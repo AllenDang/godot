@@ -87,6 +87,9 @@ public:
 		bool uses_fragment_time = false;
 		bool uses_vertex_time = false;
 		bool uses_vertex_view_or_projection = false;
+		bool uses_fragment_model_matrix = false;
+		bool uses_fragment_inv_model_matrix = false;
+		bool uses_fragment_model_normal_matrix = false;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_screen_texture = false;
 		bool uses_depth_texture = false;
@@ -118,11 +121,17 @@ private:
 
 	void _dump_function_deps(const ShaderLanguage::ShaderNode *p_node, const StringName &p_for_func, const HashMap<StringName, String> &p_func_code, String &r_to_add, HashSet<StringName> &added);
 	String _dump_node_code(const ShaderLanguage::Node *p_node, int p_level, GeneratedCode &r_gen_code, IdentifierActions &p_actions, const DefaultIdentifierActions &p_default_actions, bool p_assigning, bool p_scope = true);
+	void _track_stage_builtin_usage(const StringName &p_name, GeneratedCode &r_gen_code, const IdentifierActions &p_actions) const;
 
 	const ShaderLanguage::ShaderNode *shader = nullptr;
 	const ShaderLanguage::FunctionNode *function = nullptr;
 	StringName current_func_name;
 	StringName time_name;
+	StringName model_matrix_name;
+	StringName inv_model_matrix_name;
+	StringName model_normal_matrix_name;
+	StringName node_position_world_name;
+	StringName node_position_view_name;
 	HashSet<StringName> vertex_camera_builtins;
 	HashSet<StringName> texture_functions;
 

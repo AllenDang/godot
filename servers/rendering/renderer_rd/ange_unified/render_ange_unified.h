@@ -669,7 +669,11 @@ private:
 		RID water_depth, water_hiz, water_radiance, water_input, lake_reflection, water_dispatch;
 		RID water_reflection_resolved, water_caustics_map, water_height_grid, water_shafts, water_scene_color_full, water_wave_field, water_reflection_guide;
 	};
-	static constexpr uint32_t RP_USET_MEMO_BUCKETS = 32;
+	static constexpr uint32_t RP_USET_MEMO_HASH_BUCKETS = 32;
+	static constexpr uint32_t RP_USET_MEMO_WATER_BUCKET = RP_USET_MEMO_HASH_BUCKETS + 0u;
+	static constexpr uint32_t RP_USET_MEMO_WATER_PREPASS_BUCKET = RP_USET_MEMO_HASH_BUCKETS + 1u;
+	static constexpr uint32_t RP_USET_MEMO_WATER_HALF_RES_BUCKET = RP_USET_MEMO_HASH_BUCKETS + 2u;
+	static constexpr uint32_t RP_USET_MEMO_BUCKETS = RP_USET_MEMO_HASH_BUCKETS + 3u;
 	struct RenderPassUsetMemoEntry {
 		RenderPassUsetKey key;
 		RID uset;

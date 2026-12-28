@@ -1605,7 +1605,7 @@ RID RenderAngeUnified::_get_cached_render_pass_uniform_set(RID p_shader_rd, Rend
 	uint32_t bh = hash_murmur3_one_64(p_shader_rd.get_id());
 	bh = hash_murmur3_one_32((uint32_t(p_render_list) << 8) | (p_pass_offset & 0x3Fu) | (p_voxel_capture ? 0x40u : 0u) | (p_use_directional_shadow_atlas ? 0x80u : 0u), bh);
 	bh = hash_murmur3_one_64(key.scene_ubo.get_id(), bh);
-	const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_BUCKETS - 1u);
+	const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_HASH_BUCKETS - 1u);
 
 	return _resolve_cached_render_pass_uset(key, bucket, p_samplers);
 }
