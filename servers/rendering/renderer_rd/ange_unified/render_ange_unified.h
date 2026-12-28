@@ -100,6 +100,14 @@ private:
 		RENDER_LIST_MAX
 	};
 
+	static constexpr uint32_t instance_buffer_min_elements(RenderListType p_list) {
+#if defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
+		return p_list == RENDER_LIST_OPAQUE ? 1024u : 512u;
+#else
+		return p_list == RENDER_LIST_OPAQUE ? uint32_t(INSTANCE_DATA_BUFFER_MIN_SIZE) : 512u;
+#endif
+	}
+
 	SceneShaderAngeUnified scene_shader;
 	TileLightingPassShaderRD tile_lighting_shader;
 	RID tile_lighting_version;
@@ -258,6 +266,7 @@ private:
 	WorldVolumetricShafts world_shafts;
 	AngeGpuDriverQuirks driver_quirks;
 	WorldVoxelGI world_voxels;
+	uint64_t world_voxels_touched_frame = UINT64_MAX;
 	struct VoxelSurface {
 		uint64_t instance_revision;
 		uint64_t material_version;
@@ -925,6 +934,14 @@ private:
 		LocalVector<ShadowPass> shadow_passes;
 
 		void grow_instance_buffer(RenderListType p_render_list, uint32_t p_req_element_count, bool p_append);
+		void shrink_idle_uma_buffers() {
+			for (int i = 0; i < RENDER_LIST_MAX; ++i) {
+				if (instance_buffer[i].shrink_if_idle()) {
+					curr_gpu_ptr[i] = nullptr;
+				}
+			}
+			uniform_buffers.shrink_if_idle();
+		}
 	} scene_state;
 
 	// The directional atlas is shared across views. Only its last complete

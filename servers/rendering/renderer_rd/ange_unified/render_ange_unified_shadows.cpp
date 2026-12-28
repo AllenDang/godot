@@ -150,6 +150,7 @@ void RenderAngeUnified::_sample_shadow_depths(const Ref<RenderBufferDataAngeUnif
 /* Unified Pre-Opaque Orchestration: D32 Directional PSSM + Local Shadows + Z-Bin Light Grid + Hybrid GI */
 
 AABB RenderAngeUnified::get_world_probe_region(const Ref<RenderSceneBuffers> &p_buffers, RID p_scenario, RID p_environment, uint32_t p_layers, const Vector3 &p_camera) {
+	world_voxels_touched_frame = RSG::rasterizer ? RSG::rasterizer->get_frame_number() : 0u;
 	const auto quality = RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_environment);
 	const bool reflections = world_voxels.wants_reflections(quality.world_reflections) &&
 			(!is_environment(p_environment) || environment_get_reflection_source(p_environment) != RSE::ENV_REFLECTION_SOURCE_DISABLED);

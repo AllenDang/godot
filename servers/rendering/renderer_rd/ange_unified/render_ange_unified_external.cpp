@@ -805,7 +805,7 @@ Error RenderAngeUnified::ensure_native_material_recipe_sources_ready() {
 	for (RenderListType rl : { RENDER_LIST_OPAQUE, RENDER_LIST_CUSTOM_FORWARD, RENDER_LIST_ALPHA }) {
 		if (scene_state.instance_buffer[rl]._get_if_ready(0u).is_null()) {
 			if (scene_state.instance_buffer[rl].get_size(0u) == 0u) {
-				scene_state.instance_buffer[rl].set_storage_size(0u, INSTANCE_DATA_BUFFER_MIN_SIZE * sizeof(SceneState::InstanceData));
+				scene_state.instance_buffer[rl].set_storage_size(0u, instance_buffer_min_elements(rl) * sizeof(SceneState::InstanceData));
 			}
 			scene_state.instance_buffer[rl].prepare_for_upload();
 		}
