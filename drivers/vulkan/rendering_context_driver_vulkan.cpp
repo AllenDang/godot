@@ -758,17 +758,25 @@ Error RenderingContextDriverVulkan::_initialize_instance() {
 #endif
 
 	// Physical device.
-	if (enabled_instance_extension_names.has(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
+	// Only resolve Vulkan 1.1 core symbols when the instance loader supports >= 1.1.
+	// Also resolve KHR symbols whenever VK_KHR_get_physical_device_properties2 is enabled
+	// so Vulkan 1.0 physical devices running under a 1.1+ loader (e.g. Android libvulkan.so)
+	// can dispatch via *KHR instead of hitting a NULL 1.1 core driver dispatch slot.
+	if (instance_api_version >= VK_API_VERSION_1_1) {
 		functions.GetPhysicalDeviceFeatures2 = PFN_vkGetPhysicalDeviceFeatures2(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"));
 		functions.GetPhysicalDeviceProperties2 = PFN_vkGetPhysicalDeviceProperties2(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
+	}
+	if (enabled_instance_extension_names.has(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
+		functions.GetPhysicalDeviceFeatures2KHR = PFN_vkGetPhysicalDeviceFeatures2KHR(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2KHR"));
+		functions.GetPhysicalDeviceProperties2KHR = PFN_vkGetPhysicalDeviceProperties2KHR(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR"));
 
 		// In Vulkan 1.0, the functions might be accessible under their original extension names.
 		if (functions.GetPhysicalDeviceFeatures2 == nullptr) {
-			functions.GetPhysicalDeviceFeatures2 = PFN_vkGetPhysicalDeviceFeatures2(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2KHR"));
+			functions.GetPhysicalDeviceFeatures2 = functions.GetPhysicalDeviceFeatures2KHR;
 		}
 
 		if (functions.GetPhysicalDeviceProperties2 == nullptr) {
-			functions.GetPhysicalDeviceProperties2 = PFN_vkGetPhysicalDeviceProperties2(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR"));
+			functions.GetPhysicalDeviceProperties2 = functions.GetPhysicalDeviceProperties2KHR;
 		}
 	}
 
