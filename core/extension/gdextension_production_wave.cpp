@@ -1854,10 +1854,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				};
 				for (uint32_t si = 0; si < d.set_count; ++si) {
 					const RenderingDevice::UniformSet *us = resolved_slots[d.first_set_slot + si].uniform_set;
+					const bool has_ranges = (us->draw_trackers_ranges.size() == us->draw_trackers.size());
 					for (int ti = 0; ti < us->draw_trackers.size(); ++ti) {
-						// UniformSet bindings currently bind whole storage buffers (bd.offset == 0,
-						// no subrange metadata on UniformSet), so pass (0, 0) conservatively.
-						check_tracker_range(us->draw_trackers[ti], us->draw_trackers_usage[ti], 0ull, 0ull);
+						const uint64_t range_off = has_ranges ? us->draw_trackers_ranges[ti].offset : 0ull;
+						const uint64_t range_size = has_ranges ? us->draw_trackers_ranges[ti].size : 0ull;
+						check_tracker_range(us->draw_trackers[ti], us->draw_trackers_usage[ti], range_off, range_size);
 					}
 				}
 				if ((d.flags & ANGE_WAVE_DISPATCH_INDIRECT_V1) != 0u) {
@@ -1888,8 +1889,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				};
 				for (uint32_t si = 0; si < d.set_count; ++si) {
 					const RenderingDevice::UniformSet *us = resolved_slots[d.first_set_slot + si].uniform_set;
+					const bool has_ranges = (us->draw_trackers_ranges.size() == us->draw_trackers.size());
 					for (int ti = 0; ti < us->draw_trackers.size(); ++ti) {
-						record_tracker_range(us->draw_trackers[ti], us->draw_trackers_usage[ti], 0ull, 0ull);
+						const uint64_t range_off = has_ranges ? us->draw_trackers_ranges[ti].offset : 0ull;
+						const uint64_t range_size = has_ranges ? us->draw_trackers_ranges[ti].size : 0ull;
+						record_tracker_range(us->draw_trackers[ti], us->draw_trackers_usage[ti], range_off, range_size);
 					}
 				}
 				if ((d.flags & ANGE_WAVE_DISPATCH_INDIRECT_V1) != 0u) {
