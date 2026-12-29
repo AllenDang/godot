@@ -1129,6 +1129,68 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 		uint32_t color_subpass = requires_separate_transparent
 				? 0u
 				: (transparent ? last_external_transparent_subpass : last_external_opaque_subpass);
+		RD::FramebufferFormatID fallback_single_forward_fb_format = RD::INVALID_FORMAT_ID;
+		RD::FramebufferFormatID fallback_hdr_single_forward_fb_format = RD::INVALID_FORMAT_ID;
+		RD::FramebufferFormatID fallback_1x_composite_fb_format = RD::INVALID_FORMAT_ID;
+		if (color_fb_format == RD::INVALID_FORMAT_ID) {
+			// Synthesize the single-forward color+depth FB format matching get_single_forward_fb(false)
+			// so pre-first-frame cold-boot warmup (WorldWarmupStage::ExternalParticlePso) actually
+			// compiles and caches the GPU PSO instead of only kicking shaders.
+			const bool can_storage = _render_buffers_can_be_storage();
+			const RD::TextureSamples fallback_samples = (global_pipeline_data_required.texture_samples < RD::TEXTURE_SAMPLES_MAX)
+					? RD::TextureSamples(global_pipeline_data_required.texture_samples)
+					: RD::TEXTURE_SAMPLES_1;
+			auto make_single_forward_fb_format = [&](RD::DataFormat p_color_fmt, RD::TextureSamples p_samples) -> RD::FramebufferFormatID {
+				const bool msaa = p_samples > RD::TEXTURE_SAMPLES_1;
+				Vector<RD::AttachmentFormat> fallback_attachments;
+				RD::AttachmentFormat color_att;
+				color_att.samples = p_samples;
+				color_att.format = p_color_fmt;
+				color_att.usage_flags = RenderSceneBuffersRD::get_color_usage_bits(false, msaa, can_storage);
+				fallback_attachments.push_back(color_att);
+
+				RD::AttachmentFormat depth_att;
+				depth_att.samples = p_samples;
+				depth_att.format = RenderSceneBuffersRD::get_depth_format(false, msaa, can_storage);
+				depth_att.usage_flags = RenderSceneBuffersRD::get_depth_usage_bits(false, msaa, can_storage);
+				fallback_attachments.push_back(depth_att);
+
+				if (msaa) {
+					RD::AttachmentFormat resolve_att;
+					resolve_att.samples = RD::TEXTURE_SAMPLES_1;
+					resolve_att.format = p_color_fmt;
+					resolve_att.usage_flags = RenderSceneBuffersRD::get_color_usage_bits(true, false, can_storage);
+					fallback_attachments.push_back(resolve_att);
+				}
+
+				Vector<RD::FramebufferPass> fallback_passes;
+				RD::FramebufferPass pass;
+				pass.color_attachments.push_back(0);
+				pass.depth_attachment = 1;
+				if (msaa) {
+					pass.resolve_attachments.push_back(2);
+				}
+				fallback_passes.push_back(pass);
+
+				return rd->framebuffer_format_create_multipass(fallback_attachments, fallback_passes, 1);
+			};
+
+			const RD::DataFormat preferred_color_fmt = _render_buffers_get_preferred_color_format();
+			fallback_single_forward_fb_format = make_single_forward_fb_format(preferred_color_fmt, fallback_samples);
+			fallback_1x_composite_fb_format = (fallback_samples == RD::TEXTURE_SAMPLES_1)
+					? fallback_single_forward_fb_format
+					: make_single_forward_fb_format(preferred_color_fmt, RD::TEXTURE_SAMPLES_1);
+			if (fallback_single_forward_fb_format != RD::INVALID_FORMAT_ID) {
+				color_fb_format = fallback_single_forward_fb_format;
+				color_subpass = 0u;
+			}
+			const bool fallback_msaa = fallback_samples > RD::TEXTURE_SAMPLES_1;
+			const uint32_t fallback_color_usage = RenderSceneBuffersRD::get_color_usage_bits(false, fallback_msaa, can_storage);
+			if (preferred_color_fmt != RD::DATA_FORMAT_R16G16B16A16_SFLOAT &&
+					rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fallback_color_usage)) {
+				fallback_hdr_single_forward_fb_format = make_single_forward_fb_format(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fallback_samples);
+			}
+		}
 		SceneShaderAngeUnified::ShaderVersion color_version = SceneShaderAngeUnified::SHADER_VERSION_COLOR_PASS;
 		if (!transparent && color_fb_format != RD::INVALID_FORMAT_ID && last_external_opaque_defer_fog) {
 			color_version = SceneShaderAngeUnified::SHADER_VERSION_COLOR_FOG_MASK;
@@ -1138,6 +1200,10 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 				: RendererRD::ExternalPacketPass::OPAQUE;
 		if (color_fb_format != RD::INVALID_FORMAT_ID) {
 			record_pass_err(warm_single_pass(color_version, color_pass, color_fb_format, color_subpass, false));
+			if (fallback_hdr_single_forward_fb_format != RD::INVALID_FORMAT_ID &&
+					fallback_hdr_single_forward_fb_format != color_fb_format) {
+				record_pass_err(warm_single_pass(color_version, color_pass, fallback_hdr_single_forward_fb_format, 0u, false));
+			}
 		} else {
 			// Viewport has not rendered a frame yet: poll finished groups and kick
 			// async shader compilation without blocking RenderThread.
@@ -1185,12 +1251,17 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 						? RD::DATA_FORMAT_D32_SFLOAT
 						: RenderSceneBuffersRD::get_depth_format(false, false, false);
 				if (RendererRD::CopyEffects *copy_fx = RendererRD::CopyEffects::get_singleton()) {
-					// Never pass multi-attachment framebuffers (such as main_fb subpass 0 or
-					// 2-attachment reactive FB) to CopyEffects half-res composite warmup.
-					const RD::FramebufferFormatID composite_target_fb =
-							(last_external_separate_transparent_fb_format != RD::INVALID_FORMAT_ID)
-							? last_external_separate_transparent_fb_format
-							: ((color_subpass == 0u) ? color_fb_format : RD::FramebufferFormatID(RD::INVALID_FORMAT_ID));
+					// Never pass multi-attachment or MSAA framebuffers (such as main_fb subpass 0,
+					// 2-attachment reactive FB, or MSAA single_forward_fb) to CopyEffects half-res composite warmup.
+					RD::FramebufferFormatID composite_target_fb = RD::INVALID_FORMAT_ID;
+					if (last_external_separate_transparent_fb_format != RD::INVALID_FORMAT_ID) {
+						composite_target_fb = last_external_separate_transparent_fb_format;
+					} else if (fallback_1x_composite_fb_format != RD::INVALID_FORMAT_ID) {
+						composite_target_fb = fallback_1x_composite_fb_format;
+					} else if (color_subpass == 0u && color_fb_format != RD::INVALID_FORMAT_ID &&
+							rd->framebuffer_format_get_texture_samples(color_fb_format, 0) == RD::TEXTURE_SAMPLES_1) {
+						composite_target_fb = color_fb_format;
+					}
 					copy_fx->warm_half_res_alpha_pipelines(composite_target_fb, half_depth_fmt);
 					const uint32_t color_only_usage = RenderSceneBuffersRD::get_color_usage_bits(false, false, _render_buffers_can_be_storage());
 					auto warm_color_only_composite = [&](RD::DataFormat p_color_fmt) {
@@ -1255,6 +1326,29 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 					shadow_fb_format,
 					0u,
 					true));
+		} else {
+			// Synthesize both 32-bit and 16-bit shadow atlas formats when mixed directional/positional
+			// bit depths are configured, matching direction_shadow_get_fb() attachment usage verbatim.
+			const bool want_32 = global_pipeline_data_required.use_32_bit_shadows || !global_pipeline_data_required.use_16_bit_shadows;
+			const uint32_t use_16_start = want_32 ? 0u : 1u;
+			const uint32_t use_16_iters = global_pipeline_data_required.use_16_bit_shadows ? 2u : 1u;
+			for (uint32_t u16 = use_16_start; u16 < use_16_iters; ++u16) {
+				Vector<RD::AttachmentFormat> shadow_attachments;
+				RD::AttachmentFormat shadow_att;
+				shadow_att.format = RendererRD::LightStorage::get_shadow_atlas_depth_format(u16 != 0u);
+				shadow_att.usage_flags = RendererRD::LightStorage::get_shadow_atlas_depth_usage_bits() |
+						RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+				shadow_attachments.push_back(shadow_att);
+				const RD::FramebufferFormatID synth_shadow_fb = rd->framebuffer_format_create(shadow_attachments);
+				if (synth_shadow_fb != RD::INVALID_FORMAT_ID) {
+					record_pass_err(warm_single_pass(
+							SceneShaderAngeUnified::SHADER_VERSION_SHADOW_PASS,
+							RendererRD::ExternalPacketPass::SHADOW,
+							synth_shadow_fb,
+							0u,
+							true));
+				}
+			}
 		}
 	}
 

@@ -964,7 +964,7 @@ layout(early_fragment_tests) in;
 #define ANGE_FRAG_NEEDS_INV_VIEW_MATRIX
 #endif
 
-#if defined(MODEL_MATRIX_USED) || defined(MODEL_NORMAL_MATRIX_USED) || defined(NODE_POSITION_VIEW_USED) || defined(ALPHA_HASH_USED) || defined(INV_MODEL_MATRIX_USED)
+#if defined(FRAGMENT_MODEL_MATRIX_USED) || defined(FRAGMENT_MODEL_NORMAL_MATRIX_USED) || defined(FRAGMENT_INV_MODEL_MATRIX_USED) || defined(ALPHA_HASH_USED)
 #define ANGE_FRAG_NEEDS_MODEL_MATRIX
 #endif
 
@@ -1435,7 +1435,7 @@ void main() {
 	vec3 light_vertex = vertex;
 #endif
 
-#ifdef MODEL_NORMAL_MATRIX_USED
+#ifdef FRAGMENT_MODEL_NORMAL_MATRIX_USED
 #ifdef USE_INSTANCE192_OUTPUT
 	mat3 model_normal_matrix = instance192_record.normal;
 #else
@@ -1448,7 +1448,7 @@ void main() {
 #endif
 #endif
 
-#ifdef INV_MODEL_MATRIX_USED
+#ifdef FRAGMENT_INV_MODEL_MATRIX_USED
 #ifdef USE_INSTANCE192_OUTPUT
 	mat4 read_inv_model_matrix = instance192_record.inverse_model;
 #else
@@ -2315,7 +2315,7 @@ void main() {
 #endif
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
-#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+#if defined(USE_INSTANCE192_OUTPUT) && !defined(USE_SHADOW_TO_OPACITY)
 #if !defined(AMBIENT_LIGHT_DISABLED) && defined(USE_RADIANCE_OCTMAP_ARRAY)
 #ifdef BENT_NORMAL_MAP_USED
 	hvec3 premul_indirect_normal = bent_normal_vector;
@@ -2343,7 +2343,11 @@ void main() {
 	}
 #endif
 #endif // !AMBIENT_LIGHT_DISABLED && USE_RADIANCE_OCTMAP_ARRAY
+#ifdef PREMUL_ALPHA_USED
 	if (premul_alpha > half(0.001)) {
+#else
+	if (alpha > half(0.001)) {
+#endif
 #endif
 		vec3 world_pos_fwd = vec3(0.0);
 		if (ange_fwd_feature(FWD_CAPSULE_AO) || ange_world_gi_enabled() || ange_screen_gi_enabled() || ange_voxel_lobe_c0_enabled() || ange_fwd_feature(FWD_PROBE_VOXEL_FALLBACK) || ange_fwd_feature(FWD_WORLD_REFLECTIONS) || ange_fwd_feature(FWD_WATER_RECEIVER)) {
@@ -2378,7 +2382,7 @@ void main() {
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 			float lod;
 			half blend = half(modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod));
-#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+#if defined(USE_INSTANCE192_OUTPUT) && !defined(USE_SHADOW_TO_OPACITY)
 			float ref_lod = premul_ref_lod;
 #else
 			float ref_lod = vec3_to_oct_lod(dFdx(vec3(ref_vec)), dFdy(vec3(ref_vec)), scene_data_block.data.radiance_pixel_size);
@@ -2488,7 +2492,7 @@ void main() {
 				vec3 bent_v_fwd = normalize(ange_view_dir(gi_bn_fwd));
 				vec3 ambient_dir_fwd = scene_data.radiance_inverse_xform * bent_v_fwd;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+#if defined(USE_INSTANCE192_OUTPUT) && !defined(USE_SHADOW_TO_OPACITY)
 				float ambient_lod_fwd = 0.0;
 #else
 				float ambient_lod_fwd = vec3_to_oct_lod(dFdx(ambient_dir_fwd), dFdy(ambient_dir_fwd), scene_data_block.data.radiance_pixel_size);
@@ -2528,7 +2532,7 @@ void main() {
 				vec3 ambient_dir = scene_data.radiance_inverse_xform * vec3(indirect_normal);
 #endif
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+#if defined(USE_INSTANCE192_OUTPUT) && !defined(USE_SHADOW_TO_OPACITY)
 				float ambient_lod = premul_ambient_lod;
 #else
 				float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
@@ -2658,7 +2662,7 @@ void main() {
 			if (sc_scene_use_reflection_cubemap()) {
 				vec3 sky_ref_vec = scene_data.radiance_inverse_xform * reflected;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+#if defined(USE_INSTANCE192_OUTPUT) && !defined(USE_SHADOW_TO_OPACITY)
 				float ref_lod = 0.0;
 #else
 				float ref_lod = vec3_to_oct_lod(dFdx(sky_ref_vec), dFdy(sky_ref_vec), scene_data_block.data.radiance_pixel_size);
@@ -3010,8 +3014,8 @@ void main() {
 		}
 #endif
 #endif
-#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
-	} // if (premul_alpha > half(0.001))
+#if defined(USE_INSTANCE192_OUTPUT) && !defined(USE_SHADOW_TO_OPACITY)
+	} // if (premul_alpha/alpha > half(0.001))
 #endif
 #endif // !MODE_RENDER_DEPTH && !MODE_UNSHADED
 

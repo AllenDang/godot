@@ -312,6 +312,25 @@ public:
 
 private:
 	struct ViewportDepthSlot {
+		struct CopySourceCache {
+			RID src_depth_rid;
+			RID temp_slice;
+			RID depth_uset;
+			RID depth_shader;
+			RID depth_sampler;
+			uint32_t src_depth_width = 0;
+			uint32_t src_depth_height = 0;
+			uint32_t src_depth_format = 0;
+			uint32_t src_depth_texture_type = 0;
+			uint32_t src_depth_array_layers = 0;
+			bool uses_temp_slice = false;
+
+			RID src_normal_rid;
+			RID normal_uset;
+			RID normal_shader;
+			RID normal_sampler;
+		};
+
 		RID viewport;
 		RID render_target;
 		Ref<DepthSnapshotGeneration> current_snapshot;
@@ -319,6 +338,7 @@ private:
 		// Mobile v24.1: Small per-viewport ring pool (up to 4 generations) so in-flight
 		// compute leases never force per-frame texture alloc/free + persistent-set eviction.
 		LocalVector<Ref<DepthSnapshotGeneration>> reusable_snapshots;
+		CopySourceCache copy_cache;
 		float default_slab_thickness_m = 0.50f;
 		float default_silhouette_jump_m = 0.50f;
 		uint64_t last_captured_frame = 0;
@@ -347,10 +367,13 @@ private:
 	RID dummy_normal_texture;
 	HashMap<uint64_t, ViewportDepthSlot> depth_snapshots_by_viewport;
 	LocalVector<Ref<DepthSnapshotGeneration>> retired_depth_snapshots;
+	LocalVector<RID> retired_copy_cache_uniform_sets;
+	LocalVector<RID> retired_copy_cache_textures;
 	StandaloneNearestCopyPipeline standalone_copy;
 	SafeNumeric<uint32_t> active_lease_counter{ 0 };
 	SafeNumeric<uint32_t> live_rid_counter{ 0 };
 	SafeNumeric<uint32_t> depth_snapshot_slot_count{ 0 };
+	SafeNumeric<uint32_t> retired_copy_cache_count{ 0 };
 	uint64_t last_depth_sweep_frame = UINT64_MAX;
 	SafeNumeric<uint32_t> fb_first_free_counter{ 0 };
 	SafeNumeric<uint32_t> normal_fb_first_free_counter{ 0 };
@@ -358,6 +381,11 @@ private:
 
 	void reap_retired_depth_snapshots_locked(LocalVector<Ref<DepthSnapshotGeneration>> &r_to_release);
 	void release_retired_depth_snapshots(LocalVector<Ref<DepthSnapshotGeneration>> &p_to_release);
+	static void extract_depth_copy_cache_rids(ViewportDepthSlot::CopySourceCache &r_cache, LocalVector<RID> &r_usets, LocalVector<RID> &r_slices);
+	static void extract_normal_copy_cache_rids(ViewportDepthSlot::CopySourceCache &r_cache, LocalVector<RID> &r_usets);
+	static void extract_all_copy_cache_rids(ViewportDepthSlot::CopySourceCache &r_cache, LocalVector<RID> &r_usets, LocalVector<RID> &r_slices);
+	void drain_retired_copy_cache_locked(LocalVector<RID> &r_usets, LocalVector<RID> &r_slices);
+	static void release_copy_cache_rids(RenderingDevice *p_rd, LocalVector<RID> &r_usets, LocalVector<RID> &r_slices);
 	RID ensure_dummy_normal_texture_locked();
 	Error ensure_standalone_nearest_copy_pipeline(RenderingDevice *p_rd, int64_t p_fb_format);
 	Error ensure_standalone_normal_copy_pipeline(RenderingDevice *p_rd, int64_t p_fb_format);
@@ -452,7 +480,7 @@ public:
 	void invalidate_render_target_depth_snapshot(RID p_render_target, bool p_preserve_armed_request = false);
 	void sweep_idle_depth_snapshots(uint64_t p_frame_number, uint32_t p_idle_threshold = 120u);
 	void reap_retired_depth_snapshots();
-	bool has_any_depth_snapshot_slots() const { return depth_snapshot_slot_count.get() > 0u; }
+	bool has_any_depth_snapshot_slots() const { return depth_snapshot_slot_count.get() > 0u || retired_copy_cache_count.get() > 0u; }
 
 	uint32_t get_active_lease_count() const { return active_lease_counter.get(); }
 	uint32_t get_live_rid_count() const { return live_rid_counter.get(); }

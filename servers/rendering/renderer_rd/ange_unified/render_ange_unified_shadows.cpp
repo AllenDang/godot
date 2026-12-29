@@ -1456,7 +1456,7 @@ void RenderAngeUnified::_render_shadow_process() {
 		uint32_t bh = hash_murmur3_one_64(key.shader_rd.get_id());
 		bh = hash_murmur3_one_32((uint32_t(RENDER_LIST_SECONDARY) << 8) | (pass_offset & 0x3Fu) | (is_voxel ? 0x40u : 0u), bh);
 		bh = hash_murmur3_one_64(key.scene_ubo.get_id(), bh);
-		const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_BUCKETS - 1u);
+		const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_HASH_BUCKETS - 1u);
 		sp.rp_uniform_set = _resolve_cached_render_pass_uset(key, bucket, default_samplers);
 	}
 }

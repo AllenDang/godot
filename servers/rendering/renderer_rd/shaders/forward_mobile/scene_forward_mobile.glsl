@@ -1436,30 +1436,36 @@ void main() {
 			scene_data.inv_view_matrix[1],
 			scene_data.inv_view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
+#if defined(FRAGMENT_MODEL_MATRIX_USED) || defined(FRAGMENT_MODEL_NORMAL_MATRIX_USED) || defined(FRAGMENT_INV_MODEL_MATRIX_USED) || defined(ALPHA_HASH_USED)
+#ifdef USE_INSTANCE192_OUTPUT
+	Instance192Record instance192_record = instance192_read(instance192_interp.x, false);
+	mat4 read_model_matrix = instance192_record.model;
+#else
 	mat4 read_model_matrix = transpose(mat4(instances.data[draw_call.instance_index].transform[0],
 			instances.data[draw_call.instance_index].transform[1],
 			instances.data[draw_call.instance_index].transform[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
+#endif
+#endif
 
 #ifdef LIGHT_VERTEX_USED
 	vec3 light_vertex = vertex;
 #endif //LIGHT_VERTEX_USED
 
+#ifdef FRAGMENT_MODEL_NORMAL_MATRIX_USED
+#ifdef USE_INSTANCE192_OUTPUT
+	mat3 model_normal_matrix = instance192_record.normal;
+#else
 	mat3 model_normal_matrix;
 	if (bool(instances.data[draw_call.instance_index].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE)) {
 		model_normal_matrix = transpose(inverse(mat3(read_model_matrix)));
 	} else {
 		model_normal_matrix = mat3(read_model_matrix);
 	}
-#ifdef USE_INSTANCE192_OUTPUT
-#if defined(MODEL_MATRIX_USED) || defined(MODEL_NORMAL_MATRIX_USED) || defined(INV_MODEL_MATRIX_USED) || defined(NODE_POSITION_WORLD_USED) || defined(NODE_POSITION_VIEW_USED) || defined(ALPHA_HASH_USED)
-	Instance192Record instance192_record = instance192_read(instance192_interp.x, false);
-	read_model_matrix = instance192_record.model;
-	model_normal_matrix = instance192_record.normal;
 #endif
 #endif
 
-#ifdef INV_MODEL_MATRIX_USED
+#ifdef FRAGMENT_INV_MODEL_MATRIX_USED
 #ifdef USE_INSTANCE192_OUTPUT
 	mat4 read_inv_model_matrix = instance192_record.inverse_model;
 #else

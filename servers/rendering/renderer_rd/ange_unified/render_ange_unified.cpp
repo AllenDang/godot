@@ -1591,6 +1591,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	// Fill lists: RENDER_LIST_OPAQUE (Subpass 0 G-Buffer), RENDER_LIST_CUSTOM_FORWARD (Subpass 2), RENDER_LIST_ALPHA (Subpass 2)
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, is_reflection_probe || use_msaa ? PASS_MODE_COLOR : PASS_MODE_GBUFFER, false, prepare_deferred_fog, &generated_surfaces);
+	bool has_late_particle_depth_phase = false;
 	if (!is_reflection_probe && rb.is_valid()) {
 		RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton();
 		RendererRD::ParticlesCollisionSceneRD *collision_scene = ps ? ps->get_collision_scene_rd() : nullptr;
@@ -1598,7 +1599,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		const bool has_late_transparent_depth_phase = GDExtensionDeviceExit::has_active_late_transparent_depth_phase(RD::get_singleton(), scene_viewport);
 		if (has_late_transparent_depth_phase ||
 				(collision_scene && collision_scene->has_pending_depth_snapshot_request(scene_viewport, frame))) {
-			scene_state.used_depth_texture = true;
+			has_late_particle_depth_phase = true;
+			// On MSAA, dispatch_late_particle_collision_phase needs a 1x resolved depth copy
+			// (RB_TEX_BACK_DEPTH). On non-MSAA, it samples RB_TEX_DEPTH directly (with cached
+			// depth slice for D24S8/D32S8) into the collision snapshot without paying for a
+			// redundant full-res RB_TEX_BACK_DEPTH copy pass.
+			if (use_msaa) {
+				scene_state.used_depth_texture = true;
+			}
 		}
 		if (ps && p_render_data->instances && has_late_transparent_depth_phase) {
 			bool ext_screen_tex = false;
@@ -1931,7 +1939,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool deferred_tile_fog = (tile_fog_mode != AngeGpuDriverQuirks::TILE_FOG_INLINE);
 	p_render_data->scene_data->dual_source_fog = deferred_tile_fog;
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required || use_contact_shadows;
-	_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid(), false, radiance_texture);
+	_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid(), false, radiance_texture, !is_reflection_probe);
 	if (is_environment(p_render_data->environment)) {
 		if (fog.options[2] > 0.0f) {
 			base_forward_features |= SceneShaderAngeUnified::FWD_NATIVE_HEIGHT_FOG;
@@ -1986,6 +1994,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			p_render_data->render_region == Rect2() &&
 			!rb->is_dynamic_resolution_active() &&
 			screen_size == rb->get_internal_size();
+	bool has_half_res_external_alpha = false;
 	if (can_use_half_res_alpha) {
 		RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton();
 		const uint32_t alpha_count = render_list[RENDER_LIST_ALPHA].elements.size();
@@ -1995,7 +2004,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				continue;
 			}
 			// Skip dormant external particle emitters so zero-live volumetric emitters do not
-			// needlessly force used_depth_texture and split the mobile TBDR render pass.
+			// needlessly split the mobile TBDR render pass.
 			if (el->owner && el->owner->instance_count == 0 &&
 					el->external_surface.get_profile() != RendererRD::ExternalOutputConfig::INDEXED_144) {
 				continue;
@@ -2010,11 +2019,15 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					continue;
 				}
 			}
-			scene_state.used_depth_texture = true;
+			has_half_res_external_alpha = true;
 			break;
 		}
 	}
-	const bool other_split = screen_air || scene_state.used_lake || scene_state.used_linear_hiz || compact_export || using_engine_taau || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha);
+	// Keep scene_state.used_depth_texture separate from has_half_res_external_alpha and
+	// has_late_particle_depth_phase so non-MSAA standalone color-only half-res composite and
+	// late particle collision depth snapshots can sample RB_TEX_DEPTH directly without paying
+	// for an extra full-resolution RB_TEX_BACK_DEPTH copy pass.
+	const bool other_split = screen_air || scene_state.used_lake || scene_state.used_linear_hiz || compact_export || using_engine_taau || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || has_half_res_external_alpha || has_late_particle_depth_phase || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha);
 
 	const bool override_depth = use_msaa && render_target.is_valid() && texture_storage->render_target_get_override_depth(render_target).is_valid();
 	const bool resolve_depth = use_msaa && !is_reflection_probe &&
@@ -2177,7 +2190,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		uint32_t bh = hash_murmur3_one_64(p_shader_rd.get_id());
 		bh = hash_murmur3_one_32((uint32_t(p_list) << 8) | (p_use_dir_shadow ? 0x80u : 0u), bh);
 		bh = hash_murmur3_one_64(key.scene_ubo.get_id(), bh);
-		const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_BUCKETS - 1u);
+		const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_HASH_BUCKETS - 1u);
 		return _resolve_cached_render_pass_uset(key, bucket, samplers);
 	};
 
@@ -2250,7 +2263,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				}
 				key.water_scene_color_full = water_scene_color_full;
 			}
-			water_params.render_pass_uniform_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 1, samplers);
+			water_params.render_pass_uniform_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_WATER_BUCKET, samplers);
 			// Soft waterfall particles can reuse the populated linear depth pyramid.
 			if (water_pyramid) {
 				p_params.render_pass_uniform_set = water_params.render_pass_uniform_set;
@@ -2278,7 +2291,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RD::get_singleton()->capture_draw_timestamp(SNAME("< Water surface"));
 		}
 	};
-	auto draw_transparents = [&](RD::DrawListID p_list, RD::FramebufferFormatID p_format, uint32_t p_subpass, bool p_refresh_back_buffers = false) {
+	auto draw_transparents = [&](RD::DrawListID p_list, RD::FramebufferFormatID p_format, uint32_t p_subpass, bool p_refresh_back_buffers = false, uint32_t p_alpha_from = UINT32_MAX, uint32_t p_alpha_to = UINT32_MAX, bool p_draw_water = true, bool p_draw_flora = true) {
 		if (has_alpha) {
 			RID rp_set = p_refresh_back_buffers
 					? _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true)
@@ -2300,22 +2313,26 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			params.base_specialization.omni_lights = SceneShaderAngeUnified::shader_count_for(tile_lights.types & 1u);
 			params.base_specialization.spot_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 1) & 1u);
 			params.base_specialization.area_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 2) & 1u);
-			if (water_count) {
+			if (p_draw_water && water_count) {
 				draw_water_prefix(p_list, p_format, params);
 			}
+			const uint32_t range_from = (p_alpha_from == UINT32_MAX) ? water_count : p_alpha_from;
+			const uint32_t range_to = MIN(uint32_t(params.element_count), p_alpha_to);
 			const bool capture_merged_vfx_ts = !p_refresh_back_buffers &&
 					capture_vfx_frag_ts_base && render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
 					timing_caps.draw_timestamps && !vulkan_tile && p_list != 0 &&
-					uint32_t(params.element_count) > water_count;
+					range_to > range_from;
 			if (capture_merged_vfx_ts) {
 				RD::get_singleton()->capture_draw_timestamp("ange_vfx_frag_b");
 			}
-			_render_list(p_list, p_format, &params, water_count, params.element_count);
+			if (range_to > range_from) {
+				_render_list(p_list, p_format, &params, range_from, range_to);
+			}
 			if (capture_merged_vfx_ts) {
 				RD::get_singleton()->capture_draw_timestamp("ange_vfx_frag_e");
 			}
 		}
-		if (has_translucent_flora()) {
+		if (p_draw_flora && has_translucent_flora()) {
 			// Flora encodes transparent draws as -2 - subpass. A zero list lets the
 			// extension open a pass only if it actually has translucent clusters.
 			if (p_list == 0) {
@@ -2404,7 +2421,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 		RD::get_singleton()->draw_list_end();
 		if (!separate_transparents) {
-			dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+			dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe, false);
 		}
 	} else {
 		// Primary Unified On-Chip Multi-Subpass Pipeline (with native 5-subpass FloraTileVis fusion when active):
@@ -3085,7 +3102,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				draw_transparents(0, 0, 0);
 			}
 			if (!separate_transparents) {
-				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe, false);
 			}
 		} else {
 			if (use_flora_tile_vis && !coverage_resolve) {
@@ -3125,7 +3142,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 			RD::get_singleton()->draw_list_end();
 			if (!separate_transparents) {
-				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe, false);
 			}
 			if (profile) {
 				RD::get_singleton()->capture_timestamp(String(pass_profile) + "/end");
@@ -3206,6 +3223,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 		rd->draw_list_end();
 	}
+	bool depth_copied_this_frame = false;
 	// End of opaque rendering. Sample the completed hardware depth, including
 	// Flora, without exposing any memoryless G-buffer attachment.
 	if (screen_air) {
@@ -3215,6 +3233,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			_render_buffers_ensure_depth_texture(p_render_data);
 			aerial_perspective.record_scene_depth_copy(!resolve_depth);
 			_render_buffers_copy_depth_texture(p_render_data, !resolve_depth, true);
+			depth_copied_this_frame = true;
 			depth = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0);
 			// Blend into the samples too, so transparent resolve retains the clouds.
 			target = rb_data->get_single_forward_fb(resolve_depth);
@@ -3274,6 +3293,46 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	// At this point opaque color (including its MSAA resolve) is available to effects and refractive materials.
 	RENDER_TIMESTAMP("Unified PreTransparent & Copies");
+	// Post-Translucency Distortion: materials with render_priority >= 100 reading SCREEN_TEXTURE
+	// defer the screen copy until after render_priority < 100 translucent draws (including flushed
+	// half-res particle runs), so shockwaves/lenses/heat-haze refract glowing translucent VFX behind them.
+	constexpr uint8_t kPostAlphaScreenCopyPriority = uint8_t(100 - RSE::MATERIAL_RENDER_PRIORITY_MIN);
+	auto ensure_screen_texture_mobile = [&]() {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		if (rb->has_internal_texture() && !rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR)) {
+			const Size2i internal_size = rb->get_internal_size();
+			const Size2i back_size(MAX(1, internal_size.x / 2), MAX(1, internal_size.y / 2));
+			const uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+			rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, rb->get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, back_size, 0U, 1U);
+		}
+#else
+		_render_buffers_ensure_screen_texture(p_render_data);
+#endif
+	};
+	auto copy_screen_texture_mobile = [&](const Span<char> p_label) {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		if (rb->has_internal_texture()) {
+			const Size2i dest_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, 0);
+			if (dest_size.x > 0 && dest_size.y > 0) {
+				RD::get_singleton()->draw_command_begin_label(p_label);
+				for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+					RID src_texture = rb->get_internal_texture(v);
+					RID dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, v, 0);
+					RID dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest);
+					if (src_texture.is_valid() && dest_fb.is_valid()) {
+						copy_effects->copy_to_fb_rect(src_texture, dest_fb, Rect2i(0, 0, dest_size.x, dest_size.y));
+					}
+				}
+				RD::get_singleton()->draw_command_end_label();
+			}
+		}
+#else
+		RD::get_singleton()->draw_command_begin_label(p_label);
+		_render_buffers_copy_screen_texture(p_render_data);
+		RD::get_singleton()->draw_command_end_label();
+#endif
+	};
+	bool screen_texture_copied_pre_transparent = false;
 	if (separate_transparents) {
 		if (ce_has_pre_transparent || scene_state.used_screen_texture) {
 			RENDER_TIMESTAMP("Pre-Transparent Copies & Effects");
@@ -3285,8 +3344,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 		}
 		if (scene_state.used_screen_texture) {
-			_render_buffers_ensure_screen_texture(p_render_data);
-			_render_buffers_copy_screen_texture(p_render_data);
+			ensure_screen_texture_mobile();
 		}
 	}
 	// Both destinations are single-view, full-size R32F color attachments.
@@ -3304,6 +3362,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			} else {
 				_render_buffers_copy_depth_texture(p_render_data, resolve_msaa_depth, msaa_gi || msaa_dof || using_engine_taau);
 			}
+			depth_copied_this_frame = true;
 		}
 	}
 	if (copy_water_depth && !copy_depth_pair) {
@@ -3311,7 +3370,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				Rect2i(Point2i(), screen_size), false, false, false, false, RID(), false, false, false, false, Rect2(), 1.f, false);
 	}
 	if (separate_transparents) {
-		dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
+		dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe, depth_copied_this_frame);
 		_append_late_generated_alpha_surfaces(p_render_data, generated_surfaces);
 		has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
 		has_after_dof_alpha = !is_reflection_probe && !render_list[RENDER_LIST_ALPHA_AFTER_DOF].elements.is_empty();
@@ -3381,7 +3440,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			rd->buffer_update(refl.dispatch, 0, sizeof(args), args);
 		}
 		key.water_hiz = cache.depth_mip[cache.produced_slot][0];
-		RID pre_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 2, samplers);
+		RID pre_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_WATER_PREPASS_BUCKET, samplers);
 		RenderListParameters pre(alpha_elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), water_count, reverse_cull,
 				PASS_MODE_COLOR_TRANSPARENT, pre_set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier,
 				p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, true);
@@ -3448,6 +3507,38 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 			const bool capture_vfx_frag_ts = capture_vfx_frag_ts_base && render_list[RENDER_LIST_ALPHA].has_external_surfaces;
 			const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
+			uint32_t post_alpha_split_idx = UINT32_MAX;
+			bool has_pre_split_screen_read = false;
+			if (scene_state.used_screen_texture && has_alpha && !is_reflection_probe) {
+				for (uint32_t ai = 0; ai < alpha_total; ++ai) {
+					const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ai];
+					if (!el) {
+						continue;
+					}
+					const bool reads_screen = (el->shader && el->shader->uses_screen_texture) ||
+							(el->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) != 0;
+					if (!reads_screen) {
+						continue;
+					}
+					if (ai < water_count || el->sort.priority < kPostAlphaScreenCopyPriority) {
+						has_pre_split_screen_read = true;
+					} else if (post_alpha_split_idx == UINT32_MAX) {
+						post_alpha_split_idx = ai;
+					}
+				}
+				if (post_alpha_split_idx <= water_count || post_alpha_split_idx >= alpha_total) {
+					if (post_alpha_split_idx == water_count) {
+						has_pre_split_screen_read = true;
+					}
+					post_alpha_split_idx = UINT32_MAX;
+				}
+			}
+			const bool has_post_alpha_split = (post_alpha_split_idx != UINT32_MAX) && !is_reflection_probe;
+			if (scene_state.used_screen_texture && !screen_texture_copied_pre_transparent && (!has_post_alpha_split || has_pre_split_screen_read)) {
+				ensure_screen_texture_mobile();
+				copy_screen_texture_mobile("Copy Screen Texture");
+				screen_texture_copied_pre_transparent = true;
+			}
 			const bool can_use_half_res_now = prepare_external_color && !using_engine_taau &&
 					render_list[RENDER_LIST_ALPHA].has_external_surfaces &&
 					!is_reflection_probe && !is_multiview && !use_msaa &&
@@ -3510,12 +3601,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					half_fb_fmt = RD::get_singleton()->framebuffer_get_format(half_fb);
 				}
 				has_half_res_run = half_fb.is_valid() && half_color_tex.is_valid() && half_depth_tex.is_valid() && half_depth_fb.is_valid() &&
-						(rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH) || rb->get_depth_texture().is_valid()) &&
+						((depth_copied_this_frame && rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) || rb->get_depth_texture(0).is_valid() || rb->get_depth_texture().is_valid()) &&
 						_select_native_pass(PASS_MODE_COLOR_TRANSPARENT, 1, false, half_fb_fmt, 0u, half_native_pass, false);
 			}
 
 			if (has_half_res_run) {
-				bool half_depth_dirty = false;
 				// 1. Draw leading single-layer water prefix [0, water_count) full-res on fb first.
 				if (water_count > 0) {
 					if (time_alpha_pass) {
@@ -3541,7 +3631,6 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					if (time_alpha_pass) {
 						water_timestamp(SNAME("< Water surface"));
 					}
-					half_depth_dirty = true;
 				}
 
 				// 2. Capture VFX fragment begin timestamp outside any draw list.
@@ -3549,48 +3638,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					RD::get_singleton()->capture_timestamp("ange_vfx_frag_b");
 				}
 
-				// 3. Ensure RB_TEX_BACK_DEPTH, build full-res & half-res uniform sets (preserving
-				// water_pyramid bindings when active), and downsample depth if not dirty.
-				if (!rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
-					_render_buffers_ensure_depth_texture(p_render_data);
-				}
-				auto build_alpha_rp_uset = [&]() -> RID {
-					if (water_pyramid) {
-						RenderPassUsetKey key;
-						_build_base_render_pass_uset_key(key, scene_shader.default_shader_rd, RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true, 0, false);
-						const auto &cache = rb_data->screen_history.cache;
-						if (lake_reflection.is_valid()) {
-							key.lake_reflection = lake_reflection;
-						}
-						key.water_depth = cache.produced_depth;
-						key.water_hiz = cache.depth_tex[cache.produced_slot];
-						key.water_radiance = cache.radiance_tex[cache.produced_slot];
-						if (water_reflection_resolved.is_valid()) {
-							key.water_reflection_resolved = water_reflection_resolved;
-							key.water_reflection_guide = water_reflection_guide;
-						}
-						key.water_scene_color_full = water_scene_color_full;
-						return _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 1, samplers);
-					}
-					return _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true);
-				};
-				RID full_rp_uniform_set = build_alpha_rp_uset();
-				if (!half_depth_dirty && !copy_depth) {
-					_render_buffers_copy_depth_texture(p_render_data, false);
-				}
-				RID full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-						? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-						: RID();
-				if (!half_depth_dirty) {
-					RID src_depth_tex = full_back_depth_tex.is_valid() ? full_back_depth_tex : rb->get_depth_texture();
-					if (src_depth_tex.is_valid()) {
-						copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
-					}
-				}
-				_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, rb.is_valid(), false, radiance_texture);
-				RID half_rp_uniform_set = build_alpha_rp_uset();
-
-				// 4. Execute order-preserving alpha runs across [water_count, alpha_total).
+				// 3. Plan order-preserving runs and determine whether RB_TEX_BACK_DEPTH is actually
+				// required this frame (skipping the full-res depth copy on mobile TBDR whenever
+				// only standalone color-only composite runs and no shader reads DEPTH_TEXTURE).
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
 				constexpr uint32_t kMaxHalfResPasses = 2u;
 #else
@@ -3609,18 +3659,43 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					flora_translucent_invoked = true;
 				};
 
-				struct PendingHalfResComposite {
-					bool active = false;
-					bool use_bilateral = false;
-					RID half_color;
-					RID half_depth;
-					RID full_back_depth;
-					Size2i composite_half_size;
-					float z_near = 0.05f;
-					float z_far = 4000.0f;
-					bool is_orthogonal = false;
-				};
-				PendingHalfResComposite pending_fused_half_res_composite;
+				LocalVector<AlphaDrawRun> alpha_runs;
+				uint32_t split_run_idx = UINT32_MAX;
+				if (has_post_alpha_split) {
+					LocalVector<AlphaDrawRun> pre_runs;
+					LocalVector<AlphaDrawRun> post_runs;
+					const uint32_t pre_count = post_alpha_split_idx - water_count;
+					const uint32_t post_count = alpha_total - post_alpha_split_idx;
+					plan_order_preserving_alpha_runs(half_flags.ptr(), pre_count, kMaxHalfResPasses, pre_runs);
+					plan_order_preserving_alpha_runs(half_flags.ptr() + pre_count, post_count, kMaxHalfResPasses, post_runs);
+					for (uint32_t i = 0; i < pre_runs.size(); ++i) {
+						alpha_runs.push_back(pre_runs[i]);
+					}
+					split_run_idx = alpha_runs.size();
+					for (uint32_t i = 0; i < post_runs.size(); ++i) {
+						AlphaDrawRun pr = post_runs[i];
+						pr.start += pre_count;
+						alpha_runs.push_back(pr);
+					}
+				} else {
+					plan_order_preserving_alpha_runs(half_flags.ptr(), alpha_total - water_count, kMaxHalfResPasses, alpha_runs);
+				}
+				uint32_t last_non_empty_run_idx = UINT32_MAX;
+				bool has_full_res_after_half_res = false;
+				{
+					bool seen_half = false;
+					for (uint32_t ri = 0; ri < alpha_runs.size(); ++ri) {
+						if (alpha_runs[ri].count == 0) {
+							continue;
+						}
+						last_non_empty_run_idx = ri;
+						if (alpha_runs[ri].use_half_res) {
+							seen_half = true;
+						} else if (seen_half) {
+							has_full_res_after_half_res = true;
+						}
+					}
+				}
 
 				const bool can_fuse_half_res_composite =
 						fb.is_valid() &&
@@ -3635,12 +3710,98 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						!rb->has_texture(RB_SCOPE_VRS, RB_TEXTURE) &&
 						RD::get_singleton()->framebuffer_format_get_texture_samples(fb_fmt, 0) == RD::TEXTURE_SAMPLES_1;
 
+				// Resolve the 1-attachment color-only composite FB upfront so we can prove whether
+				// standalone bilateral composite avoids attaching RB_TEX_DEPTH (zero feedback hazard).
+				RID color_only_fb;
+				if (rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->get_view_count() == 1) {
+					RID color_only_tex = rb->get_internal_texture();
+					if (color_only_tex.is_valid()) {
+						color_only_fb = FramebufferCacheRD::get_singleton()->get_cache(color_only_tex);
+					}
+				}
+
+				// Water prefix writes hardware Z to RB_TEX_DEPTH, invalidating any pre-water back-depth copy.
+				bool has_valid_back_depth = depth_copied_this_frame && (water_count == 0) && rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
+				if (!has_valid_back_depth) {
+					const bool need_back_depth_copy = use_msaa || !color_only_fb.is_valid() || scene_state.used_depth_texture ||
+							(can_fuse_half_res_composite && (invoke_flora_translucent || has_full_res_after_half_res));
+					if (need_back_depth_copy) {
+						_render_buffers_ensure_depth_texture(p_render_data);
+						_render_buffers_copy_depth_texture(p_render_data, false);
+						has_valid_back_depth = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
+					}
+				}
+
+				// Never read a stale RB_TEX_BACK_DEPTH from a prior frame when !has_valid_back_depth.
+				RID full_back_depth_tex = has_valid_back_depth
+						? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+						: RID();
+				RID raw_scene_depth_tex = rb->get_depth_texture(0);
+				if (raw_scene_depth_tex.is_null()) {
+					raw_scene_depth_tex = rb->get_depth_texture();
+				}
+				RID src_depth_tex = full_back_depth_tex.is_valid()
+						? full_back_depth_tex
+						: raw_scene_depth_tex;
+
+				auto build_alpha_rp_uset = [&](RID p_scene_ubo_override = RID()) -> RID {
+					if (water_pyramid) {
+						RenderPassUsetKey key;
+						_build_base_render_pass_uset_key(key, scene_shader.default_shader_rd, RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true, 0, false);
+						if (p_scene_ubo_override.is_valid()) {
+							key.scene_ubo = p_scene_ubo_override;
+						}
+						const auto &cache = rb_data->screen_history.cache;
+						if (lake_reflection.is_valid()) {
+							key.lake_reflection = lake_reflection;
+						}
+						key.water_depth = cache.produced_depth;
+						key.water_hiz = cache.depth_tex[cache.produced_slot];
+						key.water_radiance = cache.radiance_tex[cache.produced_slot];
+						if (water_reflection_resolved.is_valid()) {
+							key.water_reflection_resolved = water_reflection_resolved;
+							key.water_reflection_guide = water_reflection_guide;
+						}
+						key.water_scene_color_full = water_scene_color_full;
+						// Keep full-res and half-res water_pyramid alpha uniform sets in distinct
+						// dedicated 2-way ping-pong buckets outside the hashed range so alternating
+						// produced_slot (0/1) hits 100% with zero hash-bucket collisions.
+						const uint32_t water_bucket = p_scene_ubo_override.is_valid() ? RP_USET_MEMO_WATER_HALF_RES_BUCKET : RP_USET_MEMO_WATER_BUCKET;
+						return _resolve_cached_render_pass_uset(key, water_bucket, samplers);
+					}
+					if (p_scene_ubo_override.is_valid()) {
+						return _get_cached_render_pass_uniform_set(scene_shader.default_shader_rd, RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true, 0u, false, p_scene_ubo_override);
+					}
+					return _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true);
+				};
+				RID full_rp_uniform_set;
+				RID half_scene_ubo = _setup_half_res_scene_ubo(p_render_data, half_size);
+				RID half_rp_uniform_set = build_alpha_rp_uset(half_scene_ubo);
+
+				// 4. Execute order-preserving alpha runs across [water_count, alpha_total).
+				struct PendingHalfResComposite {
+					bool active = false;
+					bool use_bilateral = false;
+					RID half_color;
+					RID half_depth;
+					RID full_back_depth;
+					Size2i composite_half_size;
+					float z_near = 0.05f;
+					float z_far = 4000.0f;
+					bool is_orthogonal = false;
+				};
+				PendingHalfResComposite pending_fused_half_res_composite;
+
+				// Structural safety gate: fused composite into fb (which attaches RB_TEX_DEPTH)
+				// is only permitted when RB_TEX_BACK_DEPTH was copied this frame.
+				const bool allow_fused_half_res_composite = can_fuse_half_res_composite && has_valid_back_depth;
+
 				auto composite_in_open_draw_list = [&](RD::DrawListID p_draw_list, PendingHalfResComposite &p_pending) {
 					if (!p_pending.active) {
 						return;
 					}
 					RD::get_singleton()->draw_command_begin_label("Half-Res Composite (Fused)");
-					if (p_pending.use_bilateral && p_pending.full_back_depth.is_valid() && p_pending.half_depth.is_valid()) {
+					if (p_pending.use_bilateral && has_valid_back_depth && p_pending.full_back_depth.is_valid() && p_pending.half_depth.is_valid()) {
 						copy_effects->composite_premul_bilateral_in_draw_list(p_draw_list, fb_fmt, p_pending.half_color, p_pending.half_depth, p_pending.full_back_depth, p_pending.composite_half_size, p_pending.z_near, p_pending.z_far, p_pending.is_orthogonal);
 					} else {
 						copy_effects->composite_premul_in_draw_list(p_draw_list, fb_fmt, p_pending.half_color);
@@ -3654,18 +3815,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						return;
 					}
 					// Use a 1-attachment color-only framebuffer when non-MSAA so mobile TBDR GPUs
-					// do not load/store full-res depth out of tile memory during bilateral composite.
-					RID composite_fb = fb;
-					if (rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->get_view_count() == 1) {
-						RID color_only_tex = rb->get_internal_texture();
-						if (color_only_tex.is_valid()) {
-							RID candidate_fb = FramebufferCacheRD::get_singleton()->get_cache(color_only_tex);
-							if (candidate_fb.is_valid()) {
-								composite_fb = candidate_fb;
-							}
-						}
-					}
-					if (p_pending.use_bilateral && p_pending.full_back_depth.is_valid() && p_pending.half_depth.is_valid()) {
+					// do not load/store full-res depth out of tile memory during bilateral composite,
+					// and so sampling RB_TEX_DEPTH directly has zero attachment overlap.
+					RID composite_fb = color_only_fb.is_valid() ? color_only_fb : fb;
+					const bool composite_attaches_scene_depth = (composite_fb == fb);
+					if (p_pending.use_bilateral && (!composite_attaches_scene_depth || has_valid_back_depth) && p_pending.full_back_depth.is_valid() && p_pending.half_depth.is_valid()) {
 						copy_effects->composite_premul_bilateral_to_fb(p_pending.half_color, p_pending.half_depth, p_pending.full_back_depth, p_pending.composite_half_size, p_pending.z_near, p_pending.z_far, p_pending.is_orthogonal, composite_fb, p_render_data->render_region);
 					} else {
 						copy_effects->composite_premul_to_fb(p_pending.half_color, composite_fb, p_render_data->render_region);
@@ -3673,15 +3827,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					p_pending.active = false;
 				};
 
-				LocalVector<AlphaDrawRun> alpha_runs;
-				plan_order_preserving_alpha_runs(half_flags.ptr(), alpha_total - water_count, kMaxHalfResPasses, alpha_runs);
-				uint32_t last_non_empty_run_idx = UINT32_MAX;
+				bool half_depth_needs_downsample = true;
+				bool back_depth_needs_refresh = false;
 				for (uint32_t ri = 0; ri < alpha_runs.size(); ++ri) {
-					if (alpha_runs[ri].count > 0) {
-						last_non_empty_run_idx = ri;
+					if (has_post_alpha_split && ri == split_run_idx) {
+						if (pending_fused_half_res_composite.active) {
+							flush_standalone_half_res_composite(pending_fused_half_res_composite);
+						}
+						ensure_screen_texture_mobile();
+						copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
 					}
-				}
-				for (uint32_t ri = 0; ri < alpha_runs.size(); ++ri) {
 					AlphaDrawRun run = alpha_runs[ri];
 					run.start += water_count;
 					if (run.count == 0) {
@@ -3693,16 +3848,21 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 							flush_standalone_half_res_composite(pending_fused_half_res_composite);
 						}
 						RD::get_singleton()->draw_command_begin_label("Half-Res Translucent Particles Run");
-						if (half_depth_dirty) {
-							_render_buffers_copy_depth_texture(p_render_data, false);
-							full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-									? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-									: RID();
-							RID cur_depth_tex = full_back_depth_tex.is_valid() ? full_back_depth_tex : rb->get_depth_texture();
-							if (cur_depth_tex.is_valid()) {
-								copy_effects->copy_depth_to_fb(cur_depth_tex, half_depth_fb);
+						if (back_depth_needs_refresh) {
+							if (has_valid_back_depth) {
+								_render_buffers_copy_depth_texture(p_render_data, false);
+								full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+										? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+										: RID();
+								src_depth_tex = full_back_depth_tex.is_valid() ? full_back_depth_tex : raw_scene_depth_tex;
 							}
-							half_depth_dirty = false;
+							back_depth_needs_refresh = false;
+						}
+						if (half_depth_needs_downsample) {
+							if (src_depth_tex.is_valid()) {
+								copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
+							}
+							half_depth_needs_downsample = false;
 						}
 						RenderListParameters half_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, PASS_MODE_COLOR_TRANSPARENT, half_rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, run.start, true);
 						half_params.allow_reflection_probes = quality.local_reflections;
@@ -3728,10 +3888,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 						PendingHalfResComposite composite_req;
 						composite_req.active = true;
-						composite_req.use_bilateral = full_back_depth_tex.is_valid() && half_depth_tex.is_valid();
+						composite_req.use_bilateral = src_depth_tex.is_valid() && half_depth_tex.is_valid();
 						composite_req.half_color = half_color_tex;
 						composite_req.half_depth = half_depth_tex;
-						composite_req.full_back_depth = full_back_depth_tex;
+						composite_req.full_back_depth = src_depth_tex;
 						composite_req.composite_half_size = half_size;
 						composite_req.z_near = bilateral_z_near;
 						composite_req.z_far = bilateral_z_far;
@@ -3739,6 +3899,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 						bool next_is_full_res_run = false;
 						for (uint32_t nj = ri + 1; nj < alpha_runs.size(); ++nj) {
+							if (has_post_alpha_split && nj == split_run_idx) {
+								break;
+							}
 							if (alpha_runs[nj].count == 0) {
 								continue;
 							}
@@ -3746,9 +3909,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 							break;
 						}
 
-						if (can_fuse_half_res_composite && next_is_full_res_run) {
+						if (allow_fused_half_res_composite && next_is_full_res_run) {
 							pending_fused_half_res_composite = composite_req;
-						} else if (can_fuse_half_res_composite && is_final_run && invoke_flora_translucent) {
+						} else if (allow_fused_half_res_composite && is_final_run && invoke_flora_translucent) {
 							RD::DrawListID fused_dl = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_DEFAULT_ALL | stencil_flags, Vector<Color>(), 1.0f, 0, p_render_data->render_region);
 							composite_in_open_draw_list(fused_dl, composite_req);
 							invoke_flora_translucent_in_draw_list(fused_dl);
@@ -3758,6 +3921,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						}
 						RD::get_singleton()->draw_command_end_label();
 					} else {
+						if (full_rp_uniform_set.is_null()) {
+							full_rp_uniform_set = build_alpha_rp_uset();
+						}
 						RenderListParameters full_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, PASS_MODE_COLOR_TRANSPARENT, full_rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, run.start, true);
 						full_params.allow_reflection_probes = quality.local_reflections;
 						full_params.framebuffer_format = fb_fmt;
@@ -3790,7 +3956,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						for (uint32_t ei = run.start; ei < run.start + run.count; ++ei) {
 							const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ei];
 							if (el && el->shader && el->shader->writes_color_depth()) {
-								half_depth_dirty = true;
+								half_depth_needs_downsample = true;
+								back_depth_needs_refresh = true;
 								break;
 							}
 						}
@@ -3801,8 +3968,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					flush_standalone_half_res_composite(pending_fused_half_res_composite);
 				}
 
-				// 5. Unconditionally restore full-resolution scene UBO before subsequent passes.
-				_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid(), false, radiance_texture);
+				// 5. Dedicated half_res_uniform_buffers never mutated scene_state.uniform_buffers
+				//    or p_render_data->scene_data->get_uniform_buffer(), so full-res SceneData UBO
+				//    remains active for all subsequent passes without a redundant restore upload.
 
 				// 6. Capture VFX fragment end timestamp outside any draw list.
 				if (capture_vfx_frag_ts) {
@@ -3850,8 +4018,21 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					draw_reactive_opaque(RENDER_LIST_OPAQUE);
 					draw_reactive_opaque(RENDER_LIST_CUSTOM_FORWARD);
 				}
-				draw_transparents(dl, fb_fmt, 0, true);
-				RD::get_singleton()->draw_list_end();
+				if (has_post_alpha_split) {
+					draw_transparents(dl, fb_fmt, 0, true, water_count, post_alpha_split_idx, true, false);
+					RD::get_singleton()->draw_list_end();
+					ensure_screen_texture_mobile();
+					copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
+					RD::DrawListID dl_post = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_DEFAULT_ALL | stencil_flags, Vector<Color>(), 1.0f, 0, p_render_data->render_region);
+					draw_transparents(dl_post, fb_fmt, 0, true, post_alpha_split_idx, alpha_total, false, true);
+					RD::get_singleton()->draw_list_end();
+					if (dl_post == RD::INVALID_ID) {
+						dl = RD::INVALID_ID;
+					}
+				} else {
+					draw_transparents(dl, fb_fmt, 0, true);
+					RD::get_singleton()->draw_list_end();
+				}
 				if (capture_vfx_frag_ts) {
 					RD::get_singleton()->capture_timestamp("ange_vfx_frag_e");
 				}
@@ -3864,6 +4045,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 		} else if (use_flora_tile_vis && rb->has_flora_translucent()) {
 			draw_transparents(0, 0, 0, true);
+		}
+		if (scene_state.used_screen_texture && !screen_texture_copied_pre_transparent) {
+			ensure_screen_texture_mobile();
+			copy_screen_texture_mobile("Copy Screen Texture");
+			screen_texture_copied_pre_transparent = true;
 		}
 		rb_data->cleared_reactive_mask = empty_mask;
 		rb->set_reactive_mask_empty(empty_mask.is_valid());
@@ -4239,7 +4425,7 @@ Error RenderAngeUnified::_render_particle_collider_heightfield_checked(RID p_fb,
 	return r_sink.reject(ERR_UNAVAILABLE);
 }
 
-void RenderAngeUnified::_setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers, bool p_pancake_shadows, RID p_radiance) {
+void RenderAngeUnified::_setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers, bool p_pancake_shadows, RID p_radiance, bool p_capture_ubo_cache) {
 	RID env = is_environment(p_render_data->environment) ? p_render_data->environment : RID();
 	RID ref_probe = p_render_data->reflection_probe.is_valid() ? RendererRD::LightStorage::get_singleton()->reflection_probe_instance_get_probe(p_render_data->reflection_probe) : RID();
 
@@ -4259,7 +4445,29 @@ void RenderAngeUnified::_setup_environment(const RenderDataRD *p_render_data, bo
 		}
 	}
 	p_render_data->scene_data->roughness_limiter_scale = scale_sq;
-	p_render_data->scene_data->update_ubo(scene_state.uniform_buffers.get_for_upload(0u), get_debug_draw_mode(), env, ref_probe, p_render_data->camera_attributes, p_pancake_shadows, p_screen_size, p_viewport_size, p_default_bg_color, lum_mult, p_opaque_render_buffers, false, p_opaque_render_buffers && !p_no_fog ? p_render_data->render_buffers.ptr() : nullptr, p_radiance);
+	RID target_ubo = scene_state.uniform_buffers.get_for_upload(0u);
+	LocalVector<uint8_t> *ubo_cache = p_capture_ubo_cache ? &scene_state.last_main_ubo_bytes : nullptr;
+	p_render_data->scene_data->update_ubo(target_ubo, get_debug_draw_mode(), env, ref_probe, p_render_data->camera_attributes, p_pancake_shadows, p_screen_size, p_viewport_size, p_default_bg_color, lum_mult, p_opaque_render_buffers, false, p_opaque_render_buffers && !p_no_fog ? p_render_data->render_buffers.ptr() : nullptr, p_radiance, nullptr, ubo_cache);
+	if (p_capture_ubo_cache) {
+		scene_state.last_main_ubo_rid = target_ubo;
+	}
+}
+
+RID RenderAngeUnified::_setup_half_res_scene_ubo(const RenderDataRD *p_render_data, const Size2i &p_half_size) {
+	if (scene_state.half_res_uniform_buffers.get_size(0u) == 0u) {
+		scene_state.half_res_uniform_buffers.set_uniform_size(0u, p_render_data->scene_data->get_uniform_buffer_size_bytes());
+	}
+	scene_state.half_res_uniform_buffers.prepare_for_upload();
+	RID half_ubo = scene_state.half_res_uniform_buffers.get_for_upload(0u);
+
+	const RID main_ubo = scene_state.uniform_buffers._get_if_ready(0u);
+	DEV_ASSERT(main_ubo.is_valid() && main_ubo == scene_state.last_main_ubo_rid && !scene_state.last_main_ubo_bytes.is_empty());
+	if (likely(main_ubo.is_valid() && main_ubo == scene_state.last_main_ubo_rid && !scene_state.last_main_ubo_bytes.is_empty())) {
+		if (likely(RenderSceneDataRD::upload_resized_ubo_from_cache(half_ubo, scene_state.last_main_ubo_bytes, p_half_size, p_half_size) == OK)) {
+			return half_ubo;
+		}
+	}
+	return main_ubo;
 }
 
 void RenderAngeUnified::enable_features(BitField<FeatureBits> p_feature_bits) {
@@ -4623,6 +4831,7 @@ RenderAngeUnified::~RenderAngeUnified() {
 	}
 
 	scene_state.uniform_buffers.uninit();
+	scene_state.half_res_uniform_buffers.uninit();
 	for (uint32_t i = 0; i < RENDER_LIST_MAX; i++) {
 		scene_state.instance_buffer[i].uninit();
 	}
