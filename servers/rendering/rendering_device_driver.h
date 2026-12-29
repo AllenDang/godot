@@ -1178,6 +1178,9 @@ public:
 	// Defers purges until the outermost scope exits, then flushes at most once.
 	using ScudoPurgeFn = void (*)();
 	static void scudo_purge_register_callback(ScudoPurgeFn p_fn);
+#ifdef TESTS_ENABLED
+	static ScudoPurgeFn scudo_purge_swap_callback_for_test(ScudoPurgeFn p_fn);
+#endif
 	static void scudo_purge_defer_enter();
 	static void scudo_purge_defer_exit();
 	static bool scudo_purge_defer_record_if_active();

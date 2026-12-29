@@ -119,7 +119,7 @@ private:
 	void _initialize_version(Version *p_version);
 	void _clear_version(Version *p_version);
 	void _compile_version_start(Version *p_version, int p_group);
-	void _compile_version_end(Version *p_version, int p_group);
+	bool _compile_version_end(Version *p_version, int p_group, bool p_optional = false);
 	void _compile_ensure_finished(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
 	_FORCE_INLINE_ bool _version_group_enabled(const Version *p_version, int p_group) const {
@@ -268,7 +268,7 @@ public:
 	void version_enable_group(RID p_version, int p_group);
 	void version_start_group_compile(RID p_version, int p_group);
 	bool version_is_group_compile_done(RID p_version, int p_group);
-	bool version_finish_group_compile(RID p_version, int p_group);
+	bool version_finish_group_compile(RID p_version, int p_group, bool p_optional = false);
 	void version_poll_finish_completed_groups(RID p_version);
 	bool version_is_group_enabled(RID p_version, int p_group);
 	bool is_group_enabled(int p_group) const;

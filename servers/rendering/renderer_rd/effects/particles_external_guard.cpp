@@ -405,7 +405,7 @@ bool ParticlesExternalGuard::_ensure_validate_mode_compiled(Mode p_mode) const {
 	}
 	RenderingDeviceDriver::ScopedScudoPurgeDefer scudo_defer;
 	shader->version_start_group_compile(shader_version, grp);
-	if (!shader->version_finish_group_compile(shader_version, grp)) {
+	if (!shader->version_finish_group_compile(shader_version, grp, true)) {
 		lazy_validate_failed_mask |= bit;
 		return false;
 	}
@@ -416,6 +416,9 @@ bool ParticlesExternalGuard::_ensure_validate_mode_compiled(Mode p_mode) const {
 	}
 	const RID pipe = rd->compute_pipeline_create(variant);
 	if (pipe.is_null() || !rd->compute_pipeline_is_valid(pipe)) {
+		if (pipe.is_valid()) {
+			rd->free_rid(pipe);
+		}
 		lazy_validate_failed_mask |= bit;
 		return false;
 	}
@@ -709,8 +712,18 @@ RID ParticlesExternalGuard::get_pipeline(Mode p_mode) const {
 	if (!ready || p_mode < INIT || p_mode >= MODE_COUNT || _require_main_render_thread() != OK) {
 		return RID();
 	}
-	if (is_validate_mode(p_mode) && pipelines[p_mode].is_null()) {
-		(void)_ensure_validate_mode_compiled(p_mode);
+	if (is_validate_mode(p_mode)) {
+		{
+			MutexLock lock(lazy_validate_mutex);
+			if (pipelines[p_mode].is_valid()) {
+				return pipelines[p_mode];
+			}
+		}
+		if (!_ensure_validate_mode_compiled(p_mode)) {
+			return RID();
+		}
+		MutexLock lock(lazy_validate_mutex);
+		return pipelines[p_mode];
 	}
 	return pipelines[p_mode];
 }
@@ -719,8 +732,13 @@ RID ParticlesExternalGuard::get_shader(Mode p_mode) {
 	if (!ready || p_mode < INIT || p_mode >= MODE_COUNT || _require_main_render_thread() != OK) {
 		return RID();
 	}
-	if (is_validate_mode(p_mode) && pipelines[p_mode].is_null()) {
-		if (!_ensure_validate_mode_compiled(p_mode)) {
+	if (is_validate_mode(p_mode)) {
+		bool need_compile = false;
+		{
+			MutexLock lock(lazy_validate_mutex);
+			need_compile = pipelines[p_mode].is_null();
+		}
+		if (need_compile && !_ensure_validate_mode_compiled(p_mode)) {
 			return RID();
 		}
 	}

@@ -36,6 +36,7 @@ TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
 
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/os/thread.h"
 #include "servers/rendering/renderer_rd/ange_unified/ange_directional_shadow_cache.h"
 #include "servers/rendering/renderer_rd/deferred_shader_warmup.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
@@ -47,6 +48,7 @@ TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
 
 #include <zlib.h>
 
+#include <atomic>
 #include <cstring>
 
 #if defined(__APPLE__)
@@ -814,7 +816,15 @@ TEST_CASE("[RenderingDeviceDriver] ScopedScudoPurgeDefer coalesces nested mid-dr
 	static int s_purge_calls = 0;
 	auto cb = []() { ++s_purge_calls; };
 	s_purge_calls = 0;
-	RenderingDeviceDriver::scudo_purge_register_callback(cb);
+	struct ScudoCbRestoreGuard {
+		RenderingDeviceDriver::ScudoPurgeFn prev = nullptr;
+		explicit ScudoCbRestoreGuard(RenderingDeviceDriver::ScudoPurgeFn p_prev) :
+				prev(p_prev) {}
+		~ScudoCbRestoreGuard() {
+			(void)RenderingDeviceDriver::scudo_purge_swap_callback_for_test(prev);
+		}
+	};
+	ScudoCbRestoreGuard restore_guard(RenderingDeviceDriver::scudo_purge_swap_callback_for_test(cb));
 
 	// Outside any defer scope, record returns false.
 	CHECK_FALSE(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
@@ -845,6 +855,43 @@ TEST_CASE("[RenderingDeviceDriver] ScopedScudoPurgeDefer coalesces nested mid-dr
 	// Outside again -> pending was cleared.
 	CHECK_FALSE(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
 	CHECK_EQ(s_purge_calls, 1);
+
+	// Concurrent stress test: overlapping defer scopes + record_if_active must never lose a pending purge.
+	s_purge_calls = 0;
+	for (int iter = 0; iter < 200; ++iter) {
+		std::atomic<bool> start{ false };
+		std::atomic<int> recorded_active{ 0 };
+		Thread t1;
+		Thread t2;
+		struct Ctx {
+			std::atomic<bool> *start;
+			std::atomic<int> *recorded_active;
+		} ctx{ &start, &recorded_active };
+		t1.start([](void *p_ud) {
+			Ctx *c = static_cast<Ctx *>(p_ud);
+			while (!c->start->load(std::memory_order_acquire)) {
+			}
+			RenderingDeviceDriver::ScopedScudoPurgeDefer d;
+			if (RenderingDeviceDriver::scudo_purge_defer_record_if_active()) {
+				c->recorded_active->fetch_add(1, std::memory_order_relaxed);
+			}
+		},
+				&ctx);
+		t2.start([](void *p_ud) {
+			Ctx *c = static_cast<Ctx *>(p_ud);
+			while (!c->start->load(std::memory_order_acquire)) {
+			}
+			if (RenderingDeviceDriver::scudo_purge_defer_record_if_active()) {
+				c->recorded_active->fetch_add(1, std::memory_order_relaxed);
+			}
+		},
+				&ctx);
+		start.store(true, std::memory_order_release);
+		t1.wait_to_finish();
+		t2.wait_to_finish();
+		CHECK(recorded_active.load(std::memory_order_relaxed) >= 1);
+	}
+	CHECK_EQ(s_purge_calls, 200);
 }
 
 } // namespace TestShaderRDAndCacheHardening

@@ -147,12 +147,12 @@ static void _android_maybe_purge_shader_heap() {
 	if (engine != nullptr && engine->get_frames_drawn() > 2u) {
 		return;
 	}
-	RenderingDeviceDriver::scudo_purge_register_callback(&_android_shader_purge_scudo);
-	if (RenderingDeviceDriver::scudo_purge_defer_record_if_active()) {
+	static std::atomic<uint32_t> s_cold_compile_counter{ 0 };
+	if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 7u) != 7u) {
 		return;
 	}
-	static std::atomic<uint32_t> s_cold_compile_counter{ 0 };
-	if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 7u) == 7u) {
+	RenderingDeviceDriver::scudo_purge_register_callback(&_android_shader_purge_scudo);
+	if (!RenderingDeviceDriver::scudo_purge_defer_record_if_active()) {
 		_android_shader_purge_scudo();
 	}
 }
@@ -1260,9 +1260,9 @@ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 	p_version->group_loaded_from_cache.write[p_group] = false;
 }
 
-void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
+bool ShaderRD::_compile_version_end(Version *p_version, int p_group, bool p_optional) {
 	if (p_version->group_compilation_tasks.size() <= p_group || p_version->group_compilation_tasks[p_group] == 0) {
-		return;
+		return p_version->valid;
 	}
 	WorkerThreadPool::GroupID group_task = p_version->group_compilation_tasks[p_group];
 	WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
@@ -1282,6 +1282,32 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 	}
 
 	if (!all_valid) {
+		if (p_optional) {
+			// Optional/lazy group failure: clean up ONLY this group's variants and leave
+			// sibling compiled groups and p_version->valid completely intact.
+			RD *rd = RD::get_singleton();
+			for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
+				int variant_id = group_to_variant_map[p_group][i];
+				if (variant_id < p_version->variants.size() && p_version->variants[variant_id].is_valid()) {
+					if (!(rd && rd->native_immutable_resource_is_held(p_version->variants[variant_id]))) {
+						if (rd) {
+							rd->free_rid(p_version->variants[variant_id]);
+						}
+						p_version->variants.write[variant_id] = RID();
+					}
+				}
+				if (variant_id < p_version->variant_data.size()) {
+					p_version->variant_data.write[variant_id].clear();
+				}
+				if (variant_id < p_version->variant_compiled.size()) {
+					p_version->variant_compiled.write[variant_id] = 0;
+				}
+			}
+			if (p_group < p_version->groups_enabled.size()) {
+				p_version->groups_enabled.write[p_group] = false;
+			}
+			return false;
+		}
 		// Wait for any sibling groups still executing on WorkerThreadPool before
 		// freeing and clearing shared variant arrays (prevents concurrent OOB/UAF).
 		for (int other = 0; other < p_version->group_compilation_tasks.size(); other++) {
@@ -1331,7 +1357,7 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 			p_version->variant_compiled.clear();
 		}
 		p_version->valid = false;
-		return;
+		return false;
 	}
 #if ENABLE_SHADER_CACHE
 	else if (shader_cache_user_dir_valid && !p_version->group_loaded_from_cache[p_group]) {
@@ -1347,6 +1373,7 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 	}
 
 	p_version->valid = true;
+	return true;
 }
 
 void ShaderRD::_compile_ensure_finished(Version *p_version) {
@@ -1687,7 +1714,7 @@ bool ShaderRD::version_is_group_compile_done(RID p_version, int p_group) {
 	return WorkerThreadPool::get_singleton()->is_group_task_completed(group_task);
 }
 
-bool ShaderRD::version_finish_group_compile(RID p_version, int p_group) {
+bool ShaderRD::version_finish_group_compile(RID p_version, int p_group, bool p_optional) {
 	ERR_FAIL_INDEX_V(p_group, group_enabled.size(), false);
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL_V(version, false);
@@ -1696,8 +1723,7 @@ bool ShaderRD::version_finish_group_compile(RID p_version, int p_group) {
 	if (version->dirty || !_version_group_enabled(version, p_group)) {
 		return false;
 	}
-	_compile_version_end(version, p_group);
-	return version->valid;
+	return _compile_version_end(version, p_group, p_optional);
 }
 
 void ShaderRD::version_poll_finish_completed_groups(RID p_version) {

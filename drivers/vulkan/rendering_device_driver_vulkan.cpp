@@ -127,16 +127,14 @@ static void _android_maybe_purge_vendor_compiler_heap(uint64_t p_elapsed_usec) {
 		return;
 	}
 
-	RenderingDeviceDriver::scudo_purge_register_callback(&_android_purge_scudo_now);
-	if (RenderingDeviceDriver::scudo_purge_defer_record_if_active()) {
-		return;
-	}
-
 	static std::atomic<uint32_t> s_cold_compile_counter{ 0 };
 	static std::atomic<uint32_t> s_warmup_purges_done{ 0 };
 	if (frames_drawn <= kBootPrewarmMaxFrames) {
 		if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 7u) == 7u) {
-			_android_purge_scudo_now();
+			RenderingDeviceDriver::scudo_purge_register_callback(&_android_purge_scudo_now);
+			if (!RenderingDeviceDriver::scudo_purge_defer_record_if_active()) {
+				_android_purge_scudo_now();
+			}
 		}
 		return;
 	}
@@ -148,7 +146,10 @@ static void _android_maybe_purge_vendor_compiler_heap(uint64_t p_elapsed_usec) {
 		uint32_t done = s_warmup_purges_done.load(std::memory_order_acquire);
 		while (done < kMaxWarmupPurges) {
 			if (s_warmup_purges_done.compare_exchange_weak(done, done + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
-				_android_purge_scudo_now();
+				RenderingDeviceDriver::scudo_purge_register_callback(&_android_purge_scudo_now);
+				if (!RenderingDeviceDriver::scudo_purge_defer_record_if_active()) {
+					_android_purge_scudo_now();
+				}
 				break;
 			}
 		}

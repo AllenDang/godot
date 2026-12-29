@@ -8272,6 +8272,22 @@ Error RenderingDevice::compute_pipelines_create_batch(VectorView<RID> p_shaders,
 		}
 	}
 	if (!all_ok) {
+		if (pipeline_cache_enabled) {
+			const uint64_t driver_dirty = driver->pipeline_cache_take_dirty_count();
+			if (driver_dirty > 0) {
+				{
+					MutexLock cache_dirty_lock(_thread_safe_);
+					pipeline_cache_dirty_pipelines += driver_dirty;
+#ifdef ANDROID_ENABLED
+					_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
+					pipeline_cache_ram_released = false;
+#endif
+				}
+				update_pipeline_cache();
+			}
+		}
 		for (uint32_t i = 0; i < count; ++i) {
 			if (driver_pipelines[i]) {
 				driver->pipeline_free(driver_pipelines[i]);
