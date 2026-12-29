@@ -2457,8 +2457,234 @@ public:
 	// default) and warn the user if something
 	// was not supplied as intended.
 private:
+	struct SharedRenderPipelineKey {
+		RID shader_rid;
+		uint64_t shader_driver_id = 0;
+		FramebufferFormatID framebuffer_format = INVALID_ID;
+		uint32_t for_render_pass = 0;
+		VertexFormatID vertex_format = INVALID_ID;
+		uint64_t driver_vertex_format_id = 0;
+		RenderPrimitive render_primitive = RENDER_PRIMITIVE_MAX;
+		uint32_t dynamic_state_flags = 0;
+		PipelineRasterizationState rasterization_state;
+		PipelineMultisampleState multisample_state;
+		PipelineDepthStencilState depth_stencil_state;
+		PipelineColorBlendState color_blend_state;
+		Vector<PipelineSpecializationConstant> specialization_constants;
+
+		static _FORCE_INLINE_ uint32_t float_bits(float p_value) {
+			uint32_t bits = 0;
+			memcpy(&bits, &p_value, sizeof(uint32_t));
+			return bits;
+		}
+
+		static _FORCE_INLINE_ uint32_t spec_const_bits(const PipelineSpecializationConstant &p_sc) {
+			return p_sc.type == PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL ? (p_sc.bool_value ? 1u : 0u) : p_sc.int_value;
+		}
+
+		static _FORCE_INLINE_ bool stencil_op_equal(const PipelineDepthStencilState::StencilOperationState &p_a, const PipelineDepthStencilState::StencilOperationState &p_b) {
+			return p_a.fail == p_b.fail &&
+					p_a.pass == p_b.pass &&
+					p_a.depth_fail == p_b.depth_fail &&
+					p_a.compare == p_b.compare &&
+					p_a.compare_mask == p_b.compare_mask &&
+					p_a.write_mask == p_b.write_mask &&
+					p_a.reference == p_b.reference;
+		}
+
+		bool operator==(const SharedRenderPipelineKey &p_other) const {
+			if (shader_rid != p_other.shader_rid ||
+					shader_driver_id != p_other.shader_driver_id ||
+					framebuffer_format != p_other.framebuffer_format ||
+					for_render_pass != p_other.for_render_pass ||
+					vertex_format != p_other.vertex_format ||
+					driver_vertex_format_id != p_other.driver_vertex_format_id ||
+					render_primitive != p_other.render_primitive ||
+					dynamic_state_flags != p_other.dynamic_state_flags) {
+				return false;
+			}
+			if (rasterization_state.enable_depth_clamp != p_other.rasterization_state.enable_depth_clamp ||
+					rasterization_state.discard_primitives != p_other.rasterization_state.discard_primitives ||
+					rasterization_state.wireframe != p_other.rasterization_state.wireframe ||
+					rasterization_state.cull_mode != p_other.rasterization_state.cull_mode ||
+					rasterization_state.front_face != p_other.rasterization_state.front_face ||
+					rasterization_state.depth_bias_enabled != p_other.rasterization_state.depth_bias_enabled ||
+					float_bits(rasterization_state.depth_bias_constant_factor) != float_bits(p_other.rasterization_state.depth_bias_constant_factor) ||
+					float_bits(rasterization_state.depth_bias_clamp) != float_bits(p_other.rasterization_state.depth_bias_clamp) ||
+					float_bits(rasterization_state.depth_bias_slope_factor) != float_bits(p_other.rasterization_state.depth_bias_slope_factor) ||
+					float_bits(rasterization_state.line_width) != float_bits(p_other.rasterization_state.line_width) ||
+					rasterization_state.patch_control_points != p_other.rasterization_state.patch_control_points) {
+				return false;
+			}
+			if (multisample_state.sample_count != p_other.multisample_state.sample_count ||
+					multisample_state.enable_sample_shading != p_other.multisample_state.enable_sample_shading ||
+					float_bits(multisample_state.min_sample_shading) != float_bits(p_other.multisample_state.min_sample_shading) ||
+					multisample_state.enable_alpha_to_coverage != p_other.multisample_state.enable_alpha_to_coverage ||
+					multisample_state.enable_alpha_to_one != p_other.multisample_state.enable_alpha_to_one ||
+					multisample_state.sample_mask.size() != p_other.multisample_state.sample_mask.size()) {
+				return false;
+			}
+			for (int i = 0; i < multisample_state.sample_mask.size(); i++) {
+				if (multisample_state.sample_mask[i] != p_other.multisample_state.sample_mask[i]) {
+					return false;
+				}
+			}
+			if (depth_stencil_state.enable_depth_test != p_other.depth_stencil_state.enable_depth_test ||
+					depth_stencil_state.enable_depth_write != p_other.depth_stencil_state.enable_depth_write ||
+					depth_stencil_state.depth_compare_operator != p_other.depth_stencil_state.depth_compare_operator ||
+					depth_stencil_state.enable_depth_range != p_other.depth_stencil_state.enable_depth_range ||
+					float_bits(depth_stencil_state.depth_range_min) != float_bits(p_other.depth_stencil_state.depth_range_min) ||
+					float_bits(depth_stencil_state.depth_range_max) != float_bits(p_other.depth_stencil_state.depth_range_max) ||
+					depth_stencil_state.enable_stencil != p_other.depth_stencil_state.enable_stencil ||
+					!stencil_op_equal(depth_stencil_state.front_op, p_other.depth_stencil_state.front_op) ||
+					!stencil_op_equal(depth_stencil_state.back_op, p_other.depth_stencil_state.back_op)) {
+				return false;
+			}
+			if (color_blend_state.enable_logic_op != p_other.color_blend_state.enable_logic_op ||
+					color_blend_state.logic_op != p_other.color_blend_state.logic_op ||
+					float_bits(color_blend_state.blend_constant.r) != float_bits(p_other.color_blend_state.blend_constant.r) ||
+					float_bits(color_blend_state.blend_constant.g) != float_bits(p_other.color_blend_state.blend_constant.g) ||
+					float_bits(color_blend_state.blend_constant.b) != float_bits(p_other.color_blend_state.blend_constant.b) ||
+					float_bits(color_blend_state.blend_constant.a) != float_bits(p_other.color_blend_state.blend_constant.a) ||
+					color_blend_state.attachments.size() != p_other.color_blend_state.attachments.size()) {
+				return false;
+			}
+			for (int i = 0; i < color_blend_state.attachments.size(); i++) {
+				const PipelineColorBlendState::Attachment &a = color_blend_state.attachments[i];
+				const PipelineColorBlendState::Attachment &b = p_other.color_blend_state.attachments[i];
+				if (a.enable_blend != b.enable_blend ||
+						a.src_color_blend_factor != b.src_color_blend_factor ||
+						a.dst_color_blend_factor != b.dst_color_blend_factor ||
+						a.color_blend_op != b.color_blend_op ||
+						a.src_alpha_blend_factor != b.src_alpha_blend_factor ||
+						a.dst_alpha_blend_factor != b.dst_alpha_blend_factor ||
+						a.alpha_blend_op != b.alpha_blend_op ||
+						a.write_r != b.write_r ||
+						a.write_g != b.write_g ||
+						a.write_b != b.write_b ||
+						a.write_a != b.write_a) {
+					return false;
+				}
+			}
+			if (specialization_constants.size() != p_other.specialization_constants.size()) {
+				return false;
+			}
+			for (int i = 0; i < specialization_constants.size(); i++) {
+				const PipelineSpecializationConstant &a = specialization_constants[i];
+				const PipelineSpecializationConstant &b = p_other.specialization_constants[i];
+				if (a.type != b.type || a.constant_id != b.constant_id || spec_const_bits(a) != spec_const_bits(b)) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+
+	struct SharedRenderPipelineKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash_stencil_op(const PipelineDepthStencilState::StencilOperationState &p_op, uint32_t p_h) {
+			p_h = hash_murmur3_one_32(uint32_t(p_op.fail), p_h);
+			p_h = hash_murmur3_one_32(uint32_t(p_op.pass), p_h);
+			p_h = hash_murmur3_one_32(uint32_t(p_op.depth_fail), p_h);
+			p_h = hash_murmur3_one_32(uint32_t(p_op.compare), p_h);
+			p_h = hash_murmur3_one_32(p_op.compare_mask, p_h);
+			p_h = hash_murmur3_one_32(p_op.write_mask, p_h);
+			p_h = hash_murmur3_one_32(p_op.reference, p_h);
+			return p_h;
+		}
+
+		static _FORCE_INLINE_ uint32_t hash(const SharedRenderPipelineKey &p_key) {
+			uint32_t h = hash_murmur3_one_64(p_key.shader_rid.get_id());
+			h = hash_murmur3_one_64(p_key.shader_driver_id, h);
+			h = hash_murmur3_one_64(uint64_t(p_key.framebuffer_format), h);
+			h = hash_murmur3_one_32(p_key.for_render_pass, h);
+			h = hash_murmur3_one_64(uint64_t(p_key.vertex_format), h);
+			h = hash_murmur3_one_64(p_key.driver_vertex_format_id, h);
+			h = hash_murmur3_one_32(uint32_t(p_key.render_primitive), h);
+			h = hash_murmur3_one_32(p_key.dynamic_state_flags, h);
+
+			const uint32_t raster_flags = (p_key.rasterization_state.enable_depth_clamp ? 1u : 0u) |
+					(p_key.rasterization_state.discard_primitives ? 2u : 0u) |
+					(p_key.rasterization_state.wireframe ? 4u : 0u) |
+					(p_key.rasterization_state.depth_bias_enabled ? 8u : 0u) |
+					(uint32_t(p_key.rasterization_state.cull_mode) << 4) |
+					(uint32_t(p_key.rasterization_state.front_face) << 8);
+			h = hash_murmur3_one_32(raster_flags, h);
+			h = hash_murmur3_one_32(SharedRenderPipelineKey::float_bits(p_key.rasterization_state.depth_bias_constant_factor), h);
+			h = hash_murmur3_one_32(SharedRenderPipelineKey::float_bits(p_key.rasterization_state.depth_bias_clamp), h);
+			h = hash_murmur3_one_32(SharedRenderPipelineKey::float_bits(p_key.rasterization_state.depth_bias_slope_factor), h);
+			h = hash_murmur3_one_32(SharedRenderPipelineKey::float_bits(p_key.rasterization_state.line_width), h);
+			h = hash_murmur3_one_32(p_key.rasterization_state.patch_control_points, h);
+
+			const uint32_t ms_flags = uint32_t(p_key.multisample_state.sample_count) |
+					(p_key.multisample_state.enable_sample_shading ? (1u << 8) : 0u) |
+					(p_key.multisample_state.enable_alpha_to_coverage ? (1u << 9) : 0u) |
+					(p_key.multisample_state.enable_alpha_to_one ? (1u << 10) : 0u);
+			h = hash_murmur3_one_32(ms_flags, h);
+			h = hash_murmur3_one_32(SharedRenderPipelineKey::float_bits(p_key.multisample_state.min_sample_shading), h);
+			h = hash_murmur3_one_32(uint32_t(p_key.multisample_state.sample_mask.size()), h);
+			for (int i = 0; i < p_key.multisample_state.sample_mask.size(); i++) {
+				h = hash_murmur3_one_32(p_key.multisample_state.sample_mask[i], h);
+			}
+
+			const uint32_t ds_flags = (p_key.depth_stencil_state.enable_depth_test ? 1u : 0u) |
+					(p_key.depth_stencil_state.enable_depth_write ? 2u : 0u) |
+					(p_key.depth_stencil_state.enable_depth_range ? 4u : 0u) |
+					(p_key.depth_stencil_state.enable_stencil ? 8u : 0u) |
+					(uint32_t(p_key.depth_stencil_state.depth_compare_operator) << 4);
+			h = hash_murmur3_one_32(ds_flags, h);
+			h = hash_murmur3_one_32(SharedRenderPipelineKey::float_bits(p_key.depth_stencil_state.depth_range_min), h);
+			h = hash_murmur3_one_32(SharedRenderPipelineKey::float_bits(p_key.depth_stencil_state.depth_range_max), h);
+			h = hash_stencil_op(p_key.depth_stencil_state.front_op, h);
+			h = hash_stencil_op(p_key.depth_stencil_state.back_op, h);
+
+			h = hash_murmur3_one_32((p_key.color_blend_state.enable_logic_op ? 1u : 0u) | (uint32_t(p_key.color_blend_state.logic_op) << 1), h);
+			h = hash_murmur3_one_32(SharedRenderPipelineKey::float_bits(p_key.color_blend_state.blend_constant.r), h);
+			h = hash_murmur3_one_32(SharedRenderPipelineKey::float_bits(p_key.color_blend_state.blend_constant.g), h);
+			h = hash_murmur3_one_32(SharedRenderPipelineKey::float_bits(p_key.color_blend_state.blend_constant.b), h);
+			h = hash_murmur3_one_32(SharedRenderPipelineKey::float_bits(p_key.color_blend_state.blend_constant.a), h);
+			h = hash_murmur3_one_32(uint32_t(p_key.color_blend_state.attachments.size()), h);
+			for (int i = 0; i < p_key.color_blend_state.attachments.size(); i++) {
+				const PipelineColorBlendState::Attachment &a = p_key.color_blend_state.attachments[i];
+				const uint32_t a_bits = (a.enable_blend ? 1u : 0u) |
+						(a.write_r ? 2u : 0u) |
+						(a.write_g ? 4u : 0u) |
+						(a.write_b ? 8u : 0u) |
+						(a.write_a ? 16u : 0u) |
+						(uint32_t(a.color_blend_op) << 5) |
+						(uint32_t(a.alpha_blend_op) << 9);
+				h = hash_murmur3_one_32(a_bits, h);
+				h = hash_murmur3_one_32(uint32_t(a.src_color_blend_factor) | (uint32_t(a.dst_color_blend_factor) << 8) |
+								(uint32_t(a.src_alpha_blend_factor) << 16) | (uint32_t(a.dst_alpha_blend_factor) << 24),
+						h);
+			}
+
+			h = hash_murmur3_one_32(uint32_t(p_key.specialization_constants.size()), h);
+			for (int i = 0; i < p_key.specialization_constants.size(); i++) {
+				const PipelineSpecializationConstant &sc = p_key.specialization_constants[i];
+				h = hash_murmur3_one_32(uint32_t(sc.type) | (sc.constant_id << 8), h);
+				h = hash_murmur3_one_32(SharedRenderPipelineKey::spec_const_bits(sc), h);
+			}
+
+			return hash_fmix32(h);
+		}
+	};
+
+	struct SharedRenderPipeline {
+		SharedRenderPipelineKey key;
+		RDD::PipelineID driver_id;
+		uint32_t live_refs = 0;
+		bool in_cache = false;
+	};
+
+	// Leaf mutex protecting shared driver render pipeline deduplication across
+	// emitters and background pipeline compilation (never held across driver calls).
+	Mutex shared_render_pipeline_cache_mutex;
+	HashMap<SharedRenderPipelineKey, SharedRenderPipeline *, SharedRenderPipelineKeyHasher> shared_render_pipeline_cache;
+	HashMap<RID, LocalVector<SharedRenderPipeline *>> shared_render_pipelines_by_shader;
+
 	struct RenderPipeline {
 		NativeImmutableHold *material_shader_hold = nullptr;
+		SharedRenderPipeline *shared_driver_pipeline = nullptr;
 		uint32_t qualification_users = 0;
 		GDExtensionDeviceExit::QualificationPhysicalReturn *qualification_return = nullptr;
 		// This edge survives RID invalidation and returns after the actual driver free.
@@ -2489,6 +2715,9 @@ private:
 		BitField<RDD::PipelineStageBits> stage_bits = {};
 		uint32_t push_constant_size = 0;
 	};
+
+	void _dispose_render_pipeline_driver_id(RenderPipeline &p_pipeline);
+	void _shared_render_pipeline_evict_shader(RID p_shader);
 
 	RID_Owner<RenderPipeline, true> render_pipeline_owner;
 	Error _native_render_pipeline_validate_values(RID, FramebufferFormatID &, VertexFormatID, RenderPrimitive, const PipelineRasterizationState &, const PipelineMultisampleState &, const PipelineDepthStencilState &, const PipelineColorBlendState &, BitField<PipelineDynamicStateFlags>, uint32_t, const Vector<PipelineSpecializationConstant> &, GDExtensionDeviceExit::QualificationPhysicalReturn *, RID, GDExtensionDeviceExit::ProductionUseCell *, bool p_allow_default_framebuffer, const Vector<VertexAttribute> *p_future_attributes, Shader *&, FramebufferFormat &, RDD::VertexFormatID &);

@@ -4217,7 +4217,7 @@ Error RenderingDevice::_production_mq_drain_owned_disposals_step(const GDExtensi
 			if (!admit(NativeDisposalWork::FREE)) {
 				return ERR_BUSY;
 			}
-			driver->pipeline_free(pipeline.driver_id);
+			_dispose_render_pipeline_driver_id(pipeline);
 			_production_disposal_returned(pipeline.production_disposal_uses);
 			if (pipeline.qualification_dependency) {
 				CRASH_COND(!pipeline.qualification_dependency->dependent_children.load());
