@@ -22216,7 +22216,8 @@ bool RDProgramPrecompile::start(const String &p_source, const String &p_fragment
 	} else {
 		shader_task = WorkerThreadPool::get_singleton()->add_native_task([](void *p_owner) {
 			static_cast<RDProgramPrecompile *>(p_owner)->compile_shader();
-		}, this, false, "RD shader compilation");
+		},
+				this, false, "RD shader compilation");
 	}
 	return true;
 }

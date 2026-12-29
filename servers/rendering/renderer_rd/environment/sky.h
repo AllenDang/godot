@@ -30,9 +30,9 @@
 
 #pragma once
 
+#include "core/object/worker_thread_pool.h"
 #include "core/templates/rid_owner.h"
 #include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
-#include "core/object/worker_thread_pool.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/environment/sky.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
