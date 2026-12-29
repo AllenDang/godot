@@ -3274,7 +3274,7 @@ const LightStorage::DirectionalShadow::StaticCascadeCache *LightStorage::directi
 	return c.valid ? &c : nullptr;
 }
 
-bool LightStorage::directional_shadow_static_cache_matches(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count) const {
+bool LightStorage::directional_shadow_static_cache_matches(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Vector3 &p_lod_origin, uint64_t p_static_hash, uint32_t p_static_count) const {
 	if (p_slot < 0 || p_slot >= DirectionalShadow::MAX_STATIC_CASCADES || directional_shadow.static_depth.is_null()) {
 		return false;
 	}
@@ -3282,7 +3282,7 @@ bool LightStorage::directional_shadow_static_cache_matches(int p_slot, RID p_lig
 	if (!c.valid || c.light_instance != p_light_instance || c.cascade_index != p_cascade_index || c.rect != p_rect || c.static_hash != p_static_hash || c.static_count != p_static_count) {
 		return false;
 	}
-	if (c.zfar != p_zfar || Math::abs(c.lod_distance_multiplier - p_lod_distance_multiplier) > 1e-4f || Math::abs(c.screen_mesh_lod_threshold - p_screen_mesh_lod_threshold) > 1e-5f) {
+	if (c.zfar != p_zfar || Math::abs(c.lod_distance_multiplier - p_lod_distance_multiplier) > 1e-4f || Math::abs(c.screen_mesh_lod_threshold - p_screen_mesh_lod_threshold) > 1e-5f || c.lod_origin.distance_squared_to(p_lod_origin) > 1e-4f) {
 		return false;
 	}
 	return memcmp(c.projection.columns, p_projection.columns, sizeof(p_projection.columns)) == 0 &&
@@ -3290,7 +3290,7 @@ bool LightStorage::directional_shadow_static_cache_matches(int p_slot, RID p_lig
 			memcmp(&c.transform.origin, &p_transform.origin, sizeof(p_transform.origin)) == 0;
 }
 
-void LightStorage::directional_shadow_static_cache_store(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count, uint64_t p_shadow_epoch) {
+void LightStorage::directional_shadow_static_cache_store(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Vector3 &p_lod_origin, uint64_t p_static_hash, uint32_t p_static_count, uint64_t p_shadow_epoch) {
 	if (p_slot < 0 || p_slot >= DirectionalShadow::MAX_STATIC_CASCADES) {
 		return;
 	}
@@ -3303,6 +3303,7 @@ void LightStorage::directional_shadow_static_cache_store(int p_slot, RID p_light
 	c.zfar = p_zfar;
 	c.lod_distance_multiplier = p_lod_distance_multiplier;
 	c.screen_mesh_lod_threshold = p_screen_mesh_lod_threshold;
+	c.lod_origin = p_lod_origin;
 	c.static_hash = p_static_hash;
 	c.static_count = p_static_count;
 	c.shadow_epoch = p_shadow_epoch;

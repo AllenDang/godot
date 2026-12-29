@@ -2403,7 +2403,7 @@ void MDCommandBuffer::render_clear_attachments(VectorView<RDD::AttachmentClear> 
 	enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, vertex_count);
 	enc->popDebugGroup();
 
-	render.dirty.set_flag((RenderState::DirtyFlag)(RenderState::DIRTY_PIPELINE | RenderState::DIRTY_RASTER));
+	render.dirty.set_flag((RenderState::DirtyFlag)(RenderState::DIRTY_PIPELINE | RenderState::DIRTY_RASTER | RenderState::DIRTY_VIEWPORT | RenderState::DIRTY_SCISSOR));
 	binding_cache.clear();
 	render.clear_arg_buffer_cache();
 	render.bound_arg_buffers[0] = nullptr;
@@ -2740,11 +2740,11 @@ void MDCommandBuffer::render_begin_pass(RDD::RenderPassID p_render_pass, RDD::Fr
 	for (uint32_t i = 0; i < p_clear_values.size(); i++) {
 		render.clear_values[i] = p_clear_values[i];
 	}
-	// When render_area starts at (0, 0), MTLRenderPassDescriptor's renderTargetWidth/Height
-	// strictly bounds rasterization, LoadActionClear, and StoreActionStore to [0, width) x [0, height).
-	// Using hardware LoadActionClear avoids full-RT LoadActionLoad + ClearAttachments quad and
-	// preserves on-chip TBDR efficiency for tile-fused multipass pipelines under DRS.
-	render.is_rendering_entire_area = (p_rect.position == Point2i(0, 0));
+	// Full-framebuffer passes and tile-fused DRS multipass pipelines (where pixels outside
+	// [0, width) x [0, height) are unused backing-RT slack) can use hardware LoadActionClear.
+	// Non-fused partial sub-regions on shared atlases (e.g. directional shadow scroll strips)
+	// must use LoadActionLoad + exact ClearAttachments to preserve adjacent pixels in shared TBDR tiles.
+	render.is_rendering_entire_area = (p_rect.position == Point2i(0, 0)) && (p_rect.size == fb->size || pass->is_tile_fused);
 	render.frameBuffer = fb;
 	render_next_subpass();
 }
