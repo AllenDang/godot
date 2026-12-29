@@ -70,6 +70,16 @@ GODOT_MSVC_WARNING_POP
 #endif
 #endif
 
+#ifdef MODULE_FREETYPE_ENABLED
+static String _ft_error_string(FT_Error p_error) {
+	const char *err_str = FT_Error_String(p_error);
+	if (err_str && err_str[0] != '\0') {
+		return String(err_str);
+	}
+	return "FT_Error(" + String::num_int64(p_error) + ")";
+}
+#endif
+
 /*************************************************************************/
 /*  bmp_font_t HarfBuzz Bitmap font interface                            */
 /*************************************************************************/
@@ -997,7 +1007,7 @@ _FORCE_INLINE_ TextServerAdvanced::FontGlyph TextServerAdvanced::rasterize_msdf(
 	ft_functions.delta = 0;
 
 	int error = FT_Outline_Decompose(p_outline, &ft_functions, &context);
-	ERR_FAIL_COND_V_MSG(error, FontGlyph(), "FreeType: Outline decomposition error: '" + String(FT_Error_String(error)) + "'.");
+	ERR_FAIL_COND_V_MSG(error, FontGlyph(), "FreeType: Outline decomposition error: '" + _ft_error_string(error) + "'.");
 	if (!shape.contours.empty() && shape.contours.back().edges.empty()) {
 		shape.contours.pop_back();
 	}
@@ -1577,7 +1587,7 @@ bool TextServerAdvanced::_ensure_cache_for_size(FontAdvanced *p_font_data, const
 					if (p_silent) {
 						return false;
 					} else {
-						ERR_FAIL_V_MSG(false, "FreeType: Error initializing library: '" + String(FT_Error_String(error)) + "'.");
+						ERR_FAIL_V_MSG(false, "FreeType: Error initializing library: '" + _ft_error_string(error) + "'.");
 					}
 				}
 #ifdef MODULE_SVG_ENABLED
@@ -1608,7 +1618,7 @@ bool TextServerAdvanced::_ensure_cache_for_size(FontAdvanced *p_font_data, const
 					if (p_silent) {
 						return false;
 					} else {
-						ERR_FAIL_V_MSG(false, "FreeType: Error loading font: '" + String(FT_Error_String(error)) + "' (face_index=" + String::num_int64(p_font_data->face_index) + ").");
+						ERR_FAIL_V_MSG(false, "FreeType: Error loading font: '" + _ft_error_string(error) + "' (face_index=" + String::num_int64(p_font_data->face_index) + ").");
 					}
 				}
 			}
@@ -2201,7 +2211,7 @@ void TextServerAdvanced::_unreference_oversampling_level(double p_oversampling) 
 	}
 }
 
-_FORCE_INLINE_ bool TextServerAdvanced::_font_validate(const RID &p_font_rid) const {
+bool TextServerAdvanced::_font_validate(const RID &p_font_rid) const {
 	FontAdvanced *fd = _get_font_data(p_font_rid);
 	ERR_FAIL_NULL_V(fd, false);
 
@@ -2345,7 +2355,7 @@ int64_t TextServerAdvanced::_font_get_face_count(const RID &p_font_rid) const {
 		int error = 0;
 		if (!ft_library) {
 			error = FT_Init_FreeType(&ft_library);
-			ERR_FAIL_COND_V_MSG(error != 0, false, "FreeType: Error initializing library: '" + String(FT_Error_String(error)) + "'.");
+			ERR_FAIL_COND_V_MSG(error != 0, false, "FreeType: Error initializing library: '" + _ft_error_string(error) + "'.");
 #ifdef MODULE_SVG_ENABLED
 			FT_Property_Set(ft_library, "ot-svg", "svg-hooks", get_tvg_svg_in_ot_hooks());
 #endif

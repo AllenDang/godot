@@ -316,7 +316,7 @@ Error ParticlesStorage::particles_external_view_acquire(const ExternalSurfaceSel
 	for (uint32_t i = 0; i < owner.slot_count; ++i) {
 		const auto &slot = owner.slots[i];
 		if ((slot.state == ExternalOutputOwner::LeaseState::SEALED_RECORDED || slot.state == ExternalOutputOwner::LeaseState::ADOPTED) &&
-				!slot.publication_closed && !slot.pass_uses_closed && slot.native_camera_source == source) {
+				!slot.publication_closed && !slot.pass_uses_closed && slot.guard_resources_ready && slot.native_camera_source == source) {
 			if (selected != UINT32_MAX) {
 				return trace_failure(ERR_INVALID_DATA, 5);
 			}
@@ -593,7 +593,10 @@ Error ExternalPipelinePreparation::_prospective_admission(RID p_shader, uint64_t
 	const bool trace_enabled = selection.backend == ExternalPacketPipelineRequest::Backend::MOBILE &&
 			OS::get_singleton()->get_environment("ANGE_TEST_STAGED_MOBILE_PIPELINE_PHASE") == "1";
 #endif
-	auto traced = [&]([[maybe_unused]] const char *p_stage, Error p_error) {
+	auto traced = [&](const char *p_stage, Error p_error) {
+		if (p_error != OK) {
+			prep_fail_site = p_stage;
+		}
 #ifdef TESTS_ENABLED
 		if (trace_enabled) {
 			std::fprintf(stdout, "STAGED_MOBILE_PROSPECTIVE_PHASE stage=%s error=%d\n", p_stage, int(p_error));

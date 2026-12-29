@@ -2102,15 +2102,20 @@ bool ParticlesStorage::particles_external_view_can_prepare_shader(const External
 }
 
 Error ParticlesStorage::particles_external_prepare_pipeline(const ExternalSurfaceSelection &surface, const ExternalPacketViewLease &view, const ExternalPacketPipelineRequest &selection, ExternalPreparationBody body, void *userdata, const ExternalPipelinePreparation *&out, bool p_pre_list) {
+	last_external_prep_fail_site = nullptr;
+	auto fail_prep = [&](const char *p_site, Error p_err) -> Error {
+		last_external_prep_fail_site = p_site;
+		return p_err;
+	};
 	auto *device = RenderingDevice::get_singleton();
 	if (!device || !device->native_immutable_is_render_thread() || !body || !surface.owner || view.owner != surface.owner) {
-		return ERR_UNAUTHORIZED;
+		return fail_prep("owner_thread", ERR_UNAUTHORIZED);
 	}
 	auto &owner = *surface.owner;
 	if (owner.device != device || !owner.preparation_view_matches(view, view.slot) || surface.generation != owner.generation || surface.cell >= owner.surface_capacity ||
 			!owner.generation_registry || !owner.generation_materials || !owner.surface_cells || !owner.generation_surfaces_complete ||
 			!surface.geometry_source || !surface.geometry_source->is_valid() || surface.flattened_surface >= owner.generation_material_count) {
-		return ERR_UNAUTHORIZED;
+		return fail_prep("view_or_generation", ERR_UNAUTHORIZED);
 	}
 	auto &slot = owner.slots[view.slot];
 	const auto &cell = owner.surface_cells[surface.cell];
@@ -2122,7 +2127,7 @@ Error ParticlesStorage::particles_external_prepare_pipeline(const ExternalSurfac
 				surface.mesh.is_valid() || surface.native_surface != UINT32_MAX ||
 				surface.material_selection != original_source.material || surface.material_generation != original_source.generation ||
 				!slot.original_registry || !slot.original_registry->production_output_pin_matches(cell.pin, slot.original_request, *device)) {
-			return ERR_UNAUTHORIZED;
+			return fail_prep("surface_pin_indexed144", ERR_UNAUTHORIZED);
 		}
 	} else {
 		if (surface.flattened_surface >= owner.retained_surface_count ||
@@ -2130,23 +2135,23 @@ Error ParticlesStorage::particles_external_prepare_pipeline(const ExternalSurfac
 				surface.geometry_source != &original_source.geometry_source || surface.mesh != original_source.mesh || surface.native_surface != original_source.native_surface ||
 				surface.material_selection != original_source.material || surface.material_generation != original_source.generation ||
 				!owner.generation_registry->production_output_pin_matches(cell.pin, owner.generation_request, *device)) {
-			return ERR_UNAUTHORIZED;
+			return fail_prep("surface_pin_instance", ERR_UNAUTHORIZED);
 		}
 	}
 	// The pre-list pass has no factory work for an empty color packet.
 	if (p_pre_list && (ExternalOutputConfig::is_instance_profile(owner.config.profile) || owner.config.profile == ExternalOutputConfig::INDEXED_144) && owner.config.capacity == 0) {
-		return ERR_UNAVAILABLE;
+		return fail_prep("empty_packet", ERR_UNAVAILABLE);
 	}
 	uint32_t index = UINT32_MAX;
 	bool reused = false;
 	{
 		GDExtensionDeviceExit::Registry::Lock lock(*slot.original_registry);
 		if (owner.has_inflight_preparation()) {
-			return ERR_BUSY;
+			return fail_prep("inflight", ERR_BUSY);
 		}
 		const Error selected = owner.select_preparation_tuple(view.slot, surface.flattened_surface, selection, index, reused);
 		if (selected != OK) {
-			return selected;
+			return fail_prep("select_tuple", selected);
 		}
 		if (reused) {
 			RID *root = nullptr;
@@ -2154,14 +2159,19 @@ Error ParticlesStorage::particles_external_prepare_pipeline(const ExternalSurfac
 			const Error authority = slot.original_registry->production_output_preparation_validate_locked(slot.original_pin, *device, slot.original_action_ordinal, surface.flattened_surface,
 					owner.preparation_rows[index].pipeline_owned_group, root, authenticated, nullptr, index, &view, true);
 			if (authority != OK) {
-				return authority;
+				return fail_prep("reused_validate", authority);
 			}
 		}
 	}
 	auto &row = owner.preparation_rows[index];
 	if (reused) {
+		row.last_call_reused = true;
 		out = &row;
-		return row.finish_complete ? row.backend_error : (row.finish_error == ERR_UNCONFIGURED ? ERR_BUSY : row.finish_error);
+		const Error reused_err = row.finish_complete ? row.backend_error : (row.finish_error == ERR_UNCONFIGURED ? ERR_BUSY : row.finish_error);
+		if (reused_err != OK) {
+			last_external_prep_fail_site = row.prep_fail_site ? row.prep_fail_site : "reused_row";
+		}
+		return reused_err;
 	}
 	GDExtensionDeviceExit::ProductionOutputPreparationScope scope;
 	Error error = slot.original_registry->production_output_preparation_begin_row(slot.original_pin, *device, slot.original_action_ordinal, surface.flattened_surface, index, row.pipeline_owned_group, scope, &view);
@@ -2175,13 +2185,19 @@ Error ParticlesStorage::particles_external_prepare_pipeline(const ExternalSurfac
 			owner.unselect_preparation_tuple(view.slot, index);
 		}
 		out = nullptr;
-		return error;
+		return fail_prep("begin_row", error);
 	}
+	row.prep_fail_site = nullptr;
+	row.last_call_reused = false;
 	// Synchronous real backend body; it cannot retain this stack scope. Every
 	// actual successful/failed hold stays in the original stable row.
 	row.backend_error = body(userdata, surface, row);
+	if (row.backend_error != OK && !row.prep_fail_site) {
+		row.prep_fail_site = "body";
+	}
 	if (row.backend_error == OK && row.owned_pipeline_root.is_null()) {
 		row.backend_error = ERR_CANT_CREATE;
+		row.prep_fail_site = "missing_pipeline_root";
 	}
 	if (row.backend_error == OK) {
 		for (int attempt = 0; attempt < 32; ++attempt) {
@@ -2190,8 +2206,14 @@ Error ParticlesStorage::particles_external_prepare_pipeline(const ExternalSurfac
 				break;
 			}
 		}
+		if (row.backend_error != OK) {
+			row.prep_fail_site = "transforms_set";
+		}
 	}
 	row.finish_error = slot.original_registry->production_output_preparation_finish(scope);
+	if (row.finish_error != OK && !row.prep_fail_site) {
+		row.prep_fail_site = "finish";
+	}
 	if (row.finish_error == OK && row.backend_error == OK && row.transforms_uniform_set.is_valid() &&
 			!row.transforms_source_group && row.transforms_owned_group && row.transforms_set_format &&
 			row.transforms_source_count > 0 && row.transforms_source_count <= 3 &&
@@ -2206,7 +2228,11 @@ Error ParticlesStorage::particles_external_prepare_pipeline(const ExternalSurfac
 		}
 	}
 	out = &row;
-	return row.finish_error != OK ? row.finish_error : row.backend_error;
+	const Error final_err = row.finish_error != OK ? row.finish_error : row.backend_error;
+	if (final_err != OK) {
+		last_external_prep_fail_site = row.prep_fail_site ? row.prep_fail_site : "unknown";
+	}
+	return final_err;
 }
 
 Error ParticlesStorage::particles_external_end_draw_list() {

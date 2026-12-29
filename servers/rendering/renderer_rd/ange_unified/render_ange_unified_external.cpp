@@ -279,7 +279,13 @@ void RenderAngeUnified::_prepare_external_color(const RenderListParameters &p_pa
 			static std::atomic<uint64_t> external_prep_err_count{ 0 };
 			const uint64_t count = external_prep_err_count.fetch_add(1, std::memory_order_relaxed) + 1;
 			if (count <= 4 || (count & (count - 1)) == 0) {
-				WARN_PRINT(vformat("AngeUnified: external_pipeline_prepare_for_view failed (err=%d, count=%d).", int(prep_err), int64_t(count)));
+				const char *site = (preparation && preparation->prep_fail_site)
+						? preparation->prep_fail_site
+						: particles_storage->get_last_external_prepare_fail_site();
+				const int reused = preparation ? int(preparation->last_call_reused) : 0;
+				const int row_state = preparation ? int(preparation->tuple_state) : -1;
+				WARN_PRINT(vformat("AngeUnified: external_pipeline_prepare_for_view failed (err=%d, count=%d, site=%s, profile=%d, pass=%d, reused=%d, row_state=%d).",
+						int(prep_err), int64_t(count), site ? site : "unknown", int(view.get_profile()), int(item.request.pass), reused, row_state));
 			}
 		}
 		ERR_FAIL_COND(view.release_checked() != OK);
@@ -450,38 +456,41 @@ Error RenderAngeUnified::external_pipeline_prepare(const RendererRD::ExternalSur
 	if (!rd || !rd->native_immutable_is_render_thread()) {
 		return ERR_UNAUTHORIZED;
 	}
-	auto fail = [&](Error p_error) {
+	auto fail = [&](const char *p_stage, Error p_error) {
 		r_preparation.last_error = p_error;
+		if (p_error != OK && !r_preparation.prep_fail_site) {
+			r_preparation.prep_fail_site = p_stage;
+		}
 		return p_error;
 	};
 	if (!r_preparation.owner || r_preparation.owner != p_surface.owner || r_preparation.source_sealed ||
 			!r_preparation.serial || r_preparation.generation != p_surface.generation || !r_preparation.max_resources ||
 			!r_preparation.pipeline_pin || !r_preparation.pipeline_owned_group || !r_preparation.pipeline_original_root ||
 			!p_surface.geometry_source || !p_surface.geometry_source->is_valid()) {
-		return fail(ERR_UNCONFIGURED);
+		return fail("preparation_input", ERR_UNCONFIGURED);
 	}
 	if (r_preparation.created_pipeline.is_valid() || r_preparation.material.is_active() ||
 			r_preparation.geometry[0].is_active() || r_preparation.geometry[1].is_active()) {
-		return fail(ERR_ALREADY_IN_USE);
+		return fail("preparation_reentry", ERR_ALREADY_IN_USE);
 	}
 	const Error prefix_ready = r_preparation._pipeline_preflight();
 	if (prefix_ready != OK) {
-		return fail(prefix_ready);
+		return fail("original_prefix", prefix_ready);
 	}
 	const ExternalPacketPipelineRequest &request = r_preparation.selection;
 	if (request.backend != ExternalPacketPipelineRequest::Backend::ANGE_UNIFIED || request.view_count != 1 ||
 			request.version >= SceneShaderAngeUnified::SHADER_VERSION_MAX ||
 			p_surface.primitive >= RSE::PRIMITIVE_MAX) {
-		return fail(ERR_INVALID_PARAMETER);
+		return fail("selection_input", ERR_INVALID_PARAMETER);
 	}
 	auto *storage = MaterialStorage::get_singleton();
 	MaterialStorage::MaterialData *original = nullptr;
 	const Error selected = storage->material_get_native_preparation_data(p_surface.material_selection, p_surface.material_generation, original);
 	if (selected != OK) {
-		return fail(selected);
+		return fail("material_lookup", selected);
 	}
 	if (!original || original->get_native_recipe_backend() != 3) {
-		return fail(ERR_UNAVAILABLE);
+		return fail("material_backend", ERR_UNAVAILABLE);
 	}
 	auto *material = static_cast<SceneShaderAngeUnified::MaterialData *>(original);
 	auto *shader = material->shader_data;
@@ -490,12 +499,12 @@ Error RenderAngeUnified::external_pipeline_prepare(const RendererRD::ExternalSur
 	const bool indexed144 = p_surface.profile == ExternalOutputConfig::INDEXED_144;
 	const bool checked_geometry = instance192 || (indexed144 && r_preparation.source_geometry);
 	if (checked_geometry && (!r_preparation.source_geometry || p_surface.geometry_source != r_preparation.source_geometry || p_surface.material_selection != r_preparation.source_material || p_surface.material_generation != r_preparation.source_material_generation || !r_preparation.source_geometry->metadata_matches(p_surface.primitive, p_surface.surface_format, p_surface.surface_aabb, p_surface.surface_uv_scale))) {
-		return fail(ERR_INVALID_DATA);
+		return fail("geometry_source_match", ERR_INVALID_DATA);
 	}
 	const auto *geometry_source = checked_geometry ? r_preparation.source_geometry : p_surface.geometry_source;
 	if ((!instance192 && !indexed144) || indexed144 != p_surface.geometry_source->is_external() || !shader ||
 			(instance192 && !shader->instance192_shader_supported()) || shader->uses_point_size || shader->uses_particle_trails) {
-		return fail(ERR_UNAVAILABLE);
+		return fail("shader_support", ERR_UNAVAILABLE);
 	}
 	ExternalMaterialPassClassification classification;
 	classification.transparent = shader->uses_alpha_pass();
@@ -532,18 +541,18 @@ Error RenderAngeUnified::external_pipeline_prepare(const RendererRD::ExternalSur
 			break;
 	}
 	if (!eligible) {
-		return fail(ERR_UNAVAILABLE);
+		return fail("pass_eligibility", ERR_UNAVAILABLE);
 	}
 	SceneShaderAngeUnified::ShaderData::PipelineKey key = {};
 	const Error keyed = shader->get_external_pipeline_key(request, p_surface.primitive, instance192, indexed144, classification.transparent, key, instance64);
 	if (keyed != OK) {
-		return fail(keyed);
+		return fail("pipeline_key", keyed);
 	}
 	RID native_shader;
 	uint64_t input_mask = 0;
 	Error error = shader->get_native_shader_if_ready(key.version, key.ubershader, indexed144, instance192, native_shader, input_mask);
 	if (error != OK) {
-		return fail(error);
+		return fail("native_shader", error);
 	}
 	SceneShaderAngeUnified::ShaderData::NativePipelineValuePlan observed;
 	MaterialStorage::NativeMaterialFuturePipelinePlan material_observed;
@@ -551,7 +560,7 @@ Error RenderAngeUnified::external_pipeline_prepare(const RendererRD::ExternalSur
 		MeshStorage::mesh_surface_settle_completed_fallback_uploads(*geometry_source, input_mask);
 		error = shader->get_external_pipeline_value_plan(request, p_surface.primitive, instance192, indexed144, native_shader, *geometry_source, observed, false, instance64);
 		if (error != OK) {
-			return fail(error);
+			return fail("value_plan", error);
 		}
 		if (observed.native_shader != native_shader || observed.input_mask != input_mask ||
 				observed.key.version != key.version || observed.key.framebuffer_format_id != key.framebuffer_format_id ||
@@ -565,42 +574,42 @@ Error RenderAngeUnified::external_pipeline_prepare(const RendererRD::ExternalSur
 				observed.key.shader_specialization.packed_1 != key.shader_specialization.packed_1 ||
 				memcmp(&observed.key.shader_specialization.packed_2, &key.shader_specialization.packed_2, sizeof(key.shader_specialization.packed_2)) != 0 ||
 				observed.key.render_pass != key.render_pass) {
-			return fail(ERR_INVALID_DATA);
+			return fail("value_plan_match", ERR_INVALID_DATA);
 		}
 		error = r_preparation._prospective_admission(observed.native_shader, observed.input_mask, observed.geometry, material->uniform_set,
 				observed.key.framebuffer_format_id, observed.state.primitive, observed.state.raster, observed.state.multisample,
 				observed.state.depth_stencil, observed.state.blend, observed.key.render_pass, observed.state.specialization, material_observed);
 		if (error != OK) {
-			return fail(error);
+			return fail("prospective_admission", error);
 		}
 	}
 	const bool input_motion_vectors = indexed144 && request.pass == ExternalPacketPass::MOTION;
 	error = MeshStorage::mesh_surface_hold_derive(*geometry_source, input_mask, input_motion_vectors, false, 0, r_preparation.geometry[0]);
 	if (error != OK) {
-		return fail(error);
+		return fail("geometry_derive", error);
 	}
 	if (checked_geometry) {
 		error = r_preparation._prospective_execution_geometry_matches(observed.geometry);
 		if (error != OK) {
-			return fail(error);
+			return fail("geometry_exec_match", error);
 		}
 	}
 	key.vertex_format_id = r_preparation.geometry[0].get_vertex_format();
 	r_preparation.last_error = ERR_CANT_CREATE;
 	r_preparation.created_pipeline = shader->create_native_pipeline(key, &r_preparation, checked_geometry ? &observed : nullptr);
 	if (r_preparation.created_pipeline.is_null()) {
-		return fail(r_preparation.last_error);
+		return fail("create_pipeline", r_preparation.last_error);
 	}
 	error = storage->material_native_hold_acquire(p_surface.material_selection, native_shader,
 			r_preparation.created_pipeline, material->uniform_set, r_preparation.material, r_preparation.max_resources, p_surface.material_generation, checked_geometry ? &material_observed : nullptr);
 	if (error != OK) {
-		return fail(error);
+		return fail("material_hold_acquire", error);
 	}
 	r_preparation.selected_geometry = 0;
 	r_preparation.classification = classification;
 	r_preparation.ubershader = key.ubershader;
 	r_preparation.cull_mode = key.cull_mode;
-	return fail(OK);
+	return fail("complete", OK);
 }
 
 Error RenderAngeUnified::external_pipeline_prepare_for_view(const RendererRD::ExternalSurfaceSelection &surface, const RendererRD::ExternalPacketViewLease &view, const RendererRD::ExternalPacketPipelineRequest &selection, const RendererRD::ExternalPipelinePreparation *&out, bool p_pre_list) {

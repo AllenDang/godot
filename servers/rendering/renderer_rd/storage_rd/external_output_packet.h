@@ -332,6 +332,8 @@ class ExternalPipelinePreparation {
 	bool ubershader = false;
 	RenderingDevice::PolygonCullMode cull_mode = RenderingDevice::POLYGON_CULL_DISABLED;
 	Error last_error = ERR_UNCONFIGURED;
+	const char *prep_fail_site = nullptr;
+	bool last_call_reused = false;
 	bool native_cache_queried = false;
 	// Selected RID copy only. Bank reservations own their actual stable root
 	// and all three original groups below, including failed native prefixes.

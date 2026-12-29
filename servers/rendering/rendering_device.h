@@ -2210,6 +2210,7 @@ private:
 	};
 	bool _production_output_pass_observer_locked(RID, const GDExtensionDeviceExit::ProductionRequest &, uint64_t p_pin, uint64_t p_group, bool p_pipeline);
 	Error _production_output_hold_inventory_locked(GDExtensionDeviceExit::ProductionRequest &, uint64_t p_reserved_group, const VectorView<NativeImmutableHold *> &, uint32_t p_limit, uint32_t &r_count, NativeClosureMode p_mode = NativeClosureMode::BIDIRECTIONAL, const NativeMaterialDisposalBudget *p_material_budget = nullptr);
+	GDExtensionDeviceExit::QualificationPhysicalReturn *_native_immutable_qualification_return_locked(RID p_rid);
 	template <typename Visitor>
 	Error _native_immutable_visit_related_locked(RID p_rid, NativeClosureMode p_mode, Visitor &&p_visit);
 	struct NativeProspectiveKey {
