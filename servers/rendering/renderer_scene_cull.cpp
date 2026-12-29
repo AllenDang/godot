@@ -3018,7 +3018,12 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		bool res = camera_matrix.get_endpoints(p_cam_transform, endpoints);
 		ERR_CONTINUE(!res);
 
-		light_culler->prepare_directional_light_cascade(p_shadow_index, i, receiver_frustum_planes, endpoints);
+		// RenderAngeUnified caches and scrolls the full cascade orthographic volume across frames
+		// (and samples cascades omnidirectionally in GI), so casters inside the cascade ortho box
+		// must not be culled against a single frame's perspective receiver cone.
+		if (!unified_lighting) {
+			light_culler->prepare_directional_light_cascade(p_shadow_index, i, receiver_frustum_planes, endpoints);
+		}
 
 		// obtain the light frustum ranges (given endpoints)
 
@@ -3137,18 +3142,28 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			}
 		}
 
+		// Quantize light-space Z bounds to a coarse grid before constructing culling planes so
+		// camera translation keeps the ortho depth plane invariant for scrolling shadow caches
+		// and octree culling covers the entire rendered cascade volume (including scrolled strips).
+		z_max = z_vec.dot(center) + radius + pancake_size;
+		{
+			const real_t z_quantum = MAX(radius * 0.5, real_t(4.0));
+			z_max = Math::ceil(z_max / z_quantum) * z_quantum;
+			z_min_cam = Math::floor(z_min_cam / z_quantum) * z_quantum;
+		}
+
 		//now that we know all ranges, we can proceed to make the light frustum planes, for culling octree
 
 		Plane light_frustum_planes[6] = {
 			//right/left
-			Plane(x_vec, x_max),
-			Plane(-x_vec, -x_min),
+			Plane(x_vec, MAX(x_max, x_max_cam)),
+			Plane(-x_vec, -MIN(x_min, x_min_cam)),
 			//top/bottom
-			Plane(y_vec, y_max),
-			Plane(-y_vec, -y_min),
+			Plane(y_vec, MAX(y_max, y_max_cam)),
+			Plane(-y_vec, -MIN(y_min, y_min_cam)),
 			//near/far
 			Plane(z_vec, z_max + 1e6),
-			Plane(-z_vec, -z_min), // z_min is ok, since casters further than far-light plane are not needed
+			Plane(-z_vec, -MIN(z_min, z_min_cam)),
 		};
 		for (int p = 0; p < 6; p++) {
 			const real_t pd = light_frustum_planes[p].d;
@@ -3160,15 +3175,6 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		valid_cascades++;
 
 		// a pre pass will need to be needed to determine the actual z-near to be used
-
-		// Quantize light-space Z bounds to a coarse grid so camera translation keeps the
-		// ortho depth plane and projection invariant across frames for scrolling shadow caches.
-		z_max = z_vec.dot(center) + radius + pancake_size;
-		{
-			const real_t z_quantum = MAX(radius * 0.5, real_t(4.0));
-			z_max = Math::ceil(z_max / z_quantum) * z_quantum;
-			z_min_cam = Math::floor(z_min_cam / z_quantum) * z_quantum;
-		}
 
 		{
 			Projection ortho_camera;
@@ -4235,7 +4241,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 										proj[3] - cd[3] >= 0.0 || proj[4] - cd[4] >= 0.0 || proj[5] - cd[5] >= 0.0) {
 									continue;
 								}
-								if (!light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k, in_camera_frustum)) { // pass the cascade index
+								if (!unified_lighting && !light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k, in_camera_frustum)) { // pass the cascade index
 									continue;
 								}
 								if (VIS_CHECK) {
@@ -4245,7 +4251,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 							}
 						} else {
 							for (uint32_t k = 0; k < shadow.cascade_count; k++) {
-								if (!light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k, in_camera_frustum)) { // pass the cascade index
+								if (!unified_lighting && !light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k, in_camera_frustum)) { // pass the cascade index
 									continue;
 								}
 								if (IN_FRUSTUM(shadow.cascades[k].frustum) && VIS_CHECK) {

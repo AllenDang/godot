@@ -2747,6 +2747,7 @@ private:
 	struct DrawList {
 		// Original graph begin identity, not source or execution authority.
 		RDG::RecordHandle begin_handle;
+		Rect2i render_area;
 		Rect2i viewport;
 		bool active = false;
 
@@ -2876,6 +2877,7 @@ public:
 	void draw_list_set_viewport(DrawListID p_list, const Rect2 &p_rect);
 	void draw_list_enable_scissor(DrawListID p_list, const Rect2 &p_rect);
 	void draw_list_disable_scissor(DrawListID p_list);
+	void draw_list_clear_depth_rects(DrawListID p_list, float p_depth_value, VectorView<Rect2i> p_rects);
 
 	uint32_t draw_list_get_current_pass();
 	DrawListID draw_list_switch_to_next_pass();

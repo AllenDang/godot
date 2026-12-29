@@ -10311,6 +10311,42 @@ void RenderingDevice::draw_list_disable_scissor(DrawListID p_list) {
 	draw_graph.add_draw_list_set_scissor(draw_list.viewport);
 }
 
+void RenderingDevice::draw_list_clear_depth_rects(DrawListID p_list, float p_depth_value, VectorView<Rect2i> p_rects) {
+	ERR_RENDER_THREAD_GUARD();
+	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
+
+	ERR_FAIL_COND(!draw_list.active);
+	FLUSH_PENDING_ADOPTED_REPLAY();
+
+	if (p_rects.size() == 0) {
+		return;
+	}
+
+	Rect2i stack_rects[16];
+	LocalVector<Rect2i> heap_rects;
+	Rect2i *clipped = stack_rects;
+	if (p_rects.size() > 16) {
+		heap_rects.resize(p_rects.size());
+		clipped = heap_rects.ptr();
+	}
+	uint32_t count = 0;
+	for (uint32_t i = 0; i < p_rects.size(); i++) {
+		const Rect2i r = draw_list.render_area.intersection(p_rects[i]);
+		if (r.has_area()) {
+			clipped[count++] = r;
+		}
+	}
+	if (count == 0) {
+		return;
+	}
+
+	RDD::AttachmentClear clear;
+	clear.aspect = RDD::TEXTURE_ASPECT_DEPTH_BIT;
+	clear.color_attachment = 0;
+	clear.value.depth = p_depth_value;
+	draw_graph.add_draw_list_clear_attachments(VectorView(&clear, 1), VectorView(clipped, count));
+}
+
 uint32_t RenderingDevice::draw_list_get_current_pass() {
 	ERR_RENDER_THREAD_GUARD_V(0);
 
@@ -10329,12 +10365,14 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_switch_to_next_pass() {
 
 	// The graph continues the same list while its subpass bindings reset.
 	const RDG::RecordHandle begin_handle = draw_list.begin_handle;
+	const Rect2i render_area = draw_list.render_area;
 	Rect2i viewport;
 	_draw_list_end(&viewport);
 
 	draw_graph.add_draw_list_next_subpass(RDD::COMMAND_BUFFER_TYPE_PRIMARY);
 
 	_draw_list_start(viewport);
+	draw_list.render_area = render_area;
 	draw_list.begin_handle = begin_handle;
 
 	return int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT;
@@ -10351,6 +10389,7 @@ Error RenderingDevice::draw_list_switch_to_next_pass_split(uint32_t p_splits, Dr
 
 void RenderingDevice::_draw_list_start(const Rect2i &p_viewport) {
 	RDAdoptedIndirectCoalesce::discard(this);
+	draw_list.render_area = p_viewport;
 	draw_list.viewport = p_viewport;
 	draw_list.active = true;
 }

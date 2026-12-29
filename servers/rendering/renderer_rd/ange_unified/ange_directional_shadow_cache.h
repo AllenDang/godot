@@ -70,9 +70,10 @@ struct AngeDirectionalShadowScroll {
 		if (Math::abs(delta_light.z) > 1e-4f) {
 			return out;
 		}
-		// Directional shadow passes rasterize with flip_y = true (Vulkan/Metal Y grows downward).
+		// Directional shadow passes rasterize with scene_data.flip_y = false (matching shadow_mtx),
+		// so both X and Y texel coordinates shift negatively with light-space origin translation.
 		const float f_shift_x = -delta_light.x * (0.5f * float(p_cur_proj.columns[0][0]) * float(p_rect.size.x));
-		const float f_shift_y = delta_light.y * (0.5f * float(p_cur_proj.columns[1][1]) * float(p_rect.size.y));
+		const float f_shift_y = -delta_light.y * (0.5f * float(p_cur_proj.columns[1][1]) * float(p_rect.size.y));
 		const float rx = Math::round(f_shift_x);
 		const float ry = Math::round(f_shift_y);
 		if (Math::abs(f_shift_x - rx) > 0.02f || Math::abs(f_shift_y - ry) > 0.02f) {

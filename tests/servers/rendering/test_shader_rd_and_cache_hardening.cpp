@@ -36,6 +36,7 @@ TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
 
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "servers/rendering/renderer_rd/ange_unified/ange_directional_shadow_cache.h"
 #include "servers/rendering/renderer_rd/deferred_shader_warmup.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard_indexed144.h"
@@ -680,6 +681,111 @@ TEST_CASE("[ForwardMobile] external_color_version_supported covers reactive and 
 	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_MOTION_VECTORS, true));
 	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_REACTIVE_MULTIVIEW, true));
 	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_SEPARATE_TRANSLUCENCY_MULTIVIEW, true));
+}
+
+TEST_CASE("[RenderingDevice][AngeUnified] Directional shadow scroll planner matches shadow_mtx UV and partitions rect") {
+	using Scroll = RendererSceneRenderImplementation::AngeDirectionalShadowScroll;
+
+	constexpr float atlas_size = 2048.0f;
+	constexpr float half_extent = 16.0f;
+	const Projection ortho = Projection::create_orthogonal(-half_extent, half_extent, -half_extent, half_extent, 0.0f, 128.0f);
+	const Basis sun_basis = Basis::from_euler(Vector3(-0.72f, 0.45f, 0.13f)).orthonormalized();
+	const Transform3D prev_xform(sun_basis, Vector3(12.5f, 34.0f, -8.25f));
+
+	auto build_shadow_mtx = [&](const Rect2i &p_rect, const Projection &p_proj, const Transform3D &p_xform) -> Projection {
+		Projection correction;
+		correction.set_depth_correction(false, true, false);
+		Projection bias;
+		bias.set_light_bias();
+		Rect2 rect_norm(Vector2(p_rect.position) / atlas_size, Vector2(p_rect.size) / atlas_size);
+		Projection rectm;
+		rectm.set_light_atlas_rect(rect_norm);
+		return rectm * bias * (correction * p_proj) * Projection(p_xform.affine_inverse());
+	};
+
+	auto project_atlas_px = [&](const Projection &p_shadow_mtx, const Vector3 &p_world) -> Vector2 {
+		const Vector4 uv = p_shadow_mtx.xform(Vector4(p_world.x, p_world.y, p_world.z, 1.0f));
+		return Vector2(uv.x * atlas_size, uv.y * atlas_size);
+	};
+
+	const Rect2i cascade_rects[] = {
+		Rect2i(0, 0, 1024, 1024),
+		Rect2i(1024, 1024, 1024, 1024),
+	};
+	const Vector2i texel_shifts[] = {
+		Vector2i(5, 7),
+		Vector2i(5, -7),
+		Vector2i(-5, 7),
+		Vector2i(-5, -7),
+		Vector2i(4, 0),
+		Vector2i(0, -6),
+	};
+	const Vector3 probe_world_points[] = {
+		prev_xform.xform(Vector3(0.0f, 0.0f, -40.0f)),
+		prev_xform.xform(Vector3(4.5f, -3.25f, -25.0f)),
+		prev_xform.xform(Vector3(-6.0f, 5.5f, -72.0f)),
+	};
+
+	for (const Rect2i &rect : cascade_rects) {
+		const float texel_world_x = (2.0f * half_extent) / float(rect.size.x);
+		const float texel_world_y = (2.0f * half_extent) / float(rect.size.y);
+		const Projection prev_mtx = build_shadow_mtx(rect, ortho, prev_xform);
+
+		for (const Vector2i &expected_shift : texel_shifts) {
+			// Light-space origin translation opposite to expected pixel shift.
+			const Vector3 delta_light(-float(expected_shift.x) * texel_world_x, -float(expected_shift.y) * texel_world_y, 0.0f);
+			const Transform3D cur_xform(sun_basis, prev_xform.origin + sun_basis.xform(delta_light));
+			const Scroll plan = Scroll::plan(rect, ortho, prev_xform, ortho, cur_xform);
+
+			REQUIRE(plan.can_scroll);
+			CHECK_EQ(plan.shift_x, expected_shift.x);
+			CHECK_EQ(plan.shift_y, expected_shift.y);
+
+			const Projection cur_mtx = build_shadow_mtx(rect, ortho, cur_xform);
+			for (const Vector3 &world_p : probe_world_points) {
+				const Vector2 prev_px = project_atlas_px(prev_mtx, world_p);
+				const Vector2 cur_px = project_atlas_px(cur_mtx, world_p);
+				CHECK(Math::abs((cur_px.x - prev_px.x) - float(plan.shift_x)) < 1e-3f);
+				CHECK(Math::abs((cur_px.y - prev_px.y) - float(plan.shift_y)) < 1e-3f);
+
+				// Texture copy src_copy -> dst_copy must move prev_px onto cur_px identically.
+				const Vector2 offset_in_src = prev_px - Vector2(plan.src_copy.position);
+				const Vector2 offset_in_dst = cur_px - Vector2(plan.dst_copy.position);
+				CHECK(offset_in_src.distance_to(offset_in_dst) < 1e-3f);
+			}
+
+			// Verify src_copy, dst_copy, and strips partition rect cleanly with zero overlap.
+			CHECK(rect.encloses(plan.src_copy));
+			CHECK(rect.encloses(plan.dst_copy));
+			CHECK_EQ(plan.src_copy.size, plan.dst_copy.size);
+			REQUIRE(plan.strip_count >= 1u);
+			REQUIRE(plan.strip_count <= 2u);
+
+			int64_t total_area = plan.dst_copy.get_area();
+			for (uint32_t s = 0; s < plan.strip_count; s++) {
+				CHECK(rect.encloses(plan.strips[s]));
+				CHECK(plan.strips[s].has_area());
+				CHECK_FALSE(plan.dst_copy.intersects(plan.strips[s]));
+				total_area += plan.strips[s].get_area();
+			}
+			if (plan.strip_count == 2u) {
+				CHECK_FALSE(plan.strips[0].intersects(plan.strips[1]));
+			}
+			CHECK_EQ(total_area, int64_t(rect.get_area()));
+		}
+
+		// Reject sub-texel shift, light-space Z shift, and oversized shift (> size / 3).
+		{
+			const Transform3D sub_texel(sun_basis, prev_xform.origin + sun_basis.xform(Vector3(0.35f * texel_world_x, 0.0f, 0.0f)));
+			CHECK_FALSE(Scroll::plan(rect, ortho, prev_xform, ortho, sub_texel).can_scroll);
+
+			const Transform3D z_shifted(sun_basis, prev_xform.origin + sun_basis.xform(Vector3(texel_world_x, 0.0f, 0.5f)));
+			CHECK_FALSE(Scroll::plan(rect, ortho, prev_xform, ortho, z_shifted).can_scroll);
+
+			const Transform3D huge_shift(sun_basis, prev_xform.origin + sun_basis.xform(Vector3(400.0f * texel_world_x, 0.0f, 0.0f)));
+			CHECK_FALSE(Scroll::plan(rect, ortho, prev_xform, ortho, huge_shift).can_scroll);
+		}
+	}
 }
 
 } // namespace TestShaderRDAndCacheHardening
