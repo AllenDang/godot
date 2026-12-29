@@ -3077,7 +3077,14 @@ void RenderForwardMobile::_render_shadow_append(RID p_framebuffer, const PagedAr
 void RenderForwardMobile::_render_shadow_process() {
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	if (scene_state.instance_buffer[RENDER_LIST_SECONDARY].get_size(0u) > 0u) {
-		rd->buffer_flush(scene_state.instance_buffer[RENDER_LIST_SECONDARY]._get(0u));
+		const RID inst_buf = scene_state.instance_buffer[RENDER_LIST_SECONDARY]._get_if_ready(0u);
+		if (unlikely(inst_buf.is_null())) {
+			WARN_PRINT_ONCE("RenderForwardMobile: secondary instance buffer unavailable (OOM); skipping shadow passes.");
+			scene_state.shadow_passes.clear();
+			RD::get_singleton()->draw_command_end_label();
+			return;
+		}
+		rd->buffer_flush(inst_buf);
 	}
 
 	//render shadows one after the other, so this can be done un-barriered and the driver can optimize (as well as allow us to run compute at the same time)
@@ -3673,8 +3680,11 @@ void RenderForwardMobile::_fill_instance_data(RenderListType p_render_list, uint
 	uint64_t frame = RSG::rasterizer->get_frame_number();
 
 	scene_state.grow_instance_buffer(p_render_list, p_offset + element_total, p_offset != 0u);
-	if (p_error && element_total > 0u && scene_state.instance_buffer[p_render_list]._get(0u).is_null()) {
-		*p_error = ERR_CANT_CREATE;
+	if (element_total > 0u && scene_state.instance_buffer[p_render_list]._get_if_ready(0u).is_null()) {
+		if (p_error) {
+			*p_error = ERR_CANT_CREATE;
+		}
+		memset(rl->element_info.ptr() + p_offset, 0, sizeof(RenderElementInfo) * element_total);
 		return;
 	}
 	if (!scene_state.curr_gpu_ptr[p_render_list] && element_total > 0u) {
@@ -3682,8 +3692,11 @@ void RenderForwardMobile::_fill_instance_data(RenderListType p_render_list, uint
 		element_total += p_offset;
 		p_offset = 0u;
 		scene_state.curr_gpu_ptr[p_render_list] = reinterpret_cast<SceneState::InstanceData *>(scene_state.instance_buffer[p_render_list].map_raw_for_upload(0u));
-		if (p_error && !scene_state.curr_gpu_ptr[p_render_list]) {
-			*p_error = ERR_CANT_CREATE;
+		if (!scene_state.curr_gpu_ptr[p_render_list]) {
+			if (p_error) {
+				*p_error = ERR_CANT_CREATE;
+			}
+			memset(rl->element_info.ptr() + p_offset, 0, sizeof(RenderElementInfo) * element_total);
 			return;
 		}
 	}

@@ -121,12 +121,7 @@ constexpr NS::UInteger RESOURCE_STORAGE_MODE_SHIFT = 4;
 constexpr NS::UInteger RESOURCE_STORAGE_MODE_MASK = 0xFull << RESOURCE_STORAGE_MODE_SHIFT;
 
 bool _is_tight_4gb_ios_device(MTL::Device *p_device) {
-#if defined(IOS_ENABLED)
-	return p_device != nullptr && p_device->recommendedMaxWorkingSetSize() <= (3ull * 1024 * 1024 * 1024);
-#else
-	(void)p_device;
-	return false;
-#endif
+	return metal_is_tight_ios_device(p_device);
 }
 
 bool _use_tight_4gb_ios_shared_2mb(MTL::Device *p_device) {
@@ -254,81 +249,27 @@ bool MetalHeapAllocator::_pool_allocation_units(uint64_t p_size, uint64_t p_alig
 	return true;
 }
 
-bool MetalHeapAllocator::_pool_allocate(uint32_t p_pool, uint64_t p_size, uint64_t p_align, MetalAllocation &r_allocation, MTL::Heap *&r_heap, uint64_t &r_offset) {
-	Pool &pool = pools[p_pool];
-	uint32_t units = 0;
-	if (!_pool_allocation_units(p_size, p_align, units)) {
-		return false;
-	}
-
-	SpinLockGuard lock(pool.mutex);
-
+bool MetalHeapAllocator::_try_alloc_existing_block_locked(Pool &p_pool_ref, uint32_t p_pool, uint32_t p_units, uint64_t p_align, MetalAllocation &r_allocation, MTL::Heap *&r_heap, uint64_t &r_offset) {
 	uint32_t block_index = UINT32_MAX;
 	OffsetAllocator::Allocation alloc{};
-	for (uint32_t i = 0; i < pool.blocks.size(); i++) {
-		if (pool.blocks[i].metadata == nullptr) {
+	for (uint32_t i = 0; i < p_pool_ref.blocks.size(); i++) {
+		if (p_pool_ref.blocks[i].metadata == nullptr) {
 			continue; // Reclaimed slot.
 		}
-		alloc = pool.blocks[i].metadata->allocate(units);
+		alloc = p_pool_ref.blocks[i].metadata->allocate(p_units);
 		if (alloc.offset != OffsetAllocator::Allocation::NO_SPACE) {
 			block_index = i;
 			break;
 		}
 	}
-
-	bool is_new_block = false;
 	if (block_index == UINT32_MAX) {
-		is_new_block = true;
-		uint64_t block_size = MAX(_preferred_block_size(p_pool), uint64_t(units) * UNIT);
-		NS::SharedPtr<MTL::Heap> heap = _create_heap(p_pool, block_size);
-		ERR_FAIL_NULL_V_MSG(heap.get(), false, "Unable to create placement heap.");
-
-		const uint32_t block_units = (uint32_t)(block_size / UNIT);
-		uint32_t max_allocs = MAX(1u, MIN(MAX_ALLOCS_PER_BLOCK, block_units));
-		if (!_is_small_pool(p_pool)) {
-			// Large pools only receive allocations > SMALL_ALLOC_THRESHOLD (128 KiB),
-			// so an 8 MiB block fits at most 64 live allocations. Sizing OffsetAllocator
-			// to 255 nodes (256 slots = 8 KiB) instead of 16384 (544 KiB) avoids
-			// 464 KiB + 80 KiB metadata overhead per heap block while keeping >2x
-			// node headroom for split free-list entries.
-			const uint32_t max_large_live = uint32_t((block_size + SMALL_ALLOC_THRESHOLD - 1) / SMALL_ALLOC_THRESHOLD);
-			max_allocs = MIN(max_allocs, MAX(255u, max_large_live * 4u - 1u));
-		} else if (block_units >= 4096u) {
-			// 4095 + 1 = 4096 avoids the +1 element spill into an extra 16 KiB bucket.
-			max_allocs = MIN(max_allocs, 4095u);
-		}
-		Block block;
-		block.heap = heap;
-		block.metadata = memnew(OffsetAllocator::Allocator(block_units, max_allocs));
-
-		// Reuse a reclaimed slot if one exists, else append. Block indices
-		// stored in live handles must stay stable, so blocks are never erased.
-		block_index = pool.blocks.size();
-		for (uint32_t i = 0; i < pool.blocks.size(); i++) {
-			if (pool.blocks[i].metadata == nullptr && pool.blocks[i].heap.get() == nullptr) {
-				block_index = i;
-				break;
-			}
-		}
-		if (block_index == pool.blocks.size()) {
-			pool.blocks.push_back(block);
-		} else {
-			pool.blocks[block_index] = block;
-		}
-#ifdef DEBUG_ENABLED
-		pool.stats.block_count++;
-		pool.stats.reserved_bytes += heap->size();
-#endif
-
-		alloc = pool.blocks[block_index].metadata->allocate(units);
-		ERR_FAIL_COND_V(alloc.offset == OffsetAllocator::Allocation::NO_SPACE, false);
+		return false;
 	}
-
-	Block &block = pool.blocks[block_index];
+	Block &block = p_pool_ref.blocks[block_index];
 	const bool was_active = (block.live > block.recycled_count);
 	if (block.live == 0) {
-		if (!is_new_block && pool.empty_blocks > 0) {
-			pool.empty_blocks--;
+		if (p_pool_ref.empty_blocks > 0) {
+			p_pool_ref.empty_blocks--;
 		}
 		block.empty_epoch = 0;
 		if (block.purgeable_empty) {
@@ -341,10 +282,9 @@ bool MetalHeapAllocator::_pool_allocate(uint32_t p_pool, uint64_t p_size, uint64
 		generation.fetch_add(1, std::memory_order_release);
 	}
 #ifdef DEBUG_ENABLED
-	pool.stats.allocation_count++;
-	pool.stats.used_bytes += (uint64_t)units * UNIT;
+	p_pool_ref.stats.allocation_count++;
+	p_pool_ref.stats.used_bytes += (uint64_t)p_units * UNIT;
 #endif
-
 	uint64_t raw_offset = (uint64_t)alloc.offset * UNIT;
 	r_offset = (raw_offset + p_align - 1) & ~(p_align - 1);
 	r_heap = block.heap.get();
@@ -355,9 +295,121 @@ bool MetalHeapAllocator::_pool_allocate(uint32_t p_pool, uint64_t p_size, uint64
 	return true;
 }
 
+bool MetalHeapAllocator::_pool_allocate(uint32_t p_pool, uint64_t p_size, uint64_t p_align, MetalAllocation &r_allocation, MTL::Heap *&r_heap, uint64_t &r_offset) {
+	Pool &pool = pools[p_pool];
+	uint32_t units = 0;
+	if (!_pool_allocation_units(p_size, p_align, units)) {
+		return false;
+	}
+
+	{
+		SpinLockGuard lock(pool.mutex);
+		if (_try_alloc_existing_block_locked(pool, p_pool, units, p_align, r_allocation, r_heap, r_offset)) {
+			return true;
+		}
+	}
+
+	// No existing block had room; create a new placement heap outside pool.mutex
+	// so OOM recovery can safely call trim_idle(true) across all pools without deadlock.
+	const uint64_t block_size = MAX(_preferred_block_size(p_pool), uint64_t(units) * UNIT);
+	NS::SharedPtr<MTL::Heap> heap = _create_heap(p_pool, block_size);
+	if (!heap.get()) {
+		trim_idle(true);
+		// trim_idle(true) flushes recycled buffers in partially occupied blocks of p_pool;
+		// re-scan existing blocks first so we can satisfy the request without a new heap.
+		{
+			SpinLockGuard lock(pool.mutex);
+			if (_try_alloc_existing_block_locked(pool, p_pool, units, p_align, r_allocation, r_heap, r_offset)) {
+				return true;
+			}
+		}
+		heap = _create_heap(p_pool, block_size);
+	}
+	if (!heap.get()) {
+		return false;
+	}
+
+	const uint32_t block_units = (uint32_t)(block_size / UNIT);
+	uint32_t max_allocs = MAX(1u, MIN(MAX_ALLOCS_PER_BLOCK, block_units));
+	if (!_is_small_pool(p_pool)) {
+		// Large pools only receive allocations > SMALL_ALLOC_THRESHOLD (128 KiB),
+		// so an 8 MiB block fits at most 64 live allocations. Sizing OffsetAllocator
+		// to 255 nodes (256 slots = 8 KiB) instead of 16384 (544 KiB) avoids
+		// 464 KiB + 80 KiB metadata overhead per heap block while keeping >2x
+		// node headroom for split free-list entries.
+		const uint32_t max_large_live = uint32_t((block_size + SMALL_ALLOC_THRESHOLD - 1) / SMALL_ALLOC_THRESHOLD);
+		max_allocs = MIN(max_allocs, MAX(255u, max_large_live * 4u - 1u));
+	} else if (block_units >= 4096u) {
+		// 4095 + 1 = 4096 avoids the +1 element spill into an extra 16 KiB bucket.
+		max_allocs = MIN(max_allocs, 4095u);
+	}
+	Block new_block;
+	new_block.heap = heap;
+	new_block.metadata = memnew(OffsetAllocator::Allocator(block_units, max_allocs));
+	OffsetAllocator::Allocation alloc = new_block.metadata->allocate(units);
+	if (alloc.offset == OffsetAllocator::Allocation::NO_SPACE) {
+		memdelete(new_block.metadata);
+		ERR_FAIL_V(false);
+	}
+	new_block.live = 1;
+
+	bool reused_existing = false;
+	uint32_t block_index = UINT32_MAX;
+	{
+		SpinLockGuard lock(pool.mutex);
+		// Re-check existing blocks in case a concurrent thread added space while we
+		// were creating a heap outside pool.mutex, avoiding duplicate heap creation.
+		if (_try_alloc_existing_block_locked(pool, p_pool, units, p_align, r_allocation, r_heap, r_offset)) {
+			reused_existing = true;
+		} else {
+			// Reuse a reclaimed slot if one exists, else append. Block indices
+			// stored in live handles must stay stable, so blocks are never erased.
+			block_index = pool.blocks.size();
+			for (uint32_t i = 0; i < pool.blocks.size(); i++) {
+				if (pool.blocks[i].metadata == nullptr && pool.blocks[i].heap.get() == nullptr) {
+					block_index = i;
+					break;
+				}
+			}
+			if (block_index == pool.blocks.size()) {
+				pool.blocks.push_back(new_block);
+			} else {
+				pool.blocks[block_index] = new_block;
+			}
+#ifdef DEBUG_ENABLED
+			pool.stats.block_count++;
+			pool.stats.reserved_bytes += heap->size();
+			pool.stats.allocation_count++;
+			pool.stats.used_bytes += (uint64_t)units * UNIT;
+#endif
+			generation.fetch_add(1, std::memory_order_release);
+		}
+	}
+	if (reused_existing) {
+		// Destroy redundant metadata and let new_block.heap / heap release outside pool.mutex.
+		memdelete(new_block.metadata);
+		return true;
+	}
+
+	uint64_t raw_offset = (uint64_t)alloc.offset * UNIT;
+	r_offset = (raw_offset + p_align - 1) & ~(p_align - 1);
+	r_heap = heap.get();
+	r_allocation.kind = MetalAllocation::Kind::POOL;
+	r_allocation.pool = (uint8_t)p_pool;
+	r_allocation.block = block_index;
+	r_allocation.alloc = alloc;
+	return true;
+}
+
 bool MetalHeapAllocator::_dedicated_allocate(uint32_t p_pool, uint64_t p_size, MetalAllocation &r_allocation, MTL::Heap *&r_heap) {
 	NS::SharedPtr<MTL::Heap> heap = _create_heap(p_pool, p_size);
-	ERR_FAIL_NULL_V_MSG(heap.get(), false, "Unable to create dedicated placement heap.");
+	if (!heap.get()) {
+		trim_idle(true);
+		heap = _create_heap(p_pool, p_size);
+	}
+	if (!heap.get()) {
+		return false;
+	}
 
 	Pool &pool = pools[p_pool];
 	SpinLockGuard lock(pool.mutex);
@@ -540,19 +592,25 @@ MetalBuffer MetalHeapAllocator::new_buffer(NS::UInteger p_length, MTL::ResourceO
 		dedicated_threshold = MIN(dedicated_threshold, 512ull * 1024);
 	}
 	if (sa.size > dedicated_threshold) {
-		if (!_dedicated_allocate(pool_index, sa.size, result.allocation, heap)) {
-			return result;
+		if (_dedicated_allocate(pool_index, sa.size, result.allocation, heap)) {
+			result.buffer = NS::TransferPtr(heap->newBuffer(p_length, heap_options, 0));
 		}
-		result.buffer = NS::TransferPtr(heap->newBuffer(p_length, heap_options, 0));
 	} else {
 		uint64_t offset = 0;
-		if (!_pool_allocate(pool_index, sa.size, sa.align, result.allocation, heap, offset)) {
-			return result;
+		if (_pool_allocate(pool_index, sa.size, sa.align, result.allocation, heap, offset)) {
+			result.buffer = NS::TransferPtr(heap->newBuffer(p_length, heap_options, offset));
+		} else if (_dedicated_allocate(pool_index, sa.size, result.allocation, heap)) {
+			// Placement block (2-8 MiB) failed under VA/memory pressure; fall back to
+			// an exact-sized dedicated placement heap.
+			result.buffer = NS::TransferPtr(heap->newBuffer(p_length, heap_options, 0));
 		}
-		result.buffer = NS::TransferPtr(heap->newBuffer(p_length, heap_options, offset));
 	}
 	if (!result.buffer) {
 		_free_allocation(result.allocation);
+		// Do not fall back to untracked device->newBuffer(): in Metal 3 SyncMode::Barriers,
+		// uniform-set residency is declared exclusively via allocator->get_heaps() / useHeaps(),
+		// so a non-heap resource would trigger a GPU page fault. Callers handle empty MetalBuffer.
+		ERR_PRINT(vformat("MetalHeapAllocator: Unable to allocate heap-backed buffer of %llu bytes after reclaim & dedicated fallback.", (unsigned long long)p_length));
 	}
 	return result;
 }
@@ -600,19 +658,22 @@ MetalTexture MetalHeapAllocator::new_texture(const MTL::TextureDescriptor *p_des
 			: _pool_for_texture(p_desc, quote.native_requirement);
 	MTL::Heap *heap = nullptr;
 	if (quote.dedicated) {
-		if (!_dedicated_allocate(pool_index, quote.native_requirement, result.allocation, heap)) {
-			return result;
+		if (_dedicated_allocate(pool_index, quote.native_requirement, result.allocation, heap)) {
+			result.texture = NS::TransferPtr(heap->newTexture(p_desc, 0));
 		}
-		result.texture = NS::TransferPtr(heap->newTexture(p_desc, 0));
 	} else {
 		uint64_t offset = 0;
-		if (!_pool_allocate(pool_index, quote.native_requirement, quote.alignment, result.allocation, heap, offset)) {
-			return result;
+		if (_pool_allocate(pool_index, quote.native_requirement, quote.alignment, result.allocation, heap, offset)) {
+			result.texture = NS::TransferPtr(heap->newTexture(p_desc, offset));
+		} else if (_dedicated_allocate(pool_index, quote.native_requirement, result.allocation, heap)) {
+			result.texture = NS::TransferPtr(heap->newTexture(p_desc, 0));
 		}
-		result.texture = NS::TransferPtr(heap->newTexture(p_desc, offset));
 	}
 	if (!result.texture) {
 		_free_allocation(result.allocation);
+		// Do not fall back to untracked device->newTexture(): in Metal 3 SyncMode::Barriers,
+		// uniform-set residency is declared exclusively via allocator->get_heaps() / useHeaps().
+		ERR_PRINT(vformat("MetalHeapAllocator: Unable to allocate heap-backed texture (%llu bytes) after reclaim & dedicated fallback.", (unsigned long long)quote.native_requirement));
 	}
 	return result;
 }
@@ -761,7 +822,7 @@ uint64_t MetalHeapAllocator::get_heap_generation() const {
 	return generation.load(std::memory_order_acquire);
 }
 
-void MetalHeapAllocator::trim_idle() {
+void MetalHeapAllocator::trim_idle(bool p_force) {
 	const uint64_t epoch = idle_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
 	LocalVector<MetalBuffer> evicted_buffers;
 	LocalVector<NS::SharedPtr<MTL::Heap>> evicted_heaps;
@@ -779,8 +840,8 @@ void MetalHeapAllocator::trim_idle() {
 			continue;
 		}
 		const bool is_private = _is_private_pool(p);
-		const uint64_t recycle_idle_epochs = tight_4gb_ios ? 1 : (is_private ? PRIVATE_RECYCLE_IDLE_EPOCHS : RECYCLE_IDLE_EPOCHS);
-		const uint64_t empty_block_idle_epochs = tight_4gb_ios ? 2 : (is_private ? PRIVATE_EMPTY_BLOCK_IDLE_EPOCHS : EMPTY_BLOCK_IDLE_EPOCHS);
+		const uint64_t recycle_idle_epochs = p_force ? 0 : (tight_4gb_ios ? 1 : (is_private ? PRIVATE_RECYCLE_IDLE_EPOCHS : RECYCLE_IDLE_EPOCHS));
+		const uint64_t empty_block_idle_epochs = p_force ? 0 : (tight_4gb_ios ? 2 : (is_private ? PRIVATE_EMPTY_BLOCK_IDLE_EPOCHS : EMPTY_BLOCK_IDLE_EPOCHS));
 
 		if (!pool.recycled_buffers.is_empty()) {
 			uint32_t live_blocks = 0;
@@ -800,7 +861,7 @@ void MetalHeapAllocator::trim_idle() {
 			uint32_t write_idx = 0;
 			for (uint32_t i = 0; i < pool.recycled_buffers.size(); i++) {
 				RecycledBuffer &entry = pool.recycled_buffers[i];
-				if (epoch >= entry.recycle_epoch && (epoch - entry.recycle_epoch) >= recycle_idle_epochs) {
+				if (p_force || (epoch >= entry.recycle_epoch && (epoch - entry.recycle_epoch) >= recycle_idle_epochs)) {
 					if (entry.buffer.allocation.kind == MetalAllocation::Kind::POOL && entry.buffer.allocation.block < pool.blocks.size()) {
 						DEV_ASSERT(pool.blocks[entry.buffer.allocation.block].recycled_count > 0);
 						pool.blocks[entry.buffer.allocation.block].recycled_count--;
@@ -831,18 +892,18 @@ void MetalHeapAllocator::trim_idle() {
 				if (block.heap.get() == nullptr || block.live != 0) {
 					continue;
 				}
-				if (epoch < block.empty_epoch) {
+				if (!p_force && epoch < block.empty_epoch) {
 					continue;
 				}
-				const uint64_t idle_age = epoch - block.empty_epoch;
-				if (idle_age < empty_block_idle_epochs) {
+				const uint64_t idle_age = (epoch >= block.empty_epoch) ? (epoch - block.empty_epoch) : 0;
+				if (!p_force && idle_age < empty_block_idle_epochs) {
 					if (is_private && !block.purgeable_empty && idle_age >= PRIVATE_EMPTY_PURGE_IDLE_EPOCHS) {
 						block.heap->setPurgeableState(MTL::PurgeableStateEmpty);
 						block.purgeable_empty = true;
 					}
 					continue;
 				}
-				if (!is_small || (tight_4gb_ios && active_blocks > 1)) {
+				if (p_force || !is_small || (tight_4gb_ios && active_blocks > 1)) {
 #ifdef DEBUG_ENABLED
 					pool.stats.block_count--;
 					pool.stats.reserved_bytes -= block.heap->size();
@@ -875,6 +936,41 @@ void MetalHeapAllocator::trim_idle() {
 			old.buffer.reset();
 			_free_allocation(old.allocation);
 		}
+	}
+
+	// Under p_force (OOM / memory warning), freeing recycled buffers above may
+	// have just emptied additional blocks (including the cached sole empty block);
+	// do a second pass to release every newly emptied block immediately.
+	if (p_force && !evicted_buffers.is_empty()) {
+		LocalVector<NS::SharedPtr<MTL::Heap>> newly_emptied_heaps;
+		for (uint32_t p = 0; p < POOL_COUNT; p++) {
+			Pool &pool = pools[p];
+			SpinLockGuard lock(pool.mutex);
+			if (pool.empty_blocks == 0) {
+				continue;
+			}
+			for (Block &block : pool.blocks) {
+				if (block.heap.get() == nullptr || block.live != 0) {
+					continue;
+				}
+#ifdef DEBUG_ENABLED
+				pool.stats.block_count--;
+				pool.stats.reserved_bytes -= block.heap->size();
+#endif
+				memdelete(block.metadata);
+				block.metadata = nullptr;
+				newly_emptied_heaps.push_back(std::move(block.heap));
+				block.empty_epoch = 0;
+				block.purgeable_empty = false;
+				pool.empty_blocks--;
+				generation.fetch_add(1, std::memory_order_release);
+			}
+		}
+		if (!newly_emptied_heaps.is_empty()) {
+			NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+			newly_emptied_heaps.clear();
+		}
+		return;
 	}
 
 	// When a sole block held only recycled allocations and stale eviction just

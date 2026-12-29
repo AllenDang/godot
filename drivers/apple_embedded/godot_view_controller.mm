@@ -38,9 +38,11 @@
 #import "drivers/apple_embedded/key_mapping_apple_embedded.h"
 #import "drivers/apple_embedded/os_apple_embedded.h"
 #include "servers/camera/camera_server.h"
+#include "servers/rendering/rendering_device.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <GameController/GameController.h>
+#include <malloc/malloc.h>
 #import <objc/runtime.h>
 
 @interface GDTViewController () <GDTViewDelegate>
@@ -158,6 +160,10 @@
 - (void)didReceiveMemoryWarning {
 	[super didReceiveMemoryWarning];
 	print_verbose("Did receive memory warning!");
+	if (RenderingDevice *rd = RenderingDevice::get_singleton()) {
+		rd->request_memory_pressure_trim();
+	}
+	malloc_zone_pressure_relief(nullptr, 0);
 }
 
 - (void)viewDidLoad {

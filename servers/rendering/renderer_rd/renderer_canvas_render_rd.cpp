@@ -3329,11 +3329,17 @@ void RendererCanvasRenderRD::_add_to_batch(bool &r_batch_broken, Batch *&r_curre
 	DEV_ASSERT(r_current_batch->command_type == Item::Command::TYPE_RECT ||
 			r_current_batch->command_type == Item::Command::TYPE_NINEPATCH ||
 			r_current_batch->command_type == Item::Command::TYPE_PRIMITIVE);
+	if (unlikely(!state.instance_data)) {
+		WARN_PRINT_ONCE("RendererCanvasRenderRD: instance buffer map failed (OOM); skipping canvas batch instance.");
+		return;
+	}
 	r_current_batch->instance_count++;
 	memcpy(&state.instance_data[state.instance_data_index], &state.intermediary_instance_data, sizeof(InstanceData));
 	state.instance_data_index++;
 	if (state.instance_data_index >= state.max_instances_per_buffer) {
-		RD::get_singleton()->buffer_flush(r_current_batch->instance_buffer);
+		if (r_current_batch->instance_buffer.is_valid()) {
+			RD::get_singleton()->buffer_flush(r_current_batch->instance_buffer);
+		}
 		state.instance_data = nullptr;
 		_allocate_instance_buffer();
 		state.instance_data_index = 0;

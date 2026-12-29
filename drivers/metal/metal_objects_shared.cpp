@@ -54,6 +54,9 @@ NS::SharedPtr<MTL::Function> MDResourceFactory::new_func(NS::String *p_source, N
 			*p_error = err;
 		}
 	}
+	if (!mtlLib) {
+		return NS::SharedPtr<MTL::Function>();
+	}
 	return NS::TransferPtr(mtlLib->newFunction(p_name));
 }
 

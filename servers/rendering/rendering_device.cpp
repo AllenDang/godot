@@ -1316,16 +1316,16 @@ bool _is_tight_4gb_ios() {
 } // namespace
 #endif
 
-void RenderingDevice::_trim_idle_staging_buffers() {
+void RenderingDevice::_trim_idle_staging_buffers(bool p_force) {
 	if (!driver || frames.is_empty() || native_disposal_active || frame_wait_draining || frames_drawn == 0) {
 		return;
 	}
 	constexpr uint64_t STAGING_IDLE_FRAMES = 4;
 #if defined(IOS_ENABLED)
-	const uint64_t staging_idle_frames = _is_tight_4gb_ios() ? uint64_t(2) : STAGING_IDLE_FRAMES;
+	const uint64_t staging_idle_frames = p_force ? uint64_t(0) : (_is_tight_4gb_ios() ? uint64_t(2) : STAGING_IDLE_FRAMES);
 	constexpr uint64_t STAGING_FLOOR_BYTES = 2u * 1024u * 1024u;
 #else
-	constexpr uint64_t staging_idle_frames = STAGING_IDLE_FRAMES;
+	const uint64_t staging_idle_frames = p_force ? uint64_t(0) : STAGING_IDLE_FRAMES;
 	constexpr uint64_t STAGING_FLOOR_BYTES = 8u * 1024u * 1024u;
 #endif
 	constexpr uint32_t TRANSFER_WORKER_TRIM_BYTES = 4u * 1024u * 1024u;
@@ -1336,7 +1336,7 @@ void RenderingDevice::_trim_idle_staging_buffers() {
 			return;
 		}
 		const int max_floor_by_bytes = int(MAX<uint64_t>(1u, STAGING_FLOOR_BYTES / p_staging.block_size));
-		const int keep_blocks = MAX(1, MIN(int(MAX<uint32_t>(2u, frames.size())), max_floor_by_bytes));
+		const int keep_blocks = p_force ? 1 : MAX(1, MIN(int(MAX<uint32_t>(2u, frames.size())), max_floor_by_bytes));
 		if (p_staging.blocks.size() <= keep_blocks) {
 			return;
 		}
@@ -1398,7 +1398,7 @@ void RenderingDevice::_trim_idle_staging_buffers() {
 					!worker->height_observer_pending && !worker->production_observer_pending &&
 					!worker->poisoned && worker->staging_buffer_size_in_use == 0 &&
 					worker->staging_buffer.id != 0 && worker->staging_buffer_size_allocated > TRANSFER_WORKER_TRIM_BYTES) {
-				if (worker->idle_frames < uint32_t(STAGING_IDLE_FRAMES)) {
+				if (!p_force && worker->idle_frames < uint32_t(STAGING_IDLE_FRAMES)) {
 					++worker->idle_frames;
 				} else {
 					driver->buffer_free(worker->staging_buffer);
@@ -1709,6 +1709,7 @@ Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_
 
 	if (p_buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
 		uint8_t *dst_data = driver->buffer_persistent_map_advance(p_buffer->driver_id, frames_drawn);
+		ERR_FAIL_NULL_V_MSG(dst_data, ERR_CANT_CREATE, "Failed to map dynamic persistent buffer for update.");
 
 		memcpy(dst_data + p_offset, p_data, p_size);
 		direct_copy_count++;
@@ -18584,7 +18585,11 @@ Error RenderingDevice::_begin_frame(bool p_presented, bool p_nonblocking) {
 		download_staging_buffers.used = false;
 	}
 
-	_trim_idle_staging_buffers();
+	const bool force_trim = memory_pressure_trim_pending.exchange(false, std::memory_order_acq_rel);
+	_trim_idle_staging_buffers(force_trim);
+	if (unlikely(force_trim) && driver) {
+		driver->trim_memory_pressure();
+	}
 
 	if (frames[frame].timestamp_count) {
 		driver->timestamp_query_pool_get_results(frames[frame].timestamp_pool, frames[frame].timestamp_count, frames[frame].timestamp_result_values.ptr());

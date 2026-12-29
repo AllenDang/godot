@@ -39,6 +39,18 @@
 
 #include <atomic>
 
+/// SSOT check for tight-RAM iOS devices (4 GB and 6 GB iPhones with
+/// recommendedMaxWorkingSetSize <= 4.5 GiB, e.g. iPhone 13 / 13 Pro), while
+/// keeping 8 GB+ iPhone 15/16 Pro & iPad Pro in full-capacity mode.
+_FORCE_INLINE_ bool metal_is_tight_ios_device(MTL::Device *p_device) {
+#if defined(IOS_ENABLED)
+	return p_device != nullptr && p_device->recommendedMaxWorkingSetSize() <= (4608ull << 20);
+#else
+	(void)p_device;
+	return false;
+#endif
+}
+
 /// Opaque allocation handle. POOL entries reference a pool block plus the
 /// OffsetAllocator range (in 256-byte units); DEDICATED entries own a
 /// single-resource placement heap. INVALID means there is nothing to return
@@ -126,7 +138,9 @@ public:
 
 	/// Advances the idle-eviction epoch (e.g. at command-buffer frame boundaries)
 	/// and reclaims stale recycled buffers and idle empty placement heaps.
-	virtual void trim_idle() {}
+	/// When p_force is true (OOM recovery or OS memory warning), evicts all
+	/// recycled buffers and releases all empty blocks immediately.
+	virtual void trim_idle(bool p_force = false) { (void)p_force; }
 
 #ifdef DEBUG_ENABLED
 	virtual void get_stats(MetalAllocatorStats &r_stats) = 0;
@@ -260,6 +274,8 @@ private:
 	static uint32_t _pool_for_options(MTL::ResourceOptions p_options);
 	static uint32_t _pool_for_texture(const MTL::TextureDescriptor *p_desc, uint64_t p_size);
 	NS::SharedPtr<MTL::Heap> _create_heap(uint32_t p_pool, uint64_t p_size);
+	/// Attempts to allocate p_units from an existing block in p_pool_ref (caller must hold p_pool_ref.mutex).
+	bool _try_alloc_existing_block_locked(Pool &p_pool_ref, uint32_t p_pool, uint32_t p_units, uint64_t p_align, MetalAllocation &r_allocation, MTL::Heap *&r_heap, uint64_t &r_offset);
 	/// Allocates p_size bytes aligned to p_align from pool p_pool.
 	/// On success fills r_allocation (Kind::POOL), r_heap and r_offset.
 	bool _pool_allocate(uint32_t p_pool, uint64_t p_size, uint64_t p_align, MetalAllocation &r_allocation, MTL::Heap *&r_heap, uint64_t &r_offset);
@@ -283,7 +299,7 @@ public:
 	void free_aliasing_heap(MTL::Heap *p_heap) override;
 	uint64_t get_heaps(LocalVector<MTL::Heap *> &r_heaps) override;
 	uint64_t get_heap_generation() const override;
-	void trim_idle() override;
+	void trim_idle(bool p_force = false) override;
 	uint64_t get_buffer_recycle_hits() const { return buffer_recycle_hits.load(std::memory_order_relaxed); }
 	static uint64_t get_total_buffer_recycle_hits() { return total_buffer_recycle_hits.load(std::memory_order_relaxed); }
 #ifdef DEBUG_ENABLED

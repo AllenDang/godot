@@ -1442,7 +1442,13 @@ void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArra
 void RenderAngeUnified::_render_shadow_process() {
 	RD *rd = RD::get_singleton();
 	if (scene_state.instance_buffer[RENDER_LIST_SECONDARY].get_size(0u) > 0u) {
-		rd->buffer_flush(scene_state.instance_buffer[RENDER_LIST_SECONDARY]._get(0u));
+		RID inst_buf = scene_state.instance_buffer[RENDER_LIST_SECONDARY]._get_if_ready(0u);
+		if (inst_buf.is_valid()) {
+			rd->buffer_flush(inst_buf);
+		} else {
+			scene_state.shadow_passes.clear();
+			return;
+		}
 	}
 	if (scene_state.shadow_passes.is_empty()) {
 		return;

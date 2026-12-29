@@ -599,6 +599,7 @@ public:
 		last_uniform_set_create_error = OK;
 		return err;
 	}
+	void trim_memory_pressure() override;
 	Error qualification_prepare_segment(QueueCallReport &r_report, bool p_nonblocking = true) override;
 	bool native_call_observation_supported() const override { return true; }
 	FencePollResult native_call_poll(uint64_t p_native_serial) override;

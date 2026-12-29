@@ -36,6 +36,7 @@ TEST_FORCE_LINK(test_particle_p0_fixes)
 
 #include "core/extension/gdextension_library_exit_guard.h"
 #include "core/extension/gdextension_production_request.h"
+#include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
@@ -443,6 +444,57 @@ public:
 
 		rd.native_finalization_returned = true;
 	}
+
+	static void run_multi_uma_buffer_oom_guard_test() {
+		RenderingDevice *prev_rd = RenderingDevice::get_singleton();
+		REQUIRE(prev_rd == nullptr);
+		RenderingDevice rd;
+		// Force storage_buffer_create() / uniform_buffer_create() to fail with null RID
+		// cleanly on this headless RenderingDevice (no GPU driver) to simulate OOM in push().
+		rd.qualification_frame_advance_pending = true;
+
+		MultiUmaBuffer<2u, 4u> buf("test_oom_guard");
+		buf.set_storage_size(0u, 256u);
+		buf.set_uniform_size(1u, 128u);
+		// Without prepare_for_upload() / after failed push(), buffers is empty and curr_idx == UINT32_MAX.
+		CHECK(buf._get(0u).is_null());
+		CHECK(buf._get(1u).is_null());
+		CHECK(buf._get_if_ready(0u).is_null());
+		CHECK(buf._get_if_ready(1u).is_null());
+
+		// Repeated failed prepare_for_map() calls in the same frame must clamp curr_idx to slot_count (0)
+		// rather than drifting to 1, 2, ... past any subsequently pushed buffer slot.
+		ERR_PRINT_OFF;
+		CHECK(buf.prepare_for_map(false));
+		CHECK(buf.get_curr_idx() == 0u);
+		CHECK(buf._get(0u).is_null());
+		CHECK(buf.prepare_for_map(false));
+		CHECK(buf.get_curr_idx() == 0u);
+		CHECK(buf._get(0u).is_null());
+		CHECK_FALSE(buf.prepare_for_map(true));
+		CHECK(buf.get_curr_idx() == 0u);
+		CHECK(buf.map_raw_for_upload(0u) == nullptr);
+		CHECK(buf.get_for_upload(1u).is_null());
+		uint8_t dummy[16] = {};
+		CHECK(buf.prepare_for_map(false));
+		buf.upload(0u, dummy, sizeof(dummy));
+		ERR_PRINT_ON;
+
+		rd.native_finalization_returned = true;
+	}
+
+	static void run_memory_pressure_trim_flag_test() {
+		RenderingDevice *prev_rd = RenderingDevice::get_singleton();
+		REQUIRE(prev_rd == nullptr);
+		RenderingDevice rd;
+		CHECK_FALSE(rd.memory_pressure_trim_pending.load(std::memory_order_relaxed));
+		rd.request_memory_pressure_trim();
+		CHECK(rd.memory_pressure_trim_pending.load(std::memory_order_relaxed));
+		// Calling repeatedly from any thread must be idempotent and non-blocking.
+		rd.request_memory_pressure_trim();
+		CHECK(rd.memory_pressure_trim_pending.load(std::memory_order_relaxed));
+		rd.native_finalization_returned = true;
+	}
 };
 
 namespace TestParticleP0Fixes {
@@ -465,6 +517,14 @@ TEST_CASE("[ExternalOutputOwner] view_acquire rejects slot before guard_resource
 
 TEST_CASE("[ProductionOutput] Registry::Lock non-reentrant and INDEXED_144 skips _ensure_recording_ready") {
 	TestParticleP0DeviceAccess::run_indexed144_no_reentrant_ensure_recording_ready_test();
+}
+
+TEST_CASE("[MultiUmaBuffer] OOM / empty buffer guards return null safely without crashing") {
+	TestParticleP0DeviceAccess::run_multi_uma_buffer_oom_guard_test();
+}
+
+TEST_CASE("[RenderingDevice] request_memory_pressure_trim sets atomic flag safely") {
+	TestParticleP0DeviceAccess::run_memory_pressure_trim_flag_test();
 }
 
 } // namespace TestParticleP0Fixes

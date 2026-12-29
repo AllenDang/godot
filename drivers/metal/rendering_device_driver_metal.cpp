@@ -9052,14 +9052,23 @@ Error RenderingDeviceDriverMetal::_copy_queue_initialize() {
 	DEV_ASSERT(!copy_queue);
 
 	copy_queue = NS::TransferPtr(device->newCommandQueue());
-	copy_queue.get()->setLabel(MTLSTR("Copy Command Queue"));
 	ERR_FAIL_COND_V(!copy_queue, ERR_CANT_CREATE);
+	copy_queue.get()->setLabel(MTLSTR("Copy Command Queue"));
 
 	// Reserve 1 MiB for copy commands. If the buffer fills, it will be flushed automatically.
 	copy_queue_buffer = allocator->new_buffer(1024 * 1024, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked);
+	ERR_FAIL_COND_V(!copy_queue_buffer.buffer, ERR_CANT_CREATE);
 	copy_queue_buffer.buffer.get()->setLabel(MTLSTR("Copy Command Scratch Buffer"));
 
 	return OK;
+}
+
+void RenderingDeviceDriverMetal::trim_memory_pressure() {
+	(void)_sweep_warm_lazy_libraries(0, true);
+	_trim_arg_buffer_arena_idle();
+	if (allocator != nullptr) {
+		allocator->trim_idle(true);
+	}
 }
 
 uint64_t RenderingDeviceDriverMetal::get_total_memory_used() {
@@ -9298,9 +9307,8 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 	DEV_ASSERT(p_context_driver != nullptr);
 #if defined(IOS_ENABLED)
 	MTL::Device *ctx_device = p_context_driver ? p_context_driver->get_metal_device() : nullptr;
-	// Cover both 4 GB and 6 GB iPhones (<= 4.5 GiB recommendedMaxWorkingSetSize,
-	// e.g. iPhone 13 Pro) while keeping 8 GB+ iPhone 15/16 Pro & iPad Pro in PERSIST mode.
-	tight_4gb_ios = (ctx_device != nullptr && ctx_device->recommendedMaxWorkingSetSize() <= (4608ull << 20));
+	// SSOT tight-RAM iOS check shared with MetalHeapAllocator (<= 4.5 GiB).
+	tight_4gb_ios = metal_is_tight_ios_device(ctx_device);
 	if (tight_4gb_ios) {
 		archive_max_bytes = ARCHIVE_MAX_BYTES_4GB_IOS;
 		compute_archive_max_disk_bytes = ARCHIVE_MAX_BYTES_4GB_IOS;
