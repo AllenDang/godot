@@ -78,6 +78,7 @@ String RenderSceneBuffersRD::get_flora_air_shader_source() {
 
 void RenderSceneBuffersRD::_bind_methods() {
 	ClassDB::bind_static_method("RenderSceneBuffersRD", D_METHOD("get_flora_air_shader_source"), &RenderSceneBuffersRD::get_flora_air_shader_source);
+	ClassDB::bind_method(D_METHOD("set_flora_prepare_callback", "callback"), &RenderSceneBuffersRD::set_flora_prepare_callback);
 	ClassDB::bind_method(D_METHOD("set_flora_air_callback", "callback"), &RenderSceneBuffersRD::set_flora_air_callback);
 	ClassDB::bind_method(D_METHOD("set_atmosphere_terrain", "texture", "rect", "heights"), &RenderSceneBuffersRD::set_atmosphere_terrain);
 	ClassDB::bind_method(D_METHOD("composite_mobile_ao", "ao", "guide", "algorithm", "view", "radius", "intensity", "max_distance"), &RenderSceneBuffersRD::composite_mobile_ao);
@@ -1050,6 +1051,7 @@ void RenderSceneBuffersRD::set_flora_tile_vis_active(bool p_active, bool p_deskt
 
 void RenderSceneBuffersRD::set_flora_pass_callbacks(const Callable &p_shadow_cb, const Callable &p_subpass_vis_cb, const Callable &p_subpass_resolve_cb) {
 	flora_shadow_cb = p_shadow_cb;
+	flora_prepare_cb = Callable();
 	flora_subpass_vis_cb = p_subpass_vis_cb;
 	flora_subpass_resolve_cb = p_subpass_resolve_cb;
 	flora_coverage_resolve_cb = Callable();

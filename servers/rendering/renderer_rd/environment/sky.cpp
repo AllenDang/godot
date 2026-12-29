@@ -90,7 +90,47 @@ bool managed_sky_test_failure(const char *p_point) {
 ////////////////////////////////////////////////////////////////////////////////
 // SKY SHADER
 
+void SkyRD::SkyShaderData::compile_sky_pipeline(SkyPipelineJob p_job) {
+	p_job.cache->get_render_pipeline(RD::INVALID_ID, p_job.format, false, p_job.subpass, p_job.features);
+}
+
+bool SkyRD::SkyShaderData::prepare_pipeline(SkyVersion p_version, RD::FramebufferFormatID p_format, uint32_t p_subpass, uint32_t p_features, bool p_wait) {
+	PipelineCacheRD *cache = &pipelines[p_version];
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	for (SkyPipelineJob &job : pipeline_jobs) {
+		if (job.cache != cache || job.format != p_format || job.subpass != p_subpass || job.features != p_features) {
+			continue;
+		}
+		if (job.task != WorkerThreadPool::INVALID_TASK_ID) {
+			if (!p_wait && !pool->is_task_completed(job.task)) {
+				return false;
+			}
+			pool->wait_for_task_completion(job.task);
+			job.task = WorkerThreadPool::INVALID_TASK_ID;
+		}
+		return true;
+	}
+	if (p_wait) {
+		// Other renderers may draw without a prepare step. Use the normal cache lookup.
+		return true;
+	}
+	SkyPipelineJob job = { cache, p_format, p_subpass, p_features };
+	job.task = pool->add_template_task(this, &SkyShaderData::compile_sky_pipeline, job, true, "SkyPipeline");
+	pipeline_jobs.push_back(job);
+	return false;
+}
+
+void SkyRD::SkyShaderData::finish_pipelines() {
+	for (const SkyPipelineJob &job : pipeline_jobs) {
+		if (job.task != WorkerThreadPool::INVALID_TASK_ID) {
+			WorkerThreadPool::get_singleton()->wait_for_task_completion(job.task);
+		}
+	}
+	pipeline_jobs.clear();
+}
+
 void SkyRD::SkyShaderData::set_code(const String &p_code) {
+	finish_pipelines();
 	//compile
 
 	code = p_code;
@@ -221,6 +261,7 @@ Pair<ShaderRD *, RID> SkyRD::SkyShaderData::get_native_shader_and_version() cons
 }
 
 SkyRD::SkyShaderData::~SkyShaderData() {
+	finish_pipelines();
 	RendererSceneRenderRD *scene_singleton = static_cast<RendererSceneRenderRD *>(RendererSceneRenderRD::singleton);
 	ERR_FAIL_NULL(scene_singleton);
 	//pipeline variants will clear themselves if shader is gone
@@ -1709,6 +1750,19 @@ void SkyRD::update_res_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p
 	RD::get_singleton()->draw_command_end_label(); // Setup Sky resolution buffers
 }
 
+void SkyRD::prepare_background_pipeline(RID p_env, RD::FramebufferFormatID p_format, uint32_t p_subpass) {
+	if (p_env.is_null() || p_format == RD::INVALID_FORMAT_ID) {
+		return;
+	}
+	RSE::EnvironmentBG background = RendererSceneRenderRD::get_singleton()->environment_get_background(p_env);
+	SkyMaterialData *material_data = (background == RSE::ENV_BG_CLEAR_COLOR || background == RSE::ENV_BG_COLOR) ? _get_flat_color_sky_material_data(p_env) : _get_sky_material_data(p_env);
+	if (!material_data || !material_data->shader_data || !material_data->shader_data->valid) {
+		return;
+	}
+	const SkyVersion version = sky_scene_state.view_count > 1 ? SKY_VERSION_BACKGROUND_MULTIVIEW : SKY_VERSION_BACKGROUND;
+	material_data->shader_data->prepare_pipeline(version, p_format, p_subpass, sky_scene_state.water_features(true));
+}
+
 void SkyRD::draw_sky(RD::DrawListID p_draw_list, Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, RID p_fb, double p_time, float p_luminance_multiplier, float p_brightness_multiplier, const Color *p_flat_background) {
 	ERR_FAIL_COND(p_render_buffers.is_null());
 	ERR_FAIL_COND(p_env.is_null());
@@ -1722,6 +1776,10 @@ void SkyRD::draw_sky(RD::DrawListID p_draw_list, Ref<RenderSceneBuffersRD> p_ren
 	SkyShaderData *shader_data = material_data->shader_data;
 	ERR_FAIL_NULL(shader_data);
 
+	if (!shader_data->pipeline_jobs.is_empty()) {
+		const SkyVersion version = sky_scene_state.view_count > 1 ? SKY_VERSION_BACKGROUND_MULTIVIEW : SKY_VERSION_BACKGROUND;
+		shader_data->prepare_pipeline(version, RD::get_singleton()->framebuffer_get_format(p_fb), RD::get_singleton()->draw_list_get_current_pass(), sky_scene_state.water_features(true), true);
+	}
 	material_data->set_as_used();
 
 	Basis sky_transform = RendererSceneRenderRD::get_singleton()->environment_get_sky_orientation(p_env);
@@ -2241,10 +2299,14 @@ bool SkyRD::_capture_step(Sky *sky) {
 		correction.set_depth_correction(false);
 		projection = correction * projection;
 		RID fb = work->reflection.layers[0].mipmaps[mip].framebuffer;
-		// Resolve the exact capture variant before opening or counting its draw.
-		// Sky pipelines compile synchronously; an invalid pipeline is a failed
-		// capture, never a successfully captured black radiance map.
-		RID pipeline = shader->pipelines[version].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(fb), false, 0);
+		// A capture already spans frames. Keep the last published sky (or the
+		// environment fallback) while its exact octmap PSO is being created.
+		// Do not advance the phase or count a draw until the result is valid.
+		const RD::FramebufferFormatID format = RD::get_singleton()->framebuffer_get_format(fb);
+		if (!shader->prepare_pipeline(version, format)) {
+			return true;
+		}
+		RID pipeline = shader->pipelines[version].get_render_pipeline(RD::INVALID_ID, format, false, 0);
 		if (pipeline.is_null() || !RD::get_singleton()->render_pipeline_is_valid(pipeline)) {
 			sky->capture_error = "capture_pipeline_creation_failed";
 			return false;

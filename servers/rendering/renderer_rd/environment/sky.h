@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/object/worker_thread_pool.h"
 #include "core/templates/rid_owner.h"
 #include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
@@ -115,6 +116,19 @@ private:
 		RID version;
 
 		PipelineCacheRD pipelines[SKY_VERSION_MAX];
+		// The shader owns these task handles. Workers only receive a copy of
+		// the layout and a pointer to the corresponding fixed-size cache.
+		struct SkyPipelineJob {
+			PipelineCacheRD *cache = nullptr;
+			RD::FramebufferFormatID format = RD::INVALID_FORMAT_ID;
+			uint32_t subpass = 0;
+			uint32_t features = 0;
+			WorkerThreadPool::TaskID task = WorkerThreadPool::INVALID_TASK_ID;
+		};
+		LocalVector<SkyPipelineJob> pipeline_jobs;
+		void compile_sky_pipeline(SkyPipelineJob p_job);
+		bool prepare_pipeline(SkyVersion p_version, RD::FramebufferFormatID p_format, uint32_t p_subpass = 0, uint32_t p_features = 0, bool p_wait = false);
+		void finish_pipelines();
 		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
 
 		Vector<uint32_t> ubo_offsets;
@@ -410,6 +424,7 @@ public:
 	void setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size, bool p_screen_clouds = false);
 	void update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, const Vector3 &p_global_pos, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
 	void update_res_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
+	void prepare_background_pipeline(RID p_env, RD::FramebufferFormatID p_format, uint32_t p_subpass);
 	void draw_sky(RD::DrawListID p_draw_list, Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, RID p_fb, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0, const Color *p_flat_background = nullptr);
 	void warm_fog_only_pipeline(RD::FramebufferFormatID p_fb_format, uint32_t p_subpass, bool p_is_multiview = false);
 

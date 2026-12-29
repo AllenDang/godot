@@ -245,7 +245,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::set_normal_export(bool p_ne
 	clear_cached_handles();
 }
 
-RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_output, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity, bool p_water_input, uint32_t p_fog_subpass_mode, uint32_t *r_forward_subpass) {
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_output, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity, bool p_water_input, uint32_t p_fog_subpass_mode, uint32_t *r_forward_subpass, uint32_t *r_tile_subpass) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_allocated(render_buffers->get_base_data_format());
 
@@ -304,6 +304,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	if (ce.fb.is_valid() && ce.output == p_output && ce.color_tex == color_tex && ce.depth_tex == depth_tex &&
 			ce.gbuf0_rid == gbuf0 && ce.vis_tex == vis_tex && ce.vel_tex == vel_tex && ce.lit_color_rid == active_lit_tex &&
 			ce.views == views && RD::get_singleton()->framebuffer_is_valid(ce.fb)) {
+		if (r_tile_subpass) {
+			*r_tile_subpass = ce.tile_subpass;
+		}
 		if (r_forward_subpass) {
 			*r_forward_subpass = ce.forward_subpass;
 		}
@@ -420,7 +423,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		}
 	}
 
+	uint32_t tile_subpass = 0;
 	if (!coverage_resolve) {
+		tile_subpass = uint32_t(passes.size());
 		passes.push_back(pass1);
 		if (has_fog_subpass) {
 			passes.push_back(pass_fog);
@@ -478,6 +483,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 			}
 			passes.push_back(pass3);
 			if (coverage_resolve) {
+				tile_subpass = uint32_t(passes.size());
 				passes.push_back(pass1);
 				if (has_fog_subpass) {
 					passes.push_back(pass_fog);
@@ -523,7 +529,10 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		passes.push_back(output);
 	}
 	RID fb = FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, views);
-	ce = { fb, color_tex, depth_tex, gbuf0, vis_tex, vel_tex, active_lit_tex, p_output, views, forward_subpass };
+	ce = { fb, color_tex, depth_tex, gbuf0, vis_tex, vel_tex, active_lit_tex, p_output, views, forward_subpass, tile_subpass };
+	if (r_tile_subpass) {
+		*r_tile_subpass = tile_subpass;
+	}
 	if (r_forward_subpass) {
 		*r_forward_subpass = forward_subpass;
 	}
@@ -748,13 +757,20 @@ RID RenderAngeUnified::_get_tile_lighting_shader(uint32_t p_variant) {
 	return tile_lighting_shader.version_get_shader(tile_lighting_version, int(p_variant));
 }
 
-RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key, RID p_shader_rid) {
-	if (RID *existing = tile_lighting_pipelines.getptr(p_key)) {
-		return *existing;
+void RenderAngeUnified::_request_tile_lighting_pipeline(const TilePipelineKey &p_key, bool p_priority) {
+	if (tile_lighting_pipelines.has(p_key)) {
+		return;
 	}
+	const RID shader = _get_tile_lighting_shader(p_key.variant);
+	ERR_FAIL_COND(shader.is_null());
+	const TilePipelineJob job = { p_key, shader, tile_lighting_pipelines.size() + 1u };
+	tile_lighting_pipelines.insert(p_key, job);
+	tile_pipeline_tasks.compile_pipeline(job, job.id, RSE::PIPELINE_SOURCE_SPECIALIZATION, p_priority);
+}
 
-	RID shader_rid = p_shader_rid.is_valid() ? p_shader_rid : _get_tile_lighting_shader(p_key.variant);
-	ERR_FAIL_COND_V(shader_rid.is_null(), RID());
+void RenderAngeUnified::_compile_tile_pipeline(TilePipelineJob p_job) {
+	const TilePipelineKey &p_key = p_job.key;
+	const RID shader_rid = p_job.shader;
 
 	const bool is_fog_compose = p_key.variant == TILE_SHADER_FOG_COMPOSE || p_key.variant == TILE_SHADER_FOG_WATER_COMPOSE;
 	const bool is_fog_dual = p_key.variant == TILE_SHADER_FOG;
@@ -850,9 +866,7 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key,
 			0,
 			p_key.subpass,
 			specs);
-	ERR_FAIL_COND_V(pipe.is_null(), RID());
-	tile_lighting_pipelines.insert(p_key, pipe);
-	return pipe;
+	tile_pipeline_tasks.add_compiled_pipeline(p_job.id, pipe);
 }
 
 void RenderAngeUnified::_populate_base_uniforms(LocalVector<RD::Uniform> &r_uniforms, bool p_native_sources) {

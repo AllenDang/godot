@@ -4163,6 +4163,16 @@
 				Sets the [param radiance_size] of the sky specified by the [param sky] RID (in pixels). Equivalent to [member Sky.radiance_size].
 			</description>
 		</method>
+		<method name="spatial_prewarm_step" qualifiers="static">
+			<return type="Dictionary" />
+			<param index="0" name="requests" type="Array" />
+			<param index="1" name="poll_state" type="Dictionary" />
+			<description>
+				Submits or polls a batch of spatial shader and pipeline requests on the main thread without drawing a frame. Each entry in [param requests] is a [Dictionary] with a [code]material[/code] or [code]shader[/code] [RID]. To prepare a mesh surface, supply the [code]mesh[/code] and [code]viewport[/code] RIDs and the integer [code]surface[/code] index.
+				Start with an empty, writable [param poll_state]. Pass the same dictionary and unchanged requests on subsequent calls until the returned [code]pending[/code] count reaches zero. Use a separate dictionary for each batch.
+				The result reports [code]total[/code], [code]ready[/code], [code]pending[/code], [code]failed[/code], [code]shader_ready[/code], and [code]pipeline_ready[/code] counts. A request can finish with only its shader ready if the renderer needs more information from a draw to select the pipeline.
+			</description>
+		</method>
 		<method name="spot_light_create">
 			<return type="RID" />
 			<description>

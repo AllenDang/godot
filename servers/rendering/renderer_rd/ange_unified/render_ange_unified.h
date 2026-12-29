@@ -248,7 +248,15 @@ private:
 			return hash_fmix32(h);
 		}
 	};
-	HashMap<TilePipelineKey, RID, TilePipelineKey> tile_lighting_pipelines;
+	// Render-thread interning preserves full key equality even if the 32-bit hashes collide.
+	struct TilePipelineJob {
+		TilePipelineKey key;
+		RID shader;
+		uint32_t id = 0;
+		uint32_t hash() const { return id; }
+	};
+	HashMap<TilePipelineKey, TilePipelineJob, TilePipelineKey> tile_lighting_pipelines;
+	PipelineHashMapRD<TilePipelineJob, RenderAngeUnified, void (RenderAngeUnified::*)(TilePipelineJob)> tile_pipeline_tasks;
 
 	KullaContyLut kulla_conty_lut;
 	RID water_absorption_lut;
@@ -326,10 +334,32 @@ private:
 	bool disable_ubershaders = false;
 	bool use_dual_src_tile_fog = false;
 
+	// View-owned observations only. Never retain materials, geometry, or a
+	// pipeline RID across calls: shader edits clear the owning pipeline cache.
+	struct SpatialPassLayout {
+		RD::FramebufferFormatID format = RD::INVALID_FORMAT_ID;
+		uint32_t subpass = 0;
+		bool reactive = false;
+	};
+	struct SpatialView {
+		RID scenario;
+		SpatialPassLayout gbuffer;
+		SpatialPassLayout forward;
+		SpatialPassLayout alpha;
+		SceneShaderAngeUnified::ShaderSpecialization specialization = {};
+		uint32_t features = 0;
+		bool reverse_cull = false;
+		bool defer_fog = false;
+	};
+
+	void _set_spatial_fog_specialization(SceneShaderAngeUnified::ShaderSpecialization &r_spec, RID p_environment) const;
+	Error _spatial_prewarm_request(const Dictionary &p_request, bool &r_shader_ready, bool &r_pipeline_ready, bool &r_observed_layout);
+
 	class RenderBufferDataAngeUnified : public RenderBufferCustomDataRD {
 		GDCLASS(RenderBufferDataAngeUnified, RenderBufferCustomDataRD);
 
 	public:
+		SpatialView spatial_view;
 		RenderSceneBuffersRD *render_buffers = nullptr;
 		Size2i allocated_size;
 		RD::DataFormat allocated_color_format = RD::DATA_FORMAT_MAX;
@@ -385,6 +415,7 @@ private:
 			RID output;
 			uint32_t views = 0;
 			uint32_t forward_subpass = 2;
+			uint32_t tile_subpass = 1;
 		};
 		MainFBCacheEntry cached_main_fb[512];
 
@@ -397,6 +428,7 @@ private:
 		GBufferInputUsetEntry cached_gbuf_input_uset[2][6];
 
 		void clear_cached_handles() {
+			spatial_view = {};
 			for (int i = 0; i < 512; i++) {
 				cached_main_fb[i] = MainFBCacheEntry();
 			}
@@ -415,7 +447,7 @@ private:
 		RID compact_normal;
 		bool gbuf0_wide = false;
 		void set_normal_export(bool p_needed, bool p_wide_roughness = true);
-		RID get_main_multipass_fb(RID p_output, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false, bool p_water_input = false, uint32_t p_fog_subpass_mode = 0u, uint32_t *r_forward_subpass = nullptr);
+		RID get_main_multipass_fb(RID p_output, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false, bool p_water_input = false, uint32_t p_fog_subpass_mode = 0u, uint32_t *r_forward_subpass = nullptr, uint32_t *r_tile_subpass = nullptr);
 		RID get_single_forward_fb(bool p_resolve_depth = false);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd, uint32_t p_pass_slot = 0u);
 		RID get_fog_compose_input_uniform_set(RID p_tile_shader_rd, RID p_scene_color_in);
@@ -631,7 +663,8 @@ private:
 	void _ensure_3d_resources();
 	void _ensure_tile_lighting_shader();
 	RID _get_tile_lighting_shader(uint32_t p_variant);
-	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key, RID p_shader_rid);
+	void _request_tile_lighting_pipeline(const TilePipelineKey &p_key, bool p_priority);
+	void _compile_tile_pipeline(TilePipelineJob p_job);
 	RID _get_tile_base_uniform_set(uint32_t p_variant, RID p_tile_shader_rd);
 
 	Error _plan_native_material_recipe(RID p_material, RID p_mesh, uint32_t p_surface, RD::FramebufferFormatID p_actual_format, RendererRD::NativeMaterialRecipeRoster &r_plan, uint32_t p_limit = 256, uint32_t p_allowed_rejections = 0);
@@ -1096,7 +1129,8 @@ private:
 	static_assert(std::is_trivially_destructible_v<RenderElementInfo>);
 	static_assert(std::is_trivially_constructible_v<RenderElementInfo>);
 
-	template <PassMode p_pass_mode>
+	void _queue_gbuffer_pipelines(RenderListParameters *p_params);
+	template <PassMode p_pass_mode, bool p_prepare = false>
 	_FORCE_INLINE_ void _render_list_template(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element);
 	void _render_list(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element);
 	void _render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_clear_colors = RD::DRAW_DEFAULT_ALL, const Vector<Color> &p_clear_color_values = Vector<Color>(), float p_clear_depth_value = 0.0f, uint32_t p_clear_stencil_value = 0, const Rect2 &p_region = Rect2(), const RenderDataRD *p_color_render_data = nullptr);
@@ -1351,6 +1385,7 @@ public:
 
 	RID fog_terrain_texture(const RenderSceneBuffersRD *p_buffers) const;
 	static RenderAngeUnified *get_singleton() { return singleton; }
+	Dictionary spatial_prewarm_step(const Array &p_requests);
 
 	virtual RID reflection_probe_create_framebuffer(RID p_color, RID p_depth) override;
 

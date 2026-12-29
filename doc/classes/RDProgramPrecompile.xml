@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="RDProgramPrecompile" inherits="RefCounted" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
+	<brief_description>
+		Prepares a shader and its pipelines asynchronously for the main [RenderingDevice].
+	</brief_description>
+	<description>
+		Use one instance per program. Call [method start] with GLSL source code or [method start_compute_variant] with an existing compute shader. For a graphics shader, call [method queue_triangles] once the target framebuffer layout is known.
+		Poll readiness and retrieve results on the rendering thread. Keep the instance alive while using its pipelines. Releasing it waits for pending work and frees its pipelines and any shader it created. Do not free those RIDs separately.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="get_compile_error">
+			<return type="String" />
+			<description>
+				Waits for the initial compilation task and returns the shader compiler error message, or an empty string if no message was reported.
+			</description>
+		</method>
+		<method name="get_pipeline">
+			<return type="RID" />
+			<param index="0" name="id" type="int" />
+			<description>
+				Returns the pipeline [RID] for [param id], waiting for its creation if necessary. Use the ID returned by [method queue_triangles] for a graphics pipeline or [code]1[/code] for a compute pipeline. Returns an invalid [RID] on failure.
+			</description>
+		</method>
+		<method name="get_shader">
+			<return type="RID" />
+			<description>
+				Waits for the initial compilation task and returns the shader [RID]. Returns an invalid [RID] if shader creation failed.
+			</description>
+		</method>
+		<method name="is_ready">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] when the initial task has finished, including on failure. For a compute program this includes pipeline creation. For a graphics program it excludes pipelines queued separately with [method queue_triangles].
+			</description>
+		</method>
+		<method name="queue_triangles">
+			<return type="int" />
+			<param index="0" name="format" type="int" />
+			<param index="1" name="pass" type="int" />
+			<param index="2" name="raster" type="RDPipelineRasterizationState" />
+			<param index="3" name="multisample" type="RDPipelineMultisampleState" />
+			<param index="4" name="depth" type="RDPipelineDepthStencilState" />
+			<param index="5" name="blend" type="RDPipelineColorBlendState" />
+			<param index="6" name="constants" type="RDPipelineSpecializationConstant[]" />
+			<description>
+				Queues a triangle pipeline for framebuffer format [param format] and subpass [param pass] using the supplied rasterization, multisample, depth, blend, and specialization states. Returns a positive ID for [method get_pipeline], or [code]0[/code] if the request was rejected. This method waits for the graphics shader if it is still compiling.
+			</description>
+		</method>
+		<method name="start">
+			<return type="bool" />
+			<param index="0" name="source" type="String" />
+			<param index="1" name="fragment" type="String" />
+			<param index="2" name="name" type="String" />
+			<description>
+				Starts compiling a program named [param name]. For graphics, pass the vertex shader in [param source] and the fragment shader in [param fragment]. For compute, pass the compute shader in [param source] and leave [param fragment] empty. Returns [code]true[/code] if the task was submitted.
+			</description>
+		</method>
+		<method name="start_compute_variant">
+			<return type="bool" />
+			<param index="0" name="shader" type="RID" />
+			<param index="1" name="constants" type="RDPipelineSpecializationConstant[]" />
+			<description>
+				Queues a compute pipeline on the rendering thread using [param shader] and the specialization [param constants]. Returns [code]true[/code] if the task was submitted. The caller owns the shader and must keep it valid until this instance is released.
+			</description>
+		</method>
+	</methods>
+</class>

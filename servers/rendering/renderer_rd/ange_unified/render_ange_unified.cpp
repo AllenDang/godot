@@ -1263,6 +1263,22 @@ static void dispatch_air_jobs(const HalfResAirJob (&jobs)[3]) {
 	rd->compute_list_end();
 }
 
+void RenderAngeUnified::_set_spatial_fog_specialization(SceneShaderAngeUnified::ShaderSpecialization &r_spec, RID p_environment) const {
+	if (!is_environment(p_environment) || !environment_get_fog_enabled(p_environment)) {
+		r_spec.disable_fog = true;
+		r_spec.use_fog_aerial_perspective = false;
+		r_spec.use_fog_sun_scatter = false;
+		r_spec.use_fog_height_density = false;
+		r_spec.use_depth_fog = false;
+	} else {
+		r_spec.disable_fog = false;
+		r_spec.use_fog_aerial_perspective = environment_get_fog_aerial_perspective(p_environment) > 0.0;
+		r_spec.use_fog_sun_scatter = environment_get_fog_sun_scatter(p_environment) > 0.001;
+		r_spec.use_fog_height_density = std::abs(environment_get_fog_height_density(p_environment)) >= 0.0001;
+		r_spec.use_depth_fog = environment_get_fog_mode(p_environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
+	}
+}
+
 void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
 	struct ActiveRenderDataReset {
 		const RenderDataRD *&slot;
@@ -1814,19 +1830,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		base_specialization.at_most_two_shadow_cascades = light_storage->directional_shadows_use_at_most_two_cascades(p_render_data->directional_light_count);
 		base_specialization.directional_light_blend_splits = light_storage->get_directional_light_blend_splits(p_render_data->directional_light_count);
 
-		if (!is_environment(p_render_data->environment) || !environment_get_fog_enabled(p_render_data->environment)) {
-			base_specialization.disable_fog = true;
-			base_specialization.use_fog_aerial_perspective = false;
-			base_specialization.use_fog_sun_scatter = false;
-			base_specialization.use_fog_height_density = false;
-			base_specialization.use_depth_fog = false;
-		} else {
-			base_specialization.disable_fog = false;
-			base_specialization.use_fog_aerial_perspective = environment_get_fog_aerial_perspective(p_render_data->environment) > 0.0;
-			base_specialization.use_fog_sun_scatter = environment_get_fog_sun_scatter(p_render_data->environment) > 0.001;
-			base_specialization.use_fog_height_density = std::abs(environment_get_fog_height_density(p_render_data->environment)) >= 0.0001;
-			base_specialization.use_depth_fog = environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
-		}
+		_set_spatial_fog_specialization(base_specialization, p_render_data->environment);
 
 		base_specialization.scene_use_ambient_cubemap = use_ambient_cubemap;
 		base_specialization.scene_use_reflection_cubemap = quality.sky_reflections && use_reflection_cubemap;
@@ -2345,6 +2349,27 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	if (!is_reflection_probe) {
 		RENDER_TIMESTAMP("Unified: GBuffer+TileLight");
 	}
+	// Retain only the most recent main-view layout, including the actual
+	// split/merged subpass choices. Auxiliary viewports have their own buffers.
+	SpatialView *spatial_view = !is_reflection_probe && rb_data.is_valid() ? &rb_data->spatial_view : nullptr;
+	if (spatial_view) {
+		*spatial_view = {};
+		spatial_view->scenario = src_scenario;
+		if (src_scenario.is_null() && RSG::viewport) {
+			// The native camera capture token is optional. Bind the observed
+			// layout to its exact render buffers, never a similarly sized view.
+			for (const RendererViewport::Viewport *owner : RSG::viewport->active_viewports) {
+				if (owner->render_buffers.ptr() == rb.ptr()) {
+					spatial_view->scenario = owner->scenario;
+					break;
+				}
+			}
+		}
+		spatial_view->specialization = base_specialization;
+		spatial_view->features = base_forward_features;
+		spatial_view->reverse_cull = reverse_cull;
+		spatial_view->defer_fog = defer_fog;
+	}
 	if (is_reflection_probe || use_msaa) {
 		// Reflection captures and MSAA viewports use Forward shading.
 		RID fb = is_reflection_probe ? reflection_fb : (defer_fog ? mobile_fog.get_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(resolve_depth));
@@ -2366,6 +2391,15 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			clear_flags |= RD::DRAW_CLEAR_COLOR_1;
 		}
 		RD::FramebufferFormatID fb_fmt = RD::get_singleton()->framebuffer_get_format(fb);
+		if ((draw_sky || draw_sky_fog_only)) {
+			sky.prepare_background_pipeline(p_render_data->environment, fb_fmt, defer_fog ? 1u : 0u);
+		}
+		if (spatial_view) {
+			spatial_view->forward = { fb_fmt };
+			if (!separate_transparents) {
+				spatial_view->alpha = { fb_fmt, defer_fog ? 1u : 0u };
+			}
+		}
 		if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
 			last_external_opaque_fb_format = fb_fmt;
 			last_external_opaque_subpass = 0u;
@@ -2449,8 +2483,23 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			fog_subpass_mode = TILE_FOG_SUBPASS_NONE;
 		}
 		uint32_t mp_forward_subpass = 0u;
-		RID main_fb = rb_data->get_main_multipass_fb(tile_target, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity, fused_water_layout, fog_subpass_mode, &mp_forward_subpass);
+		uint32_t mp_tile_subpass = 0u;
+		RID main_fb = rb_data->get_main_multipass_fb(tile_target, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity, fused_water_layout, fog_subpass_mode, &mp_forward_subpass, &mp_tile_subpass);
 		RD::FramebufferFormatID main_fb_fmt = RD::get_singleton()->framebuffer_get_format(main_fb);
+		if ((draw_sky || draw_sky_fog_only) && !(use_flora_tile_vis && flora_desktop_compute)) {
+			sky.prepare_background_pipeline(p_render_data->environment, main_fb_fmt, mp_forward_subpass);
+		}
+		if (spatial_view) {
+			spatial_view->gbuffer = { main_fb_fmt };
+			if (!flora_desktop_compute) {
+				if (!defer_fog) {
+					spatial_view->forward = { main_fb_fmt, mp_forward_subpass };
+				}
+				if (!separate_transparents) {
+					spatial_view->alpha = { main_fb_fmt, mp_forward_subpass };
+				}
+			}
+		}
 		if (!flora_desktop_compute) {
 			if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
 				if (!defer_fog) {
@@ -2547,47 +2596,18 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (measure_water && !inline_water_timing && water_input) {
 			water_timestamp(SNAME("> Water containing pass"));
 		}
-		RENDER_TIMESTAMP("Main Multipass (GBuf+Flora+Tile+Sky)");
-		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(main_fb, clear_flags, clears, 0.0f, 0, p_render_data->render_region, RDD::BreadcrumbMarker::OPAQUE_PASS);
-
-		if (!hw_depth_input && copy_canvas && !is_multiview) {
-			RID canvas_tex = texture_storage->render_target_get_rd_texture(rb->get_render_target());
-			bool hdr_rt = texture_storage->render_target_is_using_hdr(rb->get_render_target());
-			copy_effects->copy_to_drawlist(draw_list, main_fb_fmt, canvas_tex, !hdr_rt, rb->get_luminance_multiplier());
-		}
-
-		// Subpass 0: Render Opaque & Cutout G-Buffer
-		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
-			RID rp_opaque_set = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_OPAQUE, false);
-			RenderListParameters params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_GBUFFER, rp_opaque_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
-			params.defer_opaque_fog = defer_fog;
-			params.forward_features = base_forward_features;
-			params.framebuffer_format = main_fb_fmt;
-			params.subpass = 0;
-			_render_list(draw_list, main_fb_fmt, &params, 0, params.element_count);
+		RenderListParameters gbuffer_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_GBUFFER, RID(), base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+		gbuffer_params.defer_opaque_fog = defer_fog;
+		gbuffer_params.forward_features = base_forward_features;
+		gbuffer_params.framebuffer_format = main_fb_fmt;
+		gbuffer_params.subpass = 0;
+		if (gbuffer_params.element_count) {
+			_queue_gbuffer_pipelines(&gbuffer_params);
 		}
 
 		const bool coverage_resolve = use_flora_tile_vis && !flora_desktop_compute && rb->get_flora_coverage_resolve_callback().is_valid();
-		auto draw_flora = [&](const Callable &resolve_callback) {
-			// Flora on-chip visibility buffer + Stencil 0x80
-			RD::get_singleton()->draw_command_begin_label("Flora Subpass Vis");
-			draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
-			rb->get_flora_subpass_vis_callback().call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data);
-			RD::get_singleton()->draw_command_end_label();
-
-			// Single-sample on-chip Flora resolve (subpassLoad + Early-Stencil == 0x80)
-			RD::get_singleton()->draw_command_begin_label("Flora Subpass Resolve");
-			draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
-			resolve_callback.call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, false, flora_has_velocity);
-			RD::get_singleton()->draw_command_end_label();
-			velocity_cleared_by_flora_subpass = flora_has_velocity;
-		};
-		if (coverage_resolve) {
-			draw_flora(rb->get_flora_coverage_resolve_callback());
-		}
-
-		// On-chip deferred lighting. Both split draws use this same subpass, including after Flora.
-		draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+		// Plan once against the real framebuffer. Draw these same keys in render-pass order.
+		LocalVector<TilePipelineKey> tile_draws;
 		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 			SceneShaderAngeUnified::ShaderSpecialization tile_spec = base_specialization;
 			const uint32_t probe_count = quality.local_reflections ? light_storage->get_reflection_probe_count() : 0;
@@ -2602,7 +2622,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 			TilePipelineKey tkey;
 			tkey.fb_format = main_fb_fmt;
-			tkey.subpass = RD::get_singleton()->draw_list_get_current_pass();
+			tkey.subpass = mp_tile_subpass;
 			tkey.has_compact_attachment = compact_export;
 			// These predicates are uniform across the view. Specializing them keeps unused
 			// shadow, atlas and ray-tracing code out of the mobile fragment register allocation.
@@ -2779,49 +2799,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 
 			tile_lighting_constants.probe_count = probe_count;
-			const RID fog_scene_color_in = (fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT)
-					? rb_data->lit_color
-					: (tile_output ? rb_data->tile_color : rb->get_internal_texture());
-			auto draw_tile = [&](TilePipelineKey p_key, const SceneShaderAngeUnified::ShaderSpecialization &p_spec) {
+			auto queue_tile = [&](TilePipelineKey p_key, const SceneShaderAngeUnified::ShaderSpecialization &p_spec) {
 				p_key.spec_packed_0 = p_spec.packed_0;
 				p_key.spec_packed_1 = p_spec.packed_1;
 				p_key.spec_packed_2 = p_spec.packed_2;
-				const RID shader = _get_tile_lighting_shader(p_key.variant);
-				const RID pipeline = _get_tile_lighting_pipeline(p_key, shader);
-				const RID base_set = _get_tile_base_uniform_set(p_key.variant, shader);
-				const bool is_fog_compose_draw = (p_key.variant == TILE_SHADER_FOG_COMPOSE || p_key.variant == TILE_SHADER_FOG_WATER_COMPOSE);
-				const bool uses_dir_shadow = ((p_key.variant < TILE_SHADER_LOCAL_FIRST || (p_key.variant >= TILE_SHADER_DIR_FIRST && p_key.variant < TILE_SHADER_FOG)) && p_render_data->directional_light_count > 0);
-				const RID rp_set = resolve_main_rp_uset(shader, RENDER_LIST_OPAQUE, uses_dir_shadow);
-				uint32_t gbuf_slot = 0u;
-				if (p_key.variant == TILE_SHADER_FOG) {
-					gbuf_slot = 4u;
-				} else if (p_key.variant >= TILE_SHADER_DIR_FIRST) {
-					gbuf_slot = 3u;
-				} else if (p_key.variant >= TILE_SHADER_INDIRECT_FIRST) {
-					gbuf_slot = 0u;
-				} else if (p_key.variant >= TILE_SHADER_SHARP_FIRST) {
-					gbuf_slot = 2u;
-				} else if (p_key.variant >= TILE_SHADER_LOCAL_FIRST) {
-					gbuf_slot = 1u;
-				}
-				const RID gbuf_set = is_fog_compose_draw
-						? rb_data->get_fog_compose_input_uniform_set(shader, fog_scene_color_in)
-						: rb_data->get_gbuffer_input_uniform_set(shader, gbuf_slot);
-
-				RD *rd = RD::get_singleton();
-				rd->draw_list_bind_render_pipeline(draw_list, pipeline);
-				rd->draw_list_bind_uniform_set(draw_list, base_set, 0);
-				rd->draw_list_bind_uniform_set(draw_list, rp_set, 1);
-				rd->draw_list_bind_uniform_set(draw_list, gbuf_set, 2);
-				rd->draw_list_set_push_constant(draw_list, &tile_lighting_constants, sizeof(tile_lighting_constants));
-				const bool scissor = p_key.variant >= TILE_SHADER_LOCAL_FIRST && p_key.variant < TILE_SHADER_SHARP_FIRST && zbin_light_grid.get_light_pixel_rect().has_area();
-				if (scissor) {
-					rd->draw_list_enable_scissor(draw_list, zbin_light_grid.get_light_pixel_rect());
-				}
-				rd->draw_list_draw(draw_list, false, 1u, 3u);
-				if (scissor) {
-					rd->draw_list_disable_scissor(draw_list);
-				}
+				tile_draws.push_back(p_key);
 			};
 
 			const bool has_local_lights = tile_spec.omni_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE ||
@@ -2871,7 +2853,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					ind_spec.use_directional_soft_shadows = false;
 					ind_spec.directional_soft_shadow_samples = 0;
 					ind_spec.directional_penumbra_shadow_samples = 0;
-					draw_tile(ind_key, ind_spec);
+					queue_tile(ind_key, ind_spec);
 
 					if (p_render_data->directional_light_count > 0) {
 						const uint32_t dir_base = compact_export ? TILE_SHADER_DIR_MRT_FIRST : TILE_SHADER_DIR_FIRST;
@@ -2886,12 +2868,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						dir_spec.directional_soft_shadow_samples = base_spec.directional_soft_shadow_samples;
 						dir_spec.directional_penumbra_shadow_samples = base_spec.directional_penumbra_shadow_samples;
 						dir_spec.luminance_multiplier = base_spec.luminance_multiplier;
-						draw_tile(dir_key, dir_spec);
+						queue_tile(dir_key, dir_spec);
 					}
 				} else {
 					// ARM Mali coarse path: 1 draw for Indirect + Dir (+ SharpRefl), with Local & Fog stripped.
 					tkey_base.variant = _tile_base_variant(tile_variant);
-					draw_tile(tkey_base, base_spec);
+					queue_tile(tkey_base, base_spec);
 				}
 
 				if (split_sharp_refl) {
@@ -2909,7 +2891,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					sharp_spec.use_depth_fog = tile_spec.use_depth_fog;
 					sharp_spec.use_fog_height_density = tile_spec.use_fog_height_density;
 					sharp_spec.luminance_multiplier = tile_spec.luminance_multiplier;
-					draw_tile(tkey_sharp, sharp_spec);
+					queue_tile(tkey_sharp, sharp_spec);
 				}
 
 				if (split_local) {
@@ -2930,21 +2912,20 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					local_spec.soft_shadow_samples = tile_spec.soft_shadow_samples;
 					local_spec.penumbra_shadow_samples = tile_spec.penumbra_shadow_samples;
 					local_spec.luminance_multiplier = tile_spec.luminance_multiplier;
-					draw_tile(tkey_local, local_spec);
+					queue_tile(tkey_local, local_spec);
 				}
 			} else {
 				tkey.variant = tile_variant;
-				draw_tile(tkey, tile_spec);
+				queue_tile(tkey, tile_spec);
 			}
 			if (fog_subpass_mode == TILE_FOG_SUBPASS_NONE && has_fog_pass_draw) {
-				draw_tile(fog_key, fog_spec);
+				queue_tile(fog_key, fog_spec);
 			}
 		}
 		if (fog_subpass_mode != TILE_FOG_SUBPASS_NONE) {
-			draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
 			if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 				// Reconstruct tail fog/water draw in dedicated Subpass 1b (Metal FBFetch / Vulkan Dual-Src+MRT / Vulkan lit_color).
-				const uint32_t fog_subpass_idx = RD::get_singleton()->draw_list_get_current_pass();
+				const uint32_t fog_subpass_idx = mp_tile_subpass + 1u;
 				const bool fog_uses_compose = (fog_subpass_mode == TILE_FOG_SUBPASS_METAL_FBFETCH || fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT);
 				TilePipelineKey fog_key;
 				fog_key.fb_format = main_fb_fmt;
@@ -3003,24 +2984,118 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					fog_key.spec_packed_0 = fog_spec.packed_0;
 					fog_key.spec_packed_1 = fog_spec.packed_1;
 					fog_key.spec_packed_2 = fog_spec.packed_2;
-					const RID fog_shader = _get_tile_lighting_shader(fog_key.variant);
-					const RID fog_pipeline = _get_tile_lighting_pipeline(fog_key, fog_shader);
-					const RID fog_base_set = _get_tile_base_uniform_set(fog_key.variant, fog_shader);
-					const RID fog_rp_set = resolve_main_rp_uset(fog_shader, RENDER_LIST_OPAQUE, false);
-					const RID fog_scene_color_in = (fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT)
-							? rb_data->lit_color
-							: (tile_output ? rb_data->tile_color : rb->get_internal_texture());
-					const RID fog_input_set = fog_uses_compose
-							? rb_data->get_fog_compose_input_uniform_set(fog_shader, fog_scene_color_in)
-							: rb_data->get_gbuffer_input_uniform_set(fog_shader, 4u);
-					RD *rd = RD::get_singleton();
-					rd->draw_list_bind_render_pipeline(draw_list, fog_pipeline);
-					rd->draw_list_bind_uniform_set(draw_list, fog_base_set, 0);
-					rd->draw_list_bind_uniform_set(draw_list, fog_rp_set, 1);
-					rd->draw_list_bind_uniform_set(draw_list, fog_input_set, 2);
-					rd->draw_list_set_push_constant(draw_list, &tile_lighting_constants, sizeof(tile_lighting_constants));
-					rd->draw_list_draw(draw_list, false, 1u, 3u);
+					tile_draws.push_back(fog_key);
 				}
+			}
+		}
+		for (const TilePipelineKey &key : tile_draws) {
+			_request_tile_lighting_pipeline(key, true);
+		}
+		if (use_flora_tile_vis && rb->get_flora_prepare_callback().is_valid()) {
+			// Coverage resolves before lighting. Otherwise visibility follows the last lighting pass.
+			const uint32_t vis_pass = coverage_resolve ? 1u : mp_tile_subpass + 1u + uint32_t(fog_subpass_mode != TILE_FOG_SUBPASS_NONE);
+			rb->get_flora_prepare_callback().call(int64_t(main_fb_fmt), int64_t(vis_pass), flora_desktop_compute, flora_has_velocity, coverage_resolve);
+		}
+		RENDER_TIMESTAMP("Main Multipass (GBuf+Flora+Tile+Sky)");
+		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(main_fb, clear_flags, clears, 0.0f, 0, p_render_data->render_region, RDD::BreadcrumbMarker::OPAQUE_PASS);
+
+		if (!hw_depth_input && copy_canvas && !is_multiview) {
+			RID canvas_tex = texture_storage->render_target_get_rd_texture(rb->get_render_target());
+			bool hdr_rt = texture_storage->render_target_is_using_hdr(rb->get_render_target());
+			copy_effects->copy_to_drawlist(draw_list, main_fb_fmt, canvas_tex, !hdr_rt, rb->get_luminance_multiplier());
+		}
+
+		// Subpass 0: Render Opaque & Cutout G-Buffer
+		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
+			gbuffer_params.render_pass_uniform_set = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_OPAQUE, false);
+			_render_list(draw_list, main_fb_fmt, &gbuffer_params, 0, gbuffer_params.element_count);
+		}
+
+		auto draw_flora = [&](const Callable &resolve_callback) {
+			// Flora on-chip visibility buffer + Stencil 0x80
+			RD::get_singleton()->draw_command_begin_label("Flora Subpass Vis");
+			draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+			rb->get_flora_subpass_vis_callback().call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data);
+			RD::get_singleton()->draw_command_end_label();
+
+			// Single-sample on-chip Flora resolve (subpassLoad + Early-Stencil == 0x80)
+			RD::get_singleton()->draw_command_begin_label("Flora Subpass Resolve");
+			draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+			resolve_callback.call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, false, flora_has_velocity);
+			RD::get_singleton()->draw_command_end_label();
+			velocity_cleared_by_flora_subpass = flora_has_velocity;
+		};
+		if (coverage_resolve) {
+			draw_flora(rb->get_flora_coverage_resolve_callback());
+		}
+
+		// On-chip deferred lighting. Both split draws use this same subpass, including after Flora.
+		draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+		auto draw_tiles = [&]() {
+			const uint32_t subpass = RD::get_singleton()->draw_list_get_current_pass();
+			const RID fog_scene_color_in = (fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT)
+					? rb_data->lit_color
+					: (tile_output ? rb_data->tile_color : rb->get_internal_texture());
+			for (const TilePipelineKey &p_key : tile_draws) {
+				if (p_key.subpass != subpass) {
+					continue;
+				}
+				const TilePipelineJob *job = tile_lighting_pipelines.getptr(p_key);
+				ERR_CONTINUE(!job);
+				const RID shader = job->shader;
+				const RID pipeline = tile_pipeline_tasks.get_pipeline(*job, job->id, true, RSE::PIPELINE_SOURCE_SPECIALIZATION);
+				ERR_CONTINUE(pipeline.is_null());
+				const RID base_set = _get_tile_base_uniform_set(p_key.variant, shader);
+				const bool is_fog_compose_draw = (p_key.variant == TILE_SHADER_FOG_COMPOSE || p_key.variant == TILE_SHADER_FOG_WATER_COMPOSE);
+				const bool uses_dir_shadow = ((p_key.variant < TILE_SHADER_LOCAL_FIRST || (p_key.variant >= TILE_SHADER_DIR_FIRST && p_key.variant < TILE_SHADER_FOG)) && p_render_data->directional_light_count > 0);
+				const RID rp_set = resolve_main_rp_uset(shader, RENDER_LIST_OPAQUE, uses_dir_shadow);
+				uint32_t gbuf_slot = 0u;
+				if (p_key.variant == TILE_SHADER_FOG) {
+					gbuf_slot = 4u;
+				} else if (p_key.variant >= TILE_SHADER_DIR_FIRST) {
+					gbuf_slot = 3u;
+				} else if (p_key.variant >= TILE_SHADER_INDIRECT_FIRST) {
+					gbuf_slot = 0u;
+				} else if (p_key.variant >= TILE_SHADER_SHARP_FIRST) {
+					gbuf_slot = 2u;
+				} else if (p_key.variant >= TILE_SHADER_LOCAL_FIRST) {
+					gbuf_slot = 1u;
+				}
+				const RID gbuf_set = is_fog_compose_draw
+						? rb_data->get_fog_compose_input_uniform_set(shader, fog_scene_color_in)
+						: rb_data->get_gbuffer_input_uniform_set(shader, gbuf_slot);
+
+				RD *rd = RD::get_singleton();
+				rd->draw_list_bind_render_pipeline(draw_list, pipeline);
+				rd->draw_list_bind_uniform_set(draw_list, base_set, 0);
+				rd->draw_list_bind_uniform_set(draw_list, rp_set, 1);
+				rd->draw_list_bind_uniform_set(draw_list, gbuf_set, 2);
+				rd->draw_list_set_push_constant(draw_list, &tile_lighting_constants, sizeof(tile_lighting_constants));
+				const bool scissor = p_key.variant >= TILE_SHADER_LOCAL_FIRST && p_key.variant < TILE_SHADER_SHARP_FIRST && zbin_light_grid.get_light_pixel_rect().has_area();
+				if (scissor) {
+					rd->draw_list_enable_scissor(draw_list, zbin_light_grid.get_light_pixel_rect());
+				}
+				rd->draw_list_draw(draw_list, false, 1u, 3u);
+				if (scissor) {
+					rd->draw_list_disable_scissor(draw_list);
+				}
+			}
+		};
+		DEV_ASSERT(RD::get_singleton()->draw_list_get_current_pass() == mp_tile_subpass);
+		draw_tiles();
+		if (fog_subpass_mode != TILE_FOG_SUBPASS_NONE) {
+			draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+			draw_tiles();
+		}
+
+		// Submit successors only after the visible passes have consumed their
+		// PSOs. Even low-priority jobs can contend for the same driver locks.
+		for (TilePipelineKey stable : tile_draws) {
+			if (stable.view_features & TILE_SKY_CAPTURE_BLEND) {
+				// The capture transition ends without another change to the pipeline layout.
+				// Prepare that successor at low priority. Never use it for a blended draw.
+				stable.view_features &= ~TILE_SKY_CAPTURE_BLEND;
+				_request_tile_lighting_pipeline(stable, false);
 			}
 		}
 
@@ -3052,6 +3127,17 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if ((!defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) || draw_sky || draw_sky_fog_only || (!separate_transparents && has_alpha)) {
 				RID post_fb = rb_data->get_single_forward_fb(false);
 				RD::FramebufferFormatID post_fmt = RD::get_singleton()->framebuffer_get_format(post_fb);
+				if ((draw_sky || draw_sky_fog_only)) {
+					sky.prepare_background_pipeline(p_render_data->environment, post_fmt, 0u);
+				}
+				if (spatial_view) {
+					if (!defer_fog) {
+						spatial_view->forward = { post_fmt };
+					}
+					if (!separate_transparents) {
+						spatial_view->alpha = { post_fmt };
+					}
+				}
 				if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
 					if (!defer_fog) {
 						last_external_opaque_fb_format = post_fmt;
@@ -3170,6 +3256,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		} else {
 			RID fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(rb->get_view_count(), rb->get_internal_texture(), rb->get_depth_texture(), mask);
 			RD::FramebufferFormatID fmt = RD::get_singleton()->framebuffer_get_format(fb);
+			if (spatial_view) {
+				spatial_view->forward = { fmt };
+			}
 			if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
 				last_external_opaque_fb_format = fmt;
 				last_external_opaque_subpass = 0u;
@@ -3495,6 +3584,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RENDER_TIMESTAMP("Unified: Transparents+Reactive");
 			RID fb = using_engine_taau ? RendererRD::MobileTAAU::reactive_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(resolve_depth);
 			RD::FramebufferFormatID fb_fmt = RD::get_singleton()->framebuffer_get_format(fb);
+			if (spatial_view) {
+				spatial_view->alpha = { fb_fmt, 0u, using_engine_taau };
+			}
 			if (!is_reflection_probe && p_render_data->scene_data->view_count == 1 && rb.is_valid() && !_is_auxiliary_warmup_viewport_size(rb->get_internal_size())) {
 				if (using_engine_taau) {
 					last_external_reactive_fb_format = fb_fmt;
@@ -4546,11 +4638,7 @@ void RenderAngeUnified::_update_shader_quality_settings() {
 	specialization.luminance_multiplier = 1.0f;
 	scene_shader.set_default_specialization(specialization);
 
-	for (KeyValue<TilePipelineKey, RID> &E : tile_lighting_pipelines) {
-		if (E.value.is_valid()) {
-			RD::get_singleton()->free_rid(E.value);
-		}
-	}
+	tile_pipeline_tasks.clear_pipelines();
 	tile_lighting_pipelines.clear();
 
 	base_uniforms_changed();
@@ -4639,6 +4727,7 @@ RenderAngeUnified::RenderAngeUnified() {
 		}
 	}
 
+	tile_pipeline_tasks.set_creation_object_and_function(this, &RenderAngeUnified::_compile_tile_pipeline);
 	_update_shader_quality_settings();
 	_update_global_pipeline_data_requirements_from_project();
 }
@@ -4765,11 +4854,7 @@ RenderAngeUnified::~RenderAngeUnified() {
 	}
 	RD *rd = RD::get_singleton();
 
-	for (KeyValue<TilePipelineKey, RID> &E : tile_lighting_pipelines) {
-		if (E.value.is_valid()) {
-			rd->free_rid(E.value);
-		}
-	}
+	tile_pipeline_tasks.clear_pipelines();
 	tile_lighting_pipelines.clear();
 
 	if (shadow_minmax.texture.is_valid()) {
