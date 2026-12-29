@@ -279,17 +279,20 @@ TEST_CASE("[ShaderRD] Atomic write, orphan tmp cleanup, and LRU soft cap pruning
 TEST_CASE("[ForwardMobile] External warmup packed HDR format selection and 64x64 auxiliary SubViewport filter") {
 	using RendererSceneRenderImplementation::RenderForwardMobile;
 
-	// Pre-first-draw color format must select B10G11R11 when !use_hdr && supports_packed_hdr.
+	// Pre-first-draw color format matches RenderSceneBuffersRD::configure():
+	// non-transparent Mobile 3D viewports use B10G11R11 whenever supported, even when HDR is enabled.
 	CHECK_EQ(
 			RenderForwardMobile::_select_external_warmup_color_format(false, true, RenderingDevice::DATA_FORMAT_A2B10G10R10_UNORM_PACK32),
 			RenderingDevice::DATA_FORMAT_B10G11R11_UFLOAT_PACK32);
-	// Falls back to preferred format when packed HDR is unsupported.
+	CHECK_EQ(
+			RenderForwardMobile::_select_external_warmup_color_format(true, true, RenderingDevice::DATA_FORMAT_A2B10G10R10_UNORM_PACK32),
+			RenderingDevice::DATA_FORMAT_B10G11R11_UFLOAT_PACK32);
+	// Falls back to preferred format (LDR) or R16G16B16A16_SFLOAT (HDR) when packed HDR is unsupported.
 	CHECK_EQ(
 			RenderForwardMobile::_select_external_warmup_color_format(false, false, RenderingDevice::DATA_FORMAT_A2B10G10R10_UNORM_PACK32),
 			RenderingDevice::DATA_FORMAT_A2B10G10R10_UNORM_PACK32);
-	// Selects R16G16B16A16_SFLOAT when HDR render target is active.
 	CHECK_EQ(
-			RenderForwardMobile::_select_external_warmup_color_format(true, true, RenderingDevice::DATA_FORMAT_A2B10G10R10_UNORM_PACK32),
+			RenderForwardMobile::_select_external_warmup_color_format(true, false, RenderingDevice::DATA_FORMAT_A2B10G10R10_UNORM_PACK32),
 			RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT);
 
 	// Auxiliary <= 64x64 warmup SubViewports must be filtered out from overwriting last_external_*_fb_format.

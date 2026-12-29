@@ -805,7 +805,7 @@ private:
 		}
 	};
 
-	static constexpr uint32_t MAX_EXTERNAL_PIPELINE_WARM_CACHE = 512;
+	static constexpr uint32_t MAX_EXTERNAL_PIPELINE_WARM_CACHE = 2048;
 	HashSet<ExternalPipelineWarmKey, ExternalPipelineWarmKeyHasher> warmed_external_pipelines;
 
 	struct LightmapData {
