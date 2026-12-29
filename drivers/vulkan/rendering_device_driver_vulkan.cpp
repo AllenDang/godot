@@ -5412,7 +5412,10 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 	const bool has_int64 = (requested_device_features.shaderInt64 == VK_TRUE);
 
 	auto log_boot_status = [&](const char *p_fail_stage, VkResult p_fail_res) {
-		if (p_fail_stage != nullptr) {
+		// Only emit WARN_PRINT when core BDA transfer initialization fails and falls back
+		// to transfer commands; optional auxiliary pipeline failures are folded into the
+		// single one-shot boot summary below to avoid noisy warnings on older drivers.
+		if (p_fail_stage != nullptr && !bda_transfer_supported) {
 #ifdef ANDROID_ENABLED
 			__android_log_print(ANDROID_LOG_WARN, "godot",
 					"[VULKAN_BDA] init failed stage=%s vk_result=%d (falling back to transfer commands)",
@@ -5421,30 +5424,27 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 			WARN_PRINT(vformat("[VULKAN_BDA] init failed stage=%s vk_result=%d (falling back to transfer commands)",
 					p_fail_stage, int(p_fail_res)));
 		}
+		const int p_copy = bda_scatter_copy_pipeline != VK_NULL_HANDLE ? 1 : 0;
+		const int p_clear = bda_bulk_clear_pipeline != VK_NULL_HANDLE ? 1 : 0;
+		const int p_guard = bda_particles_external_guard_fused_pipeline != VK_NULL_HANDLE ? 1 : 0;
+		const int p_gather = bda_wave_status_gather_batch_pipeline != VK_NULL_HANDLE ? 1 : 0;
+		const String aux_suffix = (p_fail_stage != nullptr && bda_transfer_supported)
+				? vformat(" aux_fail=%s(%d)", p_fail_stage, int(p_fail_res))
+				: String();
+		const String summary = vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d pipes=%d%d%d%d%s",
+				bda_transfer_supported ? 1 : 0,
+				int64_t(api_ver),
+				buffer_device_address_support ? 1 : 0,
+				has_int64 ? 1 : 0,
+				has_get_bda ? 1 : 0,
+				disabled_env ? 1 : 0,
+				p_copy, p_clear, p_guard, p_gather,
+				aux_suffix);
 #ifdef ANDROID_ENABLED
-		__android_log_print(ANDROID_LOG_INFO, "godot",
-				"[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d",
-				bda_transfer_supported ? 1 : 0,
-				unsigned(api_ver),
-				buffer_device_address_support ? 1 : 0,
-				has_int64 ? 1 : 0,
-				has_get_bda ? 1 : 0,
-				disabled_env ? 1 : 0);
-		print_verbose(vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d",
-				bda_transfer_supported ? 1 : 0,
-				int64_t(api_ver),
-				buffer_device_address_support ? 1 : 0,
-				has_int64 ? 1 : 0,
-				has_get_bda ? 1 : 0,
-				disabled_env ? 1 : 0));
+		__android_log_print(ANDROID_LOG_INFO, "godot", "%s", summary.utf8().get_data());
+		print_verbose(summary);
 #else
-		print_line(vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d",
-				bda_transfer_supported ? 1 : 0,
-				int64_t(api_ver),
-				buffer_device_address_support ? 1 : 0,
-				has_int64 ? 1 : 0,
-				has_get_bda ? 1 : 0,
-				disabled_env ? 1 : 0));
+		print_line(summary);
 #endif
 	};
 
@@ -5554,7 +5554,9 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 	bda_wave_status_gather_batch_pipeline = create_compute_pipe(kBdaWaveStatusGatherBatchSpv, sizeof(kBdaWaveStatusGatherBatchSpv), "bda_wave_status_gather_batch");
 	if (bda_scatter_copy_pipeline != VK_NULL_HANDLE) {
 		bda_transfer_supported = true;
-		log_boot_status(nullptr, VK_SUCCESS);
+		// Surface auxiliary BDA compute pipeline failures (e.g. driver SPIR-V link errors)
+		// without disabling core scatter-copy support.
+		log_boot_status(fail_stage, fail_res);
 	} else {
 		_destroy_bda_transfer_pipelines_locked();
 		log_boot_status(fail_stage != nullptr ? fail_stage : "vkCreateComputePipelines", fail_res);
@@ -9019,29 +9021,47 @@ void RenderingDeviceDriverVulkan::_apply_swap_chain_hdr_metadata(SwapChain *p_sw
 	p_swap_chain->hdr_meta_paper_white_nits = paper_white;
 }
 
+// Retrieve surface formats in a single Vulkan call when <= 128 formats exist (Android 15+ AOSP
+// surfaces report >32 formats, so pre-sizing to 128 avoids VK_INCOMPLETE fallbacks and halves
+// redundant AOSP Gralloc4 format probes).
+static bool _query_vulkan_surface_formats(const RenderingContextDriverVulkan::Functions &p_functions, VkPhysicalDevice p_physical_device, VkSurfaceKHR p_vk_surface, TightLocalVector<VkSurfaceFormatKHR> &r_formats) {
+	constexpr uint32_t kInitialSurfaceFormatCapacity = 128;
+	uint32_t format_count = kInitialSurfaceFormatCapacity;
+	r_formats.resize(format_count);
+	VkResult err = p_functions.GetPhysicalDeviceSurfaceFormatsKHR(p_physical_device, p_vk_surface, &format_count, r_formats.ptr());
+	if (err == VK_INCOMPLETE) {
+		format_count = 0;
+		// Loop until we get the full format list. This shouldn't have to loop more than twice on most systems.
+		while (true) {
+			err = p_functions.GetPhysicalDeviceSurfaceFormatsKHR(p_physical_device, p_vk_surface, &format_count, nullptr);
+			ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
+
+			r_formats.resize(format_count);
+			err = p_functions.GetPhysicalDeviceSurfaceFormatsKHR(p_physical_device, p_vk_surface, &format_count, r_formats.ptr());
+			if (err == VK_SUCCESS) {
+				break;
+			}
+
+			ERR_FAIL_COND_V_MSG(err != VK_INCOMPLETE, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
+		}
+	} else {
+		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
+	}
+	r_formats.resize(format_count);
+	return true;
+}
+
 bool RenderingDeviceDriverVulkan::_determine_swap_chain_format(RenderingContextDriver::SurfaceID p_surface, VkFormat &r_format, VkColorSpaceKHR &r_color_space, RDD::ColorSpace &r_rdd_color_space, bool p_force_sdr) {
 	DEV_ASSERT(p_surface != 0);
 
 	RenderingContextDriverVulkan::Surface *surface = (RenderingContextDriverVulkan::Surface *)(p_surface);
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 
-	// Retrieve the formats supported by the surface.
-	uint32_t format_count = 0;
 	TightLocalVector<VkSurfaceFormatKHR> formats;
-	// Loop until we get the full format list. This shouldn't have to loop more than twice on most systems.
-	while (true) {
-		VkResult err = functions.GetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface->vk_surface, &format_count, nullptr);
-		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
-
-		formats.resize(format_count);
-		err = functions.GetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface->vk_surface, &format_count, formats.ptr());
-		if (err == VK_SUCCESS) {
-			break;
-		}
-
-		ERR_FAIL_COND_V_MSG(err != VK_INCOMPLETE, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
+	if (!_query_vulkan_surface_formats(functions, physical_device, surface->vk_surface, formats)) {
+		return false;
 	}
-	formats.resize(format_count);
+	const uint32_t format_count = formats.size();
 
 	// If the format list includes just one entry of VK_FORMAT_UNDEFINED, the surface has no preferred format.
 	if (format_count == 1 && formats[0].format == VK_FORMAT_UNDEFINED) {
@@ -9731,22 +9751,11 @@ bool RenderingDeviceDriverVulkan::swap_chain_get_hdr_output_supported(SwapChainI
 	RenderingContextDriverVulkan::Surface *surface = (RenderingContextDriverVulkan::Surface *)(swap_chain->surface);
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 
-	// Retrieve the formats supported by the surface.
-	uint32_t format_count = 0;
 	TightLocalVector<VkSurfaceFormatKHR> formats;
-	while (true) {
-		VkResult err = functions.GetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface->vk_surface, &format_count, nullptr);
-		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
-
-		formats.resize(format_count);
-		err = functions.GetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface->vk_surface, &format_count, formats.ptr());
-		if (err == VK_SUCCESS) {
-			break;
-		}
-
-		ERR_FAIL_COND_V_MSG(err != VK_INCOMPLETE, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
+	if (!_query_vulkan_surface_formats(functions, physical_device, surface->vk_surface, formats)) {
+		return false;
 	}
-	formats.resize(format_count);
+	const uint32_t format_count = formats.size();
 
 	// If the format list includes just one entry of VK_FORMAT_UNDEFINED, the surface has no preferred format.
 	// Just to be safe, we assume this means HDR will not be supported.
