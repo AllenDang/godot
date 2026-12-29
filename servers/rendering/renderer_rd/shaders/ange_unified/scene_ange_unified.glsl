@@ -2549,6 +2549,16 @@ void main() {
 			}
 			ambient_light *= ao;
 		}
+		// Match tile_lighting_pass.glsl direct_ibl / low-profile ground-hemisphere bounce fallback
+		// when both world bounce and screen bounce are disabled so forward surfaces do not crush to black.
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && !ange_world_gi_enabled() && ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE | ANGE_NO_SCREEN_BOUNCE) && scene_data.directional_light_count > 0u) {
+			float sun_up = clamp(ange_inv_view_dir(directional_lights.data[0].direction).y, 0.0, 1.0);
+			if (sun_up > 0.001 && directional_lights.data[0].energy > 0.0) {
+				float ground_hemi = clamp(0.55 - 0.47 * ambient_n_fwd.y, 0.08, 1.0);
+				vec3 sun_bounce = directional_lights.data[0].color * directional_lights.data[0].energy * (sun_up * 0.11 * ground_hemi) * vec3(1.0, 0.93, 0.84);
+				ambient_light += hvec3(min(sun_bounce, vec3(65000.0))) * ao;
+			}
+		}
 		// Probe capture has no screen GI. Fade the same six world lobes used by
 		// the main camera into the native environment at the volume boundary.
 		if (ange_fwd_feature(FWD_PROBE_VOXEL_FALLBACK) && ange_unified.gi_sky_ambient_top.w == 0.0 && !ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
