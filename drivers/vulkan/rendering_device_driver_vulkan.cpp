@@ -11098,6 +11098,13 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 		if (!c.buffer.id || c.size == 0u) {
 			continue;
 		}
+		if (unlikely(c.size == VK_WHOLE_SIZE || c.size > UINT64_MAX - (BULK_CLEAR_CHUNK_BYTES - 1ull))) {
+			if (fallback_reason == nullptr) {
+				fallback_reason = "clear_whole_size";
+			}
+			tls_fallback.push_back(c);
+			continue;
+		}
 		total_clear_bytes += c.size;
 		const BufferInfo *buf_info = (const BufferInfo *)c.buffer.id;
 		const uint64_t base_addr = buf_info->device_address;

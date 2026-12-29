@@ -404,8 +404,7 @@ bool ParticlesExternalGuard::_ensure_validate_mode_compiled(Mode p_mode) const {
 		return false;
 	}
 	RenderingDeviceDriver::ScopedScudoPurgeDefer scudo_defer;
-	shader->version_start_group_compile(shader_version, grp);
-	if (!shader->version_finish_group_compile(shader_version, grp, true)) {
+	if (!shader->version_compile_group_sync_optional(shader_version, grp)) {
 		lazy_validate_failed_mask |= bit;
 		return false;
 	}

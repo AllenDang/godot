@@ -63,10 +63,21 @@ TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
 #ifdef METAL_ENABLED
 #include "core/os/os.h"
 #include "core/version.h"
+#include "drivers/metal/rendering_context_driver_metal.h"
 
 extern String metal_compute_pipeline_cache_fingerprint(const String &p_device_name, uint32_t p_api_major, uint32_t p_api_minor);
 extern bool metal_test_failed_pso_negative_cache_and_library_errors(String &r_error);
 #endif
+
+class TestShaderCompilePolicyAccess {
+public:
+	static void lock_rd_thread_safe(RenderingDevice *p_rd) {
+		p_rd->_thread_safe_.lock();
+	}
+	static void unlock_rd_thread_safe(RenderingDevice *p_rd) {
+		p_rd->_thread_safe_.unlock();
+	}
+};
 
 #ifdef VULKAN_ENABLED
 extern uint32_t vulkan_resolve_max_descriptor_sets_per_pool(uint32_t p_configured, bool p_is_mobile);
@@ -893,6 +904,75 @@ TEST_CASE("[RenderingDeviceDriver] ScopedScudoPurgeDefer coalesces nested mid-dr
 	}
 	CHECK_EQ(s_purge_calls, 200);
 }
+
+#ifdef METAL_ENABLED
+TEST_CASE("[ShaderRD][ParticlesExternalGuard] Lazy MODE_VALIDATE* compile completes without deadlocking while RD::_thread_safe_ is held") {
+	using RendererRD::ParticlesExternalGuard;
+	using RendererRD::ParticlesExternalGuardIndexed144;
+
+	RenderingContextDriverMetal *ctx = nullptr;
+	RenderingDevice *owned_rd = nullptr;
+	RenderingDevice *target_rd = RenderingDevice::get_singleton();
+	if (target_rd == nullptr) {
+		ctx = memnew(RenderingContextDriverMetal);
+		const Error ctx_err = ctx->initialize();
+		if (ctx_err != OK) {
+			memdelete(ctx);
+			FAIL("RenderingContextDriverMetal::initialize() failed");
+		}
+		owned_rd = memnew(RenderingDevice);
+		const Error rd_err = owned_rd->initialize(ctx, DisplayServerEnums::INVALID_WINDOW_ID);
+		if (rd_err != OK) {
+			memdelete(owned_rd);
+			memdelete(ctx);
+			FAIL("RenderingDevice::initialize() failed");
+		}
+		target_rd = owned_rd;
+	}
+	REQUIRE(target_rd != nullptr);
+
+	ParticlesExternalGuard guard;
+	ParticlesExternalGuardIndexed144 guard_144;
+	const Error g_err = guard.prepare_pipelines_standalone_rd();
+	const Error g144_err = guard_144.prepare_pipelines_standalone_rd();
+	if (g_err == OK && g144_err == OK) {
+		// Hold RD::_thread_safe_ on the calling render thread (matching
+		// production_finalize_output() holding it across get_pipeline(VALIDATE*)).
+		// Previously, version_start_group_compile + version_finish_group_compile
+		// hopped to WorkerThreadPool and deadlocked permanently on _THREAD_SAFE_METHOD_.
+		TestShaderCompilePolicyAccess::lock_rd_thread_safe(target_rd);
+		const RID guard_validate_shader = guard.get_shader(ParticlesExternalGuard::VALIDATE);
+		const RID guard_validate_pipe = guard.get_pipeline(ParticlesExternalGuard::VALIDATE);
+		const RID guard144_validate_shader = guard_144.get_shader(ParticlesExternalGuardIndexed144::VALIDATE);
+		const RID guard144_validate_pipe = guard_144.get_pipeline(ParticlesExternalGuardIndexed144::VALIDATE);
+		TestShaderCompilePolicyAccess::unlock_rd_thread_safe(target_rd);
+
+		CHECK(guard_validate_shader.is_valid());
+		CHECK(guard_validate_pipe.is_valid());
+		CHECK(guard144_validate_shader.is_valid());
+		CHECK(guard144_validate_pipe.is_valid());
+
+		// Calling again hits the cached path cleanly.
+		CHECK_EQ(guard.get_pipeline(ParticlesExternalGuard::VALIDATE), guard_validate_pipe);
+		CHECK_EQ(guard_144.get_pipeline(ParticlesExternalGuardIndexed144::VALIDATE), guard144_validate_pipe);
+	} else {
+		CHECK_EQ(g_err, OK);
+		CHECK_EQ(g144_err, OK);
+	}
+
+	if (g_err == OK) {
+		CHECK_EQ(guard.release_pipelines_standalone_rd(), OK);
+	}
+	if (g144_err == OK) {
+		CHECK_EQ(guard_144.release_pipelines_standalone_rd(), OK);
+	}
+	if (owned_rd != nullptr) {
+		owned_rd->finalize();
+		memdelete(owned_rd);
+		memdelete(ctx);
+	}
+}
+#endif
 
 } // namespace TestShaderRDAndCacheHardening
 

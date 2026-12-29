@@ -114,11 +114,13 @@ private:
 	};
 
 	// Vector will have the size of SHADER_STAGE_MAX and unused stages will have empty strings.
+	void _compile_variant_impl(uint32_t p_variant, CompileData p_data, bool p_skip_mobile_gate);
 	void _compile_variant(uint32_t p_variant, CompileData p_data);
 
 	void _initialize_version(Version *p_version);
 	void _clear_version(Version *p_version);
 	void _compile_version_start(Version *p_version, int p_group);
+	void _cleanup_failed_optional_group(Version *p_version, int p_group);
 	bool _compile_version_end(Version *p_version, int p_group, bool p_optional = false);
 	void _compile_ensure_finished(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
@@ -197,7 +199,9 @@ private:
 	String _version_get_sha1(Version *p_version) const;
 	String _get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name);
 	String _get_cache_file_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir);
+	void _load_variant_from_cache_impl(uint32_t p_variant, CompileData p_data, bool p_skip_mobile_gate);
 	void _load_variant_from_cache(uint32_t p_variant, CompileData p_data);
+	bool _load_group_cache_bytes(Version *p_version, int p_group);
 	bool _load_from_cache(Version *p_version, int p_group);
 	void _save_to_cache(Version *p_version, int p_group);
 	void _initialize_cache();
@@ -269,6 +273,7 @@ public:
 	void version_start_group_compile(RID p_version, int p_group);
 	bool version_is_group_compile_done(RID p_version, int p_group);
 	bool version_finish_group_compile(RID p_version, int p_group, bool p_optional = false);
+	bool version_compile_group_sync_optional(RID p_version, int p_group);
 	void version_poll_finish_completed_groups(RID p_version);
 	bool version_is_group_enabled(RID p_version, int p_group);
 	bool is_group_enabled(int p_group) const;

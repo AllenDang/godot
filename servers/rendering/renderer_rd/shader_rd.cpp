@@ -102,13 +102,17 @@ struct MobileShaderCompileGate {
 };
 
 struct MobileShaderCompileGuard {
-	MobileShaderCompileGate &gate;
-	explicit MobileShaderCompileGuard(MobileShaderCompileGate &p_gate) :
+	MobileShaderCompileGate *gate = nullptr;
+	explicit MobileShaderCompileGuard(MobileShaderCompileGate *p_gate) :
 			gate(p_gate) {
-		gate.acquire();
+		if (gate) {
+			gate->acquire();
+		}
 	}
 	~MobileShaderCompileGuard() {
-		gate.release();
+		if (gate) {
+			gate->release();
+		}
 	}
 	MobileShaderCompileGuard(const MobileShaderCompileGuard &) = delete;
 	MobileShaderCompileGuard &operator=(const MobileShaderCompileGuard &) = delete;
@@ -541,7 +545,7 @@ Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, Compil
 	return stage_sources;
 }
 
-void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
+void ShaderRD::_compile_variant_impl(uint32_t p_variant, CompileData p_data, bool p_skip_mobile_gate) {
 	uint32_t variant = group_to_variant_map[p_data.group][p_variant];
 	if (!variants_enabled[variant]) {
 		return; // Variant is disabled, return.
@@ -549,7 +553,9 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 
 	{
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
-		MobileShaderCompileGuard mobile_compile_guard(get_mobile_shader_compile_gate());
+		MobileShaderCompileGuard mobile_compile_guard(p_skip_mobile_gate ? nullptr : &get_mobile_shader_compile_gate());
+#else
+		(void)p_skip_mobile_gate;
 #endif
 
 		Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
@@ -579,6 +585,10 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 #if defined(ANDROID_ENABLED)
 	_android_maybe_purge_shader_heap();
 #endif
+}
+
+void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
+	_compile_variant_impl(p_variant, p_data, false);
 }
 
 Vector<String> ShaderRD::version_build_variant_stage_sources(RID p_version, int p_variant) {
@@ -1097,7 +1107,7 @@ void ShaderRD::_rollback_cache_load(Vector<RID> &r_variants, Vector<Vector<uint8
 	}
 }
 
-void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) {
+void ShaderRD::_load_variant_from_cache_impl(uint32_t p_variant, CompileData p_data, bool p_skip_mobile_gate) {
 	uint32_t variant = group_to_variant_map[p_data.group][p_variant];
 	if (!variants_enabled[variant]) {
 		if (p_data.version->variants[variant].is_valid()) {
@@ -1110,7 +1120,7 @@ void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) 
 	RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_data.version->variant_data[variant], p_data.version->variants[variant], immutable_samplers);
 	if (shader.is_null()) {
 		p_data.version->group_loaded_from_cache.write[p_data.group] = false;
-		_compile_variant(p_variant, p_data);
+		_compile_variant_impl(p_variant, p_data, p_skip_mobile_gate);
 	} else {
 		p_data.version->variants.write[variant] = shader;
 		if (variant < (uint32_t)p_data.version->variant_compiled.size()) {
@@ -1119,7 +1129,11 @@ void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) 
 	}
 }
 
-bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
+void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) {
+	_load_variant_from_cache_impl(p_variant, p_data, false);
+}
+
+bool ShaderRD::_load_group_cache_bytes(Version *p_version, int p_group) {
 	String api_safe_name = String(RD::get_singleton()->get_device_api_name()).validate_filename().to_lower();
 
 	auto try_load_from_dir = [&](bool p_user_dir) -> bool {
@@ -1178,6 +1192,13 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 	if (!loaded) {
 		const String &sha1 = _version_get_sha1(p_version);
 		print_verbose(vformat("Shader cache miss for %s", name.path_join(group_sha256[p_group]).path_join(sha1)));
+		return false;
+	}
+	return true;
+}
+
+bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
+	if (!_load_group_cache_bytes(p_version, p_group)) {
 		return false;
 	}
 
@@ -1260,6 +1281,32 @@ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 	p_version->group_loaded_from_cache.write[p_group] = false;
 }
 
+void ShaderRD::_cleanup_failed_optional_group(Version *p_version, int p_group) {
+	// Optional/lazy group failure: clean up ONLY this group's variants and leave
+	// sibling compiled groups and p_version->valid completely intact.
+	RD *rd = RD::get_singleton();
+	for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
+		int variant_id = group_to_variant_map[p_group][i];
+		if (variant_id < p_version->variants.size() && p_version->variants[variant_id].is_valid()) {
+			if (!(rd && rd->native_immutable_resource_is_held(p_version->variants[variant_id]))) {
+				if (rd) {
+					rd->free_rid(p_version->variants[variant_id]);
+				}
+				p_version->variants.write[variant_id] = RID();
+			}
+		}
+		if (variant_id < p_version->variant_data.size()) {
+			p_version->variant_data.write[variant_id].clear();
+		}
+		if (variant_id < p_version->variant_compiled.size()) {
+			p_version->variant_compiled.write[variant_id] = 0;
+		}
+	}
+	if (p_group < p_version->groups_enabled.size()) {
+		p_version->groups_enabled.write[p_group] = false;
+	}
+}
+
 bool ShaderRD::_compile_version_end(Version *p_version, int p_group, bool p_optional) {
 	if (p_version->group_compilation_tasks.size() <= p_group || p_version->group_compilation_tasks[p_group] == 0) {
 		return p_version->valid;
@@ -1283,29 +1330,7 @@ bool ShaderRD::_compile_version_end(Version *p_version, int p_group, bool p_opti
 
 	if (!all_valid) {
 		if (p_optional) {
-			// Optional/lazy group failure: clean up ONLY this group's variants and leave
-			// sibling compiled groups and p_version->valid completely intact.
-			RD *rd = RD::get_singleton();
-			for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
-				int variant_id = group_to_variant_map[p_group][i];
-				if (variant_id < p_version->variants.size() && p_version->variants[variant_id].is_valid()) {
-					if (!(rd && rd->native_immutable_resource_is_held(p_version->variants[variant_id]))) {
-						if (rd) {
-							rd->free_rid(p_version->variants[variant_id]);
-						}
-						p_version->variants.write[variant_id] = RID();
-					}
-				}
-				if (variant_id < p_version->variant_data.size()) {
-					p_version->variant_data.write[variant_id].clear();
-				}
-				if (variant_id < p_version->variant_compiled.size()) {
-					p_version->variant_compiled.write[variant_id] = 0;
-				}
-			}
-			if (p_group < p_version->groups_enabled.size()) {
-				p_version->groups_enabled.write[p_group] = false;
-			}
+			_cleanup_failed_optional_group(p_version, p_group);
 			return false;
 		}
 		// Wait for any sibling groups still executing on WorkerThreadPool before
@@ -1724,6 +1749,103 @@ bool ShaderRD::version_finish_group_compile(RID p_version, int p_group, bool p_o
 		return false;
 	}
 	return _compile_version_end(version, p_group, p_optional);
+}
+
+bool ShaderRD::version_compile_group_sync_optional(RID p_version, int p_group) {
+	ERR_FAIL_INDEX_V(p_group, group_enabled.size(), false);
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL_V(version, false);
+
+	MutexLock lock(*version->mutex);
+	if (version->groups_enabled.size() < group_enabled.size()) {
+		version->groups_enabled.resize_initialized(group_enabled.size());
+	}
+	if (version->dirty || version->variants.is_empty()) {
+		return false;
+	}
+	if (p_group < version->group_compilation_tasks.size() && version->group_compilation_tasks[p_group] != 0) {
+		// Optional lazy groups must never block waiting on WorkerThreadPool here
+		// (caller may hold RD::_thread_safe_ recursively).
+		return false;
+	}
+	if (_version_group_enabled(version, p_group)) {
+		for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
+			const int variant_id = group_to_variant_map[p_group][i];
+			if (!variants_enabled[variant_id]) {
+				continue;
+			}
+			if (variant_id >= version->variants.size() || version->variants[variant_id].is_null() ||
+					variant_id >= version->variant_compiled.size() || version->variant_compiled[variant_id] == 0) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	version->groups_enabled.write[p_group] = true;
+	if (p_group >= version->group_loaded_from_cache.size()) {
+		version->group_loaded_from_cache.resize_initialized(group_enabled.size());
+	}
+
+	CompileData compile_data;
+	compile_data.version = version;
+	compile_data.group = p_group;
+
+	const uint32_t variant_count = group_to_variant_map[p_group].size();
+	bool loaded_from_cache = false;
+#if ENABLE_SHADER_CACHE
+	if (shader_cache_user_dir_valid || shader_cache_res_dir_valid) {
+		loaded_from_cache = _load_group_cache_bytes(version, p_group);
+	}
+#endif
+	version->group_loaded_from_cache.write[p_group] = loaded_from_cache;
+
+	// Run directly on the calling thread with MobileShaderCompileGate skipped:
+	// avoids both WorkerThreadPool -> RD::_thread_safe_ self-deadlock and
+	// MobileShaderCompileGate <-> RD::_thread_safe_ ABBA lock inversion.
+	if (loaded_from_cache) {
+		for (uint32_t i = 0; i < variant_count; i++) {
+			_load_variant_from_cache_impl(i, compile_data, /*p_skip_mobile_gate=*/true);
+		}
+	} else {
+		for (uint32_t i = 0; i < variant_count; i++) {
+			_compile_variant_impl(i, compile_data, /*p_skip_mobile_gate=*/true);
+		}
+	}
+
+	bool all_valid = true;
+	for (uint32_t i = 0; i < variant_count; i++) {
+		const int variant_id = group_to_variant_map[p_group][i];
+		if (!variants_enabled[variant_id]) {
+			continue;
+		}
+		if (variant_id >= version->variants.size() || version->variants[variant_id].is_null() ||
+				variant_id >= version->variant_compiled.size() || version->variant_compiled[variant_id] == 0) {
+			all_valid = false;
+			break;
+		}
+	}
+
+	if (!all_valid) {
+		_cleanup_failed_optional_group(version, p_group);
+		return false;
+	}
+
+#if ENABLE_SHADER_CACHE
+	if (shader_cache_user_dir_valid && !version->group_loaded_from_cache[p_group]) {
+		_save_to_cache(version, p_group);
+	}
+#endif
+
+	for (uint32_t i = 0; i < variant_count; i++) {
+		const int variant_id = group_to_variant_map[p_group][i];
+		if (variant_id < version->variant_data.size()) {
+			version->variant_data.write[variant_id].clear();
+		}
+	}
+
+	version->valid = true;
+	return true;
 }
 
 void ShaderRD::version_poll_finish_completed_groups(RID p_version) {
