@@ -474,10 +474,48 @@ MDRenderPass::MDRenderPass(LocalVector<MDAttachment> &&p_attachments, LocalVecto
 			}
 		}
 
+		struct ColorSlotState {
+			MTL::PixelFormat format = MTL::PixelFormatInvalid;
+			uint32_t samples = 0;
+			uint32_t last_subpass = 0;
+			bool transient = false;
+		};
+		ColorSlotState slot_states[MAX_COLOR_ATTACHMENT_COUNT];
 		uint32_t color_slot_count = 0;
+		bool can_assign_slots = true;
+		uint32_t assigned_slots[64];
+		LocalVector<uint32_t> assigned_slots_overflow;
+		uint8_t aliased_flags[64];
+		LocalVector<uint8_t> aliased_flags_overflow;
+		uint32_t *slot_out = attachments.size() <= 64 ? assigned_slots : (assigned_slots_overflow.resize(attachments.size()), assigned_slots_overflow.ptr());
+		uint8_t *alias_out = attachments.size() <= 64 ? aliased_flags : (aliased_flags_overflow.resize(attachments.size()), aliased_flags_overflow.ptr());
+		for (uint32_t i = 0; i < attachments.size(); i++) {
+			slot_out[i] = UINT32_MAX;
+			alias_out[i] = 0;
+		}
+
+		// Collect attachments referenced by any resolve op (source or target) so they are
+		// never marked transient or aliased onto another attachment's tile slot.
+		auto is_resolve_attachment = [&](uint32_t p_att_idx) -> bool {
+			for (uint32_t s = 0; s < subpasses.size(); s++) {
+				const MDSubpass &sp = subpasses[s];
+				for (uint32_t c = 0; c < sp.resolve_references.size(); c++) {
+					if (sp.resolve_references[c].attachment == p_att_idx) {
+						return true;
+					}
+					if (sp.resolve_references[c].attachment != RDD::AttachmentReference::UNUSED &&
+							c < sp.color_references.size() && sp.color_references[c].attachment == p_att_idx) {
+						return true;
+					}
+				}
+			}
+			return false;
+		};
+
 		for (uint32_t i = 0; i < attachments.size() && can_fuse; i++) {
 			const MDAttachment &att = attachments[i];
-			if (att.getFirstUseSubpassIndex() == UINT32_MAX) {
+			const uint32_t first_sp = att.getFirstUseSubpassIndex();
+			if (first_sp == UINT32_MAX) {
 				continue;
 			}
 			if (common_samples == 0) {
@@ -486,21 +524,52 @@ MDRenderPass::MDRenderPass(LocalVector<MDAttachment> &&p_attachments, LocalVecto
 				can_fuse = false;
 				break;
 			}
-			if (att.type & MDAttachmentType::Color) {
-				color_slot_count++;
+			if (!(att.type & MDAttachmentType::Color)) {
+				continue;
 			}
-		}
-
-		if (can_fuse && color_slot_count <= MAX_COLOR_ATTACHMENT_COUNT) {
-			is_tile_fused = true;
-			fused_depth_stencil_attachment = unique_ds_att;
-			uint32_t next_slot = 0;
-			for (MDAttachment &att : attachments) {
-				if (att.getFirstUseSubpassIndex() != UINT32_MAX && (att.type & MDAttachmentType::Color)) {
-					att.metal_color_slot = next_slot++;
+			const uint32_t last_sp = att.getLastUseSubpassIndex();
+			const bool is_transient = att.loadAction != MTL::LoadActionLoad &&
+					att.storeAction != MTL::StoreActionStore &&
+					!is_resolve_attachment(i);
+			uint32_t chosen_slot = UINT32_MAX;
+			if (is_transient) {
+				// Reuse a freed transient color slot whose lifetime ended before this
+				// attachment begins, requiring exact Metal pixel format and sample match.
+				for (uint32_t s = 0; s < color_slot_count; s++) {
+					if (slot_states[s].transient &&
+							slot_states[s].last_subpass < first_sp &&
+							slot_states[s].samples == att.samples &&
+							slot_states[s].format == att.format) {
+						chosen_slot = s;
+						slot_states[s].last_subpass = MAX(slot_states[s].last_subpass, last_sp);
+						alias_out[i] = 1;
+						break;
+					}
 				}
 			}
-			fused_color_count = next_slot;
+			if (chosen_slot == UINT32_MAX) {
+				if (color_slot_count < MAX_COLOR_ATTACHMENT_COUNT) {
+					chosen_slot = color_slot_count++;
+					slot_states[chosen_slot] = { att.format, att.samples, last_sp, is_transient };
+				} else {
+					can_assign_slots = false;
+					color_slot_count++;
+				}
+			}
+			slot_out[i] = chosen_slot;
+		}
+
+		if (can_fuse && can_assign_slots && color_slot_count <= MAX_COLOR_ATTACHMENT_COUNT) {
+			is_tile_fused = true;
+			fused_depth_stencil_attachment = unique_ds_att;
+			for (uint32_t i = 0; i < attachments.size(); i++) {
+				MDAttachment &att = attachments[i];
+				if (att.getFirstUseSubpassIndex() != UINT32_MAX && (att.type & MDAttachmentType::Color)) {
+					att.metal_color_slot = slot_out[i];
+					att.metal_color_slot_aliased = (alias_out[i] != 0);
+				}
+			}
+			fused_color_count = color_slot_count;
 		}
 	}
 }
@@ -763,7 +832,7 @@ void MDCommandBufferBase::_render_clear_render_area() {
 	if (pass.is_tile_fused) {
 		for (uint32_t idx = 0; idx < pass.attachments.size(); idx++) {
 			const MDAttachment &att = pass.attachments[idx];
-			if (att.getFirstUseSubpassIndex() == UINT32_MAX || !(att.type & MDAttachmentType::Color) || att.metal_color_slot == UINT32_MAX) {
+			if (att.getFirstUseSubpassIndex() == UINT32_MAX || !(att.type & MDAttachmentType::Color) || att.metal_color_slot == UINT32_MAX || att.metal_color_slot_aliased) {
 				continue;
 			}
 			const MDSubpass &first_sp = pass.subpasses[att.getFirstUseSubpassIndex()];

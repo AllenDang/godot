@@ -2393,13 +2393,19 @@ bool RenderingDeviceDriverMetal::shader_prewarm_libraries_async(ShaderID p_shade
 		shader->collect_libraries(lib_a, lib_b);
 	}
 	const bool is_render = !is_compute;
+	// Match shader_create_from_container (~line 2596): uses_framebuffer_fetch fragment shaders
+	// retain unremapped base MSL where [[color(0)]] output/input types can collide
+	// (e.g. Flora*SubpassResolve) and are only valid after _get_or_create_remapped_frag_library()
+	// runs in render_pipeline_create(). Skip async base-MSL prewarm for lib_b while keeping
+	// lib_a (vertex) prewarm active and leaving all_loaded accurate.
+	const bool skip_frag_prewarm = is_render && shader->uses_framebuffer_fetch;
 	bool all_loaded = true;
 	if (lib_a && !lib_a->is_library_loaded()) {
 		lib_a->start_async_compile(_async_prewarm_group);
 		_track_warm_lazy_library(lib_a, is_render);
 		all_loaded = false;
 	}
-	if (lib_b && !lib_b->is_library_loaded()) {
+	if (!skip_frag_prewarm && lib_b && !lib_b->is_library_loaded()) {
 		lib_b->start_async_compile(_async_prewarm_group);
 		_track_warm_lazy_library(lib_b, is_render);
 		all_loaded = false;
@@ -7333,6 +7339,10 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			}
 		}
 	} else {
+		if (shader->uses_framebuffer_fetch && in_slot_count > 0) {
+			WARN_PRINT_ONCE(vformat("Metal: shader '%s' uses framebuffer fetch in subpass %d of a non-tile-fused render pass (%d attachments, %d subpass colors, %d inputs). Apple Tile Imageblock fusion was disabled (e.g. >%d distinct incompatible color slots); input attachment reads may fail validation.",
+					shader->name.get_data(), p_render_subpass, pass->attachments.size(), out_slot_count, in_slot_count, MAX_COLOR_ATTACHMENT_COUNT));
+		}
 		for (uint32_t i = 0; i < out_slot_count; i++) {
 			if (subpass.color_references[i].attachment != AttachmentReference::UNUSED) {
 				out_slot_remap[i] = i;

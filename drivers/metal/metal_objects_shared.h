@@ -546,6 +546,7 @@ private:
 public:
 	uint32_t index = 0;
 	uint32_t metal_color_slot = UINT32_MAX;
+	bool metal_color_slot_aliased = false;
 	MTL::PixelFormat format = MTL::PixelFormatInvalid;
 	MDAttachmentType type = MDAttachmentType::None;
 	MTL::LoadAction loadAction = MTL::LoadActionDontCare;

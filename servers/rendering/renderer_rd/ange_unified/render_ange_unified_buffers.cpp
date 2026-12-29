@@ -249,33 +249,6 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_allocated(render_buffers->get_base_data_format());
 
-	if (p_output.is_valid() && tile_color.is_null()) {
-		RD::TextureFormat tf;
-		tf.format = allocated_color_format;
-		tf.width = allocated_size.x;
-		tf.height = allocated_size.y;
-		tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
-		tf.is_discardable = true;
-		tile_color = RD::get_singleton()->texture_create(tf, RD::TextureView());
-		RD::get_singleton()->set_resource_name(tile_color, "Unified transient SceneColor");
-	}
-	const bool use_transient_lit = (p_fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT);
-	if (use_transient_lit && lit_color.is_null()) {
-		RD::TextureFormat tf;
-		tf.format = allocated_color_format;
-		tf.width = allocated_size.x;
-		tf.height = allocated_size.y;
-		tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
-		tf.is_discardable = true;
-		if (allocated_views > 1) {
-			tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
-			tf.array_layers = allocated_views;
-		}
-		lit_color = RD::get_singleton()->texture_create(tf, RD::TextureView());
-		RD::get_singleton()->set_resource_name(lit_color, "Unified transient LitColor");
-	}
-	const RID color_tex = p_output.is_valid() ? tile_color : render_buffers->get_internal_texture();
-	const RID active_lit_tex = use_transient_lit ? lit_color : RID();
 	const RID depth_tex = render_buffers->get_depth_texture();
 	RID vis_tex;
 	RID vel_tex;
@@ -294,14 +267,57 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		}
 	}
 
+	const bool hw_depth_input = SceneShaderAngeUnified::use_hw_depth_input();
 	const bool coverage_resolve = p_use_flora && !p_flora_desktop_compute && render_buffers->get_flora_coverage_resolve_callback().is_valid();
 	const uint32_t views = render_buffers->get_view_count();
-	const uint32_t fb_idx = (p_output.is_valid() ? 1u : 0u) | (p_use_flora ? 2u : 0u) |
+	// Hard-cap total color attachments at 8 (Metal MAX_COLOR_ATTACHMENT_COUNT and RD clear-flag limit)
+	// so Apple Tile Imageblock fusion remains active for FloraSubpassResolve on iPhone/iPad.
+	// Drop optional tail output first, then transient LitColor; both fall back cleanly to separate passes.
+	const bool will_have_flora_vis = p_use_flora && vis_tex.is_valid();
+	const bool will_have_flora_vel = will_have_flora_vis && vel_tex.is_valid();
+	uint32_t color_att_count = 4u + (hw_depth_input ? 0u : 1u) +
+			(will_have_flora_vis ? 1u : 0u) + (will_have_flora_vel ? 1u : 0u) +
+			(compact_normal.is_valid() ? 1u : 0u);
+	const bool use_output_att = p_output.is_valid() && color_att_count < 8u;
+	if (use_output_att) {
+		color_att_count++;
+	}
+	const bool use_transient_lit = (p_fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT) && color_att_count < 8u;
+
+	if (use_output_att && tile_color.is_null()) {
+		RD::TextureFormat tf;
+		tf.format = allocated_color_format;
+		tf.width = allocated_size.x;
+		tf.height = allocated_size.y;
+		tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+		tf.is_discardable = true;
+		tile_color = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		RD::get_singleton()->set_resource_name(tile_color, "Unified transient SceneColor");
+	}
+	if (use_transient_lit && lit_color.is_null()) {
+		RD::TextureFormat tf;
+		tf.format = allocated_color_format;
+		tf.width = allocated_size.x;
+		tf.height = allocated_size.y;
+		tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+		tf.is_discardable = true;
+		if (allocated_views > 1) {
+			tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
+			tf.array_layers = allocated_views;
+		}
+		lit_color = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		RD::get_singleton()->set_resource_name(lit_color, "Unified transient LitColor");
+	}
+	const RID color_tex = use_output_att ? tile_color : render_buffers->get_internal_texture();
+	const RID active_lit_tex = use_transient_lit ? lit_color : RID();
+	const RID active_output = use_output_att ? p_output : RID();
+	const uint32_t active_fog_mode = use_transient_lit ? p_fog_subpass_mode : (p_fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT ? uint32_t(TILE_FOG_SUBPASS_NONE) : p_fog_subpass_mode);
+	const uint32_t fb_idx = (use_output_att ? 1u : 0u) | (p_use_flora ? 2u : 0u) |
 			(p_flora_desktop_compute ? 4u : 0u) | (p_flora_has_velocity ? 8u : 0u) |
 			(coverage_resolve ? 16u : 0u) | ((curr_depth_ping & 1u) << 5) | (uint32_t(p_water_input) << 6) |
-			((p_fog_subpass_mode & 3u) << 7);
+			((active_fog_mode & 3u) << 7);
 	MainFBCacheEntry &ce = cached_main_fb[fb_idx];
-	if (ce.fb.is_valid() && ce.output == p_output && ce.color_tex == color_tex && ce.depth_tex == depth_tex &&
+	if (ce.fb.is_valid() && ce.output == active_output && ce.color_tex == color_tex && ce.depth_tex == depth_tex &&
 			ce.gbuf0_rid == gbuf0 && ce.vis_tex == vis_tex && ce.vel_tex == vel_tex && ce.lit_color_rid == active_lit_tex &&
 			ce.views == views && RD::get_singleton()->framebuffer_is_valid(ce.fb)) {
 		if (r_tile_subpass) {
@@ -318,7 +334,6 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	textures.push_back(gbuf0); // 1: GBuf0
 	textures.push_back(gbuf1); // 2: GBuf1
 	textures.push_back(gbuf2); // 3: GBuf2
-	const bool hw_depth_input = SceneShaderAngeUnified::use_hw_depth_input();
 	if (!hw_depth_input) {
 		textures.push_back(gbuf_depth[curr_depth_ping]); // 4: GBufDepth
 	}
@@ -341,9 +356,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		textures.push_back(compact_normal);
 	}
 	int output_att = -1;
-	if (p_output.is_valid()) {
+	if (use_output_att) {
 		output_att = textures.size();
-		textures.push_back(p_output);
+		textures.push_back(active_output);
 	}
 	int lit_color_att = -1;
 	if (use_transient_lit) {
@@ -400,16 +415,16 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	// - DUAL_SRC: single color attachment {0} so Vulkan allows dualSrcBlend even with compact_normal.
 	// - METAL_FBFETCH: reads/writes {0} via Apple tile imageblock [[color(0)]], 0 extra slots/bpp.
 	// - TRANSIENT_LIT: reads transient lit_color -> writes SceneColor {0} after GBuf0/1 expire (<=160 bpp live).
-	const bool has_fog_subpass = (p_fog_subpass_mode != TILE_FOG_SUBPASS_NONE);
+	const bool has_fog_subpass = (active_fog_mode != TILE_FOG_SUBPASS_NONE);
 	RD::FramebufferPass pass_fog;
 	if (has_fog_subpass) {
-		if (p_fog_subpass_mode == TILE_FOG_SUBPASS_DUAL_SRC) {
+		if (active_fog_mode == TILE_FOG_SUBPASS_DUAL_SRC) {
 			pass_fog.input_attachments.push_back(1);
 			pass_fog.input_attachments.push_back(2);
 			pass_fog.input_attachments.push_back(3);
 			pass_fog.input_attachments.push_back(4);
 		} else {
-			pass_fog.input_attachments.push_back(p_fog_subpass_mode == TILE_FOG_SUBPASS_METAL_FBFETCH ? 0 : lit_color_att);
+			pass_fog.input_attachments.push_back(active_fog_mode == TILE_FOG_SUBPASS_METAL_FBFETCH ? 0 : lit_color_att);
 			pass_fog.input_attachments.push_back(3);
 			pass_fog.input_attachments.push_back(4);
 		}
@@ -529,7 +544,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		passes.push_back(output);
 	}
 	RID fb = FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, views);
-	ce = { fb, color_tex, depth_tex, gbuf0, vis_tex, vel_tex, active_lit_tex, p_output, views, forward_subpass, tile_subpass };
+	ce = { fb, color_tex, depth_tex, gbuf0, vis_tex, vel_tex, active_lit_tex, active_output, views, forward_subpass, tile_subpass };
 	if (r_tile_subpass) {
 		*r_tile_subpass = tile_subpass;
 	}

@@ -2102,7 +2102,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	// PowerVR (ImgTec) Vulkan drivers silently drop the final subpass color write when
 	// Tonemap is merged into the main render pass. Fall back to a separate post-process
 	// and tonemap pass on ImgTec, matching the FloraTileVis workaround.
+	// Also cap the fused main multipass FB at 8 color attachments (Metal MAX_COLOR_ATTACHMENT_COUNT
+	// and RD clear-flag limit); dropping optional tile_output falls back cleanly to the separate
+	// tonemap pass so Metal keeps Apple Tile Imageblock fusion active for FloraSubpassResolve.
+	const uint32_t main_pass_base_color_count = 4u + (hw_depth_input ? 0u : 1u) +
+			(use_flora_tile_vis ? (1u + (flora_has_velocity && !flora_desktop_compute ? 1u : 0u)) : 0u) +
+			(compact_export ? 1u : 0u);
 	const bool tile_output = RD::get_singleton()->get_device_vendor_name() != "ImgTec" &&
+			main_pass_base_color_count < 8u &&
 			!is_reflection_probe && !is_multiview && !use_msaa && !load_color &&
 			!copy_canvas && !defer_fog && !flora_desktop_compute && !motion_vectors_required &&
 			!separate_transparents && !has_after_dof_alpha && !screen_gi && !scene_state.used_screen_texture &&
@@ -2474,10 +2481,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		} else if (tile_fog_mode == AngeGpuDriverQuirks::TILE_FOG_DUAL_SRC && compact_export) {
 			fog_subpass_mode = TILE_FOG_SUBPASS_DUAL_SRC;
 		}
-		// Guard against exceeding 8 color clear attachments on rare !hw_depth_input + flora + vel + compact + lit_color layouts.
-		const uint32_t base_clear_count = 4u + (hw_depth_input ? 0u : 1u) +
-				(use_flora_tile_vis ? (1u + (flora_has_velocity && !flora_desktop_compute ? 1u : 0u)) : 0u) +
-				(compact_export ? 1u : 0u) + (tile_output ? 1u : 0u);
+		// Guard against exceeding 8 color clear attachments on !hw_depth_input + flora + vel + compact + lit_color layouts.
+		const uint32_t base_clear_count = main_pass_base_color_count + (tile_output ? 1u : 0u);
 		const bool active_deferred_fog = deferred_tile_fog && !(fog_subpass_mode == TILE_FOG_SUBPASS_TRANSIENT_LIT && base_clear_count >= 8u);
 		if (!active_deferred_fog) {
 			fog_subpass_mode = TILE_FOG_SUBPASS_NONE;

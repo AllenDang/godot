@@ -53,6 +53,15 @@
 #error Instance64 compact records do not support motion history.
 #endif
 
+// Mode flags packed into push constant mode_flags (keeps PushConstant at 32 bytes).
+// Used by MODE_INIT / MODE_FINALIZE / MODE_INIT_FINALIZE so all 8 INIT, 5 FINALIZE,
+// and 8 INIT_FINALIZE permutations collapse into 1 shader variant each.
+const uint MODE_FLAG_EMPTY = 1u << 0;
+const uint MODE_FLAG_NO_MOTION = 1u << 1;
+const uint MODE_FLAG_AUX_PARAMS = 1u << 2;
+const uint MODE_FLAG_INSTANCE64 = 1u << 3;
+const uint MODE_FLAGS_MASK = 0x0fu;
+
 // Instance192 only. All bindings and proof data are retained by the K owner.
 // Binding 3 is the original selected Count; 8..11 are its four original gates.
 // Each is resolved independently by the original owner. Readonly source blocks
@@ -159,7 +168,7 @@ layout(push_constant, std430) uniform Params {
 	uint surface_count;
 	uint record_base;
 	uint record_count;
-	uint reserved0;
+	uint mode_flags;
 	uint reserved1;
 }
 params;
@@ -446,13 +455,31 @@ void initialize_guard() {
 		}
 	}
 	uint initial_fault = 0u;
+	bool flag_empty = (params.mode_flags & MODE_FLAG_EMPTY) != 0u;
+	bool flag_no_motion = (params.mode_flags & MODE_FLAG_NO_MOTION) != 0u;
+	bool flag_aux_params = (params.mode_flags & MODE_FLAG_AUX_PARAMS) != 0u;
+	bool flag_instance64 = (params.mode_flags & MODE_FLAG_INSTANCE64) != 0u;
+	uint expected_profile = flag_instance64 ? 6u : 1u;
 #ifdef MODE_EMPTY
-	if (params.capacity != 0u) {
+	flag_empty = true;
+#endif
+#ifdef MOTION_DISABLED
+	flag_no_motion = true;
+#endif
+#ifdef AUX_PARAMS_ENABLED
+	flag_aux_params = true;
+#endif
+#ifdef INSTANCE64_COMPACT
+	flag_instance64 = true;
+	expected_profile = 6u;
+#endif
+	if (flag_empty && params.capacity != 0u) {
 		initial_fault |= COUNT_FAULT;
 	}
-#endif
 	if (!valid_surface_span() || params.capacity > (1u << 20u) ||
-			params.reserved0 != 0u || params.reserved1 != 0u) {
+			(params.mode_flags & ~MODE_FLAGS_MASK) != 0u ||
+			(flag_instance64 && !flag_no_motion) ||
+			params.reserved1 != 0u) {
 		initial_fault |= META_FAULT;
 	}
 	if (uint(output_meta.words.length()) < 8u) {
@@ -467,7 +494,7 @@ void initialize_guard() {
 		if (scratch.words[0] > params.capacity || scratch.words[4] != params.capacity) {
 			initial_fault |= COUNT_FAULT;
 		}
-		if (scratch.words[1] != 0u || scratch.words[2] != 0u || scratch.words[5] != EXPECTED_PROFILE ||
+		if (scratch.words[1] != 0u || scratch.words[2] != 0u || scratch.words[5] != expected_profile ||
 				scratch.words[6] != params.sequence_low || scratch.words[7] != params.sequence_high) {
 			initial_fault |= META_FAULT;
 		}
@@ -500,25 +527,21 @@ void initialize_guard() {
 	} else if (source_instance_gate.words[proof.source_gate_words.w] != 0u) {
 		initial_fault |= SOURCE_FAULT;
 	}
-#ifdef MOTION_DISABLED
-	if (proof.options.x != 0u) {
+	if (flag_no_motion && proof.options.x != 0u) {
 		initial_fault |= META_FAULT;
 	}
-#endif
-#ifdef AUX_PARAMS_ENABLED
-	if (proof.options.y != 1u) {
+	if (flag_aux_params) {
+		if (proof.options.y != 1u) {
+			initial_fault |= META_FAULT;
+		}
+	} else {
+		if (proof.options.y != 0u) {
+			initial_fault |= META_FAULT;
+		}
+	}
+	if (flag_instance64 && mesh_variant_count != 0u) {
 		initial_fault |= META_FAULT;
 	}
-#else
-	if (proof.options.y != 0u) {
-		initial_fault |= META_FAULT;
-	}
-#endif
-#ifdef INSTANCE64_COMPACT
-	if (mesh_variant_count != 0u) {
-		initial_fault |= META_FAULT;
-	}
-#endif
 	const uint SOFT_BOUNDS_CULL_FLAG = 1u;
 	bool multi_mesh_invalid = mesh_variant_count != 0u &&
 			(mesh_variant_count < 2u || mesh_variant_count > MAX_MESH_VARIANTS ||

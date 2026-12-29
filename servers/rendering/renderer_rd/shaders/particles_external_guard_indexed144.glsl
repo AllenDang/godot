@@ -55,6 +55,13 @@
 #error Empty packets already omit segment and motion buffers.
 #endif
 
+// Mode flags packed into push constant mode_flags (keeps PushConstant at 32 bytes).
+// Used by MODE_INIT / MODE_FINALIZE / MODE_INIT_FINALIZE so all 3 INIT, 3 FINALIZE,
+// and 3 INIT_FINALIZE permutations collapse into 1 shader variant each.
+const uint MODE_FLAG_EMPTY = 1u << 0;
+const uint MODE_FLAG_NO_MOTION = 1u << 1;
+const uint MODE_FLAGS_MASK = 0x03u;
+
 // K05 INDEXED_144 ribbon/trail external output guard.
 // Enforces Float144 finite normal/zero floats, interval-widened world & host-local
 // bounds containment, quad index bounds (< 4 * active_segments), and A05
@@ -171,7 +178,7 @@ layout(push_constant, std430) uniform Params {
 	uint surface_count;
 	uint segment_base;
 	uint segment_count;
-	uint reserved0;
+	uint mode_flags;
 	uint reserved1;
 }
 params;
@@ -381,18 +388,24 @@ void initialize_guard() {
 	scratch.words[11] = params.surface_count;
 
 	uint initial_fault = 0u;
+	bool flag_empty = (params.mode_flags & MODE_FLAG_EMPTY) != 0u;
+	bool flag_no_motion = (params.mode_flags & MODE_FLAG_NO_MOTION) != 0u;
 #ifdef MODE_EMPTY
-	if (params.capacity != 0u) {
-		initial_fault |= COUNT_FAULT;
-	}
+	flag_empty = true;
 #endif
 #ifdef MOTION_DISABLED
-	if (proof.options.x != 0u) {
+	flag_no_motion = true;
+#endif
+	if (flag_empty && params.capacity != 0u) {
+		initial_fault |= COUNT_FAULT;
+	}
+	if (flag_no_motion && proof.options.x != 0u) {
 		initial_fault |= META_FAULT;
 	}
-#endif
 	if (!valid_surface_span() || params.capacity > (1u << 18u) ||
-			params.reserved0 != 0u || params.reserved1 != 0u) {
+			(params.mode_flags & ~MODE_FLAGS_MASK) != 0u ||
+			(flag_empty && flag_no_motion) ||
+			params.reserved1 != 0u) {
 		initial_fault |= META_FAULT;
 	}
 	if (uint(output_meta.words.length()) < 8u) {
