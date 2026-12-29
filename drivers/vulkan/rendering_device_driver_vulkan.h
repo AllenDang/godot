@@ -1105,6 +1105,7 @@ public:
 	// ----- PIPELINE -----
 
 	virtual PipelineID compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) override final;
+	virtual void compute_pipelines_create_batch(VectorView<ShaderID> p_shaders, PipelineID *r_pipelines) override final;
 
 	/********************/
 	/**** RAYTRACING ****/

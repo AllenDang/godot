@@ -32,6 +32,53 @@
 
 #include "core/templates/local_vector.h"
 
+#include <atomic>
+
+namespace {
+std::atomic<uint32_t> g_scudo_purge_defer_depth{ 0u };
+std::atomic<bool> g_scudo_purge_pending{ false };
+std::atomic<RenderingDeviceDriver::ScudoPurgeFn> g_scudo_purge_cb{ nullptr };
+} // namespace
+
+void RenderingDeviceDriver::scudo_purge_register_callback(ScudoPurgeFn p_fn) {
+	if (p_fn == nullptr) {
+		return;
+	}
+	ScudoPurgeFn expected = nullptr;
+	g_scudo_purge_cb.compare_exchange_strong(expected, p_fn, std::memory_order_acq_rel);
+}
+
+void RenderingDeviceDriver::scudo_purge_defer_enter() {
+	g_scudo_purge_defer_depth.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+void RenderingDeviceDriver::scudo_purge_defer_exit() {
+	if (g_scudo_purge_defer_depth.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+		if (g_scudo_purge_pending.exchange(false, std::memory_order_acq_rel)) {
+			if (ScudoPurgeFn cb = g_scudo_purge_cb.load(std::memory_order_acquire)) {
+				cb();
+			}
+		}
+	}
+}
+
+bool RenderingDeviceDriver::scudo_purge_defer_record_if_active() {
+	if (g_scudo_purge_defer_depth.load(std::memory_order_acquire) > 0u) {
+		g_scudo_purge_pending.store(true, std::memory_order_release);
+		return true;
+	}
+	return false;
+}
+
+void RenderingDeviceDriver::compute_pipelines_create_batch(VectorView<ShaderID> p_shaders, PipelineID *r_pipelines) {
+	if (!r_pipelines) {
+		return;
+	}
+	for (uint32_t i = 0; i < p_shaders.size(); ++i) {
+		r_pipelines[i] = compute_pipeline_create(p_shaders[i], VectorView<PipelineSpecializationConstant>());
+	}
+}
+
 thread_local RenderingDeviceDriver::QueueCallReport *RenderingDeviceDriver::active_queue_call_report = nullptr;
 thread_local RenderingDeviceDriver::NativeSourceAdmission *RenderingDeviceDriver::active_native_source_admission = nullptr;
 

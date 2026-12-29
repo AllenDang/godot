@@ -147,6 +147,10 @@ static void _android_maybe_purge_shader_heap() {
 	if (engine != nullptr && engine->get_frames_drawn() > 2u) {
 		return;
 	}
+	RenderingDeviceDriver::scudo_purge_register_callback(&_android_shader_purge_scudo);
+	if (RenderingDeviceDriver::scudo_purge_defer_record_if_active()) {
+		return;
+	}
 	static std::atomic<uint32_t> s_cold_compile_counter{ 0 };
 	if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 7u) == 7u) {
 		_android_shader_purge_scudo();

@@ -1172,6 +1172,22 @@ public:
 	// ----- PIPELINE -----
 
 	virtual PipelineID compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) = 0;
+	virtual void compute_pipelines_create_batch(VectorView<ShaderID> p_shaders, PipelineID *r_pipelines);
+
+	// Scoped suppression of global Scudo M_PURGE_ALL during batched shader/PSO drains.
+	// Defers purges until the outermost scope exits, then flushes at most once.
+	using ScudoPurgeFn = void (*)();
+	static void scudo_purge_register_callback(ScudoPurgeFn p_fn);
+	static void scudo_purge_defer_enter();
+	static void scudo_purge_defer_exit();
+	static bool scudo_purge_defer_record_if_active();
+
+	struct ScopedScudoPurgeDefer {
+		ScopedScudoPurgeDefer() { RenderingDeviceDriver::scudo_purge_defer_enter(); }
+		~ScopedScudoPurgeDefer() { RenderingDeviceDriver::scudo_purge_defer_exit(); }
+		ScopedScudoPurgeDefer(const ScopedScudoPurgeDefer &) = delete;
+		ScopedScudoPurgeDefer &operator=(const ScopedScudoPurgeDefer &) = delete;
+	};
 
 	/********************/
 	/**** RAYTRACING ****/

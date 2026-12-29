@@ -8204,6 +8204,107 @@ bool RenderingDevice::compute_pipeline_is_valid(RID p_pipeline) {
 	return compute_pipeline_owner.owns(p_pipeline);
 }
 
+Error RenderingDevice::compute_pipelines_create_batch(VectorView<RID> p_shaders, Vector<RID> &r_pipelines) {
+	const uint32_t count = p_shaders.size();
+	r_pipelines.resize(count);
+	for (uint32_t i = 0; i < count; ++i) {
+		r_pipelines.write[i] = RID();
+	}
+	if (count == 0u) {
+		return OK;
+	}
+	if (count == 1u) {
+		const RID pipe = compute_pipeline_create(p_shaders[0]);
+		if (pipe.is_null()) {
+			return ERR_CANT_CREATE;
+		}
+		r_pipelines.write[0] = pipe;
+		return OK;
+	}
+
+	LocalVector<Shader *> shaders;
+	LocalVector<RDD::ShaderID> driver_shaders;
+	shaders.resize(count);
+	driver_shaders.resize(count);
+	{
+		_THREAD_SAFE_METHOD_
+		for (uint32_t i = 0; i < count; ++i) {
+			const RID shader_rid = p_shaders[i];
+			ERR_FAIL_COND_V(native_immutable_resource_is_retiring(shader_rid), ERR_UNAVAILABLE);
+			Shader *shader = shader_owner.get_or_null(shader_rid);
+			ERR_FAIL_NULL_V(shader, ERR_INVALID_PARAMETER);
+			ERR_FAIL_COND_V(shader->qualification_return != nullptr, ERR_UNAUTHORIZED);
+			ERR_FAIL_COND_V_MSG(shader->pipeline_type != PIPELINE_TYPE_COMPUTE, ERR_INVALID_PARAMETER,
+					"Non-compute shaders can't be used in compute pipelines");
+			shaders[i] = shader;
+			driver_shaders[i] = shader->driver_id;
+		}
+	}
+
+	LocalVector<RDD::PipelineID> driver_pipelines;
+	driver_pipelines.resize(count);
+	driver->compute_pipelines_create_batch(VectorView<RDD::ShaderID>(driver_shaders.ptr(), count), driver_pipelines.ptr());
+
+	bool all_ok = true;
+	for (uint32_t i = 0; i < count; ++i) {
+		if (!driver_pipelines[i]) {
+			all_ok = false;
+			break;
+		}
+	}
+	if (!all_ok) {
+		for (uint32_t i = 0; i < count; ++i) {
+			if (driver_pipelines[i]) {
+				driver->pipeline_free(driver_pipelines[i]);
+			}
+		}
+		return ERR_CANT_CREATE;
+	}
+
+	if (pipeline_cache_enabled) {
+		const uint64_t driver_dirty = driver->pipeline_cache_take_dirty_count();
+		const uint64_t added_dirty = driver->pipeline_cache_tracks_dirty_compiles() ? driver_dirty : (uint64_t(count) + driver_dirty);
+		if (added_dirty > 0) {
+			{
+				MutexLock cache_dirty_lock(_thread_safe_);
+				pipeline_cache_dirty_pipelines += added_dirty;
+#ifdef ANDROID_ENABLED
+				_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
+				pipeline_cache_ram_released = false;
+#endif
+			}
+			update_pipeline_cache();
+		}
+	}
+
+	for (uint32_t i = 0; i < count; ++i) {
+		Shader *shader = shaders[i];
+		ComputePipeline pipeline;
+		pipeline.driver_id = driver_pipelines[i];
+		pipeline.shader = p_shaders[i];
+		pipeline.shader_driver_id = shader->driver_id;
+		pipeline.shader_layout_hash = shader->layout_hash;
+		pipeline.set_formats = shader->set_formats;
+		pipeline.push_constant_size = shader->push_constant_size;
+		pipeline.local_group_size[0] = shader->compute_local_size[0];
+		pipeline.local_group_size[1] = shader->compute_local_size[1];
+		pipeline.local_group_size[2] = shader->compute_local_size[2];
+
+		RID id = compute_pipeline_owner.make_rid(pipeline);
+		{
+			_THREAD_SAFE_METHOD_
+#ifdef DEV_ENABLED
+			set_resource_name(id, "RID:" + itos(id.get_id()));
+#endif
+			_add_dependency(id, p_shaders[i]);
+		}
+		r_pipelines.write[i] = id;
+	}
+	return OK;
+}
+
 Error RenderingDevice::_raytracing_pipeline_create_sbt_buffer(RDD::RaytracingPipelineID p_raytracing_pipeline, uint32_t p_raygen_shader_count, uint32_t p_miss_shader_count, Buffer &r_sbt_buffer) {
 	// Ray generation and miss shader group handles are placed next to each other in the same buffer.
 

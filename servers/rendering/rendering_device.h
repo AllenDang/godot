@@ -2791,6 +2791,7 @@ public:
 	bool render_pipeline_is_valid(RID p_pipeline);
 
 	RID compute_pipeline_create(RID p_shader, const Vector<PipelineSpecializationConstant> &p_specialization_constants = Vector<PipelineSpecializationConstant>());
+	Error compute_pipelines_create_batch(VectorView<RID> p_shaders, Vector<RID> &r_pipelines);
 	bool compute_pipeline_is_valid(RID p_pipeline);
 
 	struct PipelineShader {

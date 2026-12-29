@@ -792,6 +792,43 @@ TEST_CASE("[RenderingDevice][AngeUnified] Directional shadow scroll planner matc
 	}
 }
 
+TEST_CASE("[RenderingDeviceDriver] ScopedScudoPurgeDefer coalesces nested mid-drain purges into one flush on exit") {
+	static int s_purge_calls = 0;
+	auto cb = []() { ++s_purge_calls; };
+	s_purge_calls = 0;
+	RenderingDeviceDriver::scudo_purge_register_callback(cb);
+
+	// Outside any defer scope, record returns false.
+	CHECK_FALSE(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
+	CHECK_EQ(s_purge_calls, 0);
+
+	// Empty scope does not purge.
+	{
+		RenderingDeviceDriver::ScopedScudoPurgeDefer outer;
+		(void)outer;
+	}
+	CHECK_EQ(s_purge_calls, 0);
+
+	// Nested scope records multiple pending requests and flushes once on outermost exit.
+	{
+		RenderingDeviceDriver::ScopedScudoPurgeDefer outer;
+		CHECK(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
+		{
+			RenderingDeviceDriver::ScopedScudoPurgeDefer inner;
+			CHECK(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
+			CHECK(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
+			CHECK_EQ(s_purge_calls, 0);
+		}
+		// Inner exit must not flush yet.
+		CHECK_EQ(s_purge_calls, 0);
+	}
+	CHECK_EQ(s_purge_calls, 1);
+
+	// Outside again -> pending was cleared.
+	CHECK_FALSE(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
+	CHECK_EQ(s_purge_calls, 1);
+}
+
 } // namespace TestShaderRDAndCacheHardening
 
 #endif // RD_ENABLED
