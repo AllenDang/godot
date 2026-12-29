@@ -545,57 +545,75 @@ TEST_CASE("[DeferredShaderWarmup] 5-frame startup defer, high-priority bypass, s
 	}
 }
 
-TEST_CASE("[ParticlesExternalGuard] Grouped VariantDefine coverage for Guard (9 modes / 2 groups) and Indexed144 (5 modes / 2 groups)") {
+TEST_CASE("[ParticlesExternalGuard] Grouped VariantDefine coverage for Guard (9 modes / 2 warmup + 6 lazy) and Indexed144 (5 modes / 2 warmup + 2 lazy)") {
 	using RendererRD::ParticlesExternalGuard;
 	using RendererRD::ParticlesExternalGuardIndexed144;
 
-	// ParticlesExternalGuard: 9 modes split cleanly across 2 disabled-by-default groups.
+	// ParticlesExternalGuard: 3 startup warmup variants (groups 0..1) + 6 lazy VALIDATE* variants (groups 2..7).
 	{
 		const Vector<ShaderRD::VariantDefine> defines = ParticlesExternalGuard::build_variant_defines();
 		REQUIRE_EQ(defines.size(), int(ParticlesExternalGuard::MODE_COUNT));
 		uint32_t group_counts[ParticlesExternalGuard::GROUP_COUNT] = {};
+		uint32_t lazy_validate_count = 0u;
 		for (int i = 0; i < defines.size(); ++i) {
 			const ShaderRD::VariantDefine &vd = defines[i];
+			const ParticlesExternalGuard::Mode mode = ParticlesExternalGuard::Mode(i);
 			CHECK_FALSE(vd.default_enabled);
 			CHECK(vd.text.length() > 0);
-			REQUIRE(vd.group >= 0);
-			REQUIRE(vd.group < int(ParticlesExternalGuard::GROUP_COUNT));
-			++group_counts[vd.group];
-			const bool is_fused = ParticlesExternalGuard::is_fused_mode(ParticlesExternalGuard::Mode(i));
-			if (is_fused) {
-				CHECK_EQ(vd.group, int(ParticlesExternalGuard::FUSED_GROUP_INDEX));
+			CHECK_EQ(vd.group, ParticlesExternalGuard::group_for_mode(mode));
+			if (ParticlesExternalGuard::is_validate_mode(mode)) {
+				CHECK(vd.group >= int(ParticlesExternalGuard::GROUP_COUNT));
+				++lazy_validate_count;
 			} else {
-				CHECK_NE(vd.group, int(ParticlesExternalGuard::FUSED_GROUP_INDEX));
+				REQUIRE(vd.group >= 0);
+				REQUIRE(vd.group < int(ParticlesExternalGuard::GROUP_COUNT));
+				++group_counts[vd.group];
+				const bool is_fused = ParticlesExternalGuard::is_fused_mode(mode);
+				if (is_fused) {
+					CHECK_EQ(vd.group, int(ParticlesExternalGuard::FUSED_GROUP_INDEX));
+				} else {
+					CHECK_NE(vd.group, int(ParticlesExternalGuard::FUSED_GROUP_INDEX));
+				}
 			}
 		}
-		CHECK_EQ(group_counts[0], 8u);
+		CHECK_EQ(group_counts[0], 2u);
 		CHECK_EQ(group_counts[1], 1u);
-		CHECK_EQ(group_counts[0] + group_counts[1], uint32_t(ParticlesExternalGuard::MODE_COUNT));
+		CHECK_EQ(lazy_validate_count, 6u);
+		CHECK_EQ(group_counts[0] + group_counts[1] + lazy_validate_count, uint32_t(ParticlesExternalGuard::MODE_COUNT));
 		CHECK_EQ(sizeof(ParticlesExternalGuard::PushConstant), 32u);
 	}
 
-	// ParticlesExternalGuardIndexed144: 5 modes split cleanly across 2 disabled-by-default groups.
+	// ParticlesExternalGuardIndexed144: 3 startup warmup variants (groups 0..1) + 2 lazy VALIDATE* variants (groups 2..3).
 	{
 		const Vector<ShaderRD::VariantDefine> defines = ParticlesExternalGuardIndexed144::build_variant_defines();
 		REQUIRE_EQ(defines.size(), int(ParticlesExternalGuardIndexed144::MODE_COUNT));
 		uint32_t group_counts[ParticlesExternalGuardIndexed144::GROUP_COUNT] = {};
+		uint32_t lazy_validate_count = 0u;
 		for (int i = 0; i < defines.size(); ++i) {
 			const ShaderRD::VariantDefine &vd = defines[i];
+			const ParticlesExternalGuardIndexed144::Mode mode = ParticlesExternalGuardIndexed144::Mode(i);
 			CHECK_FALSE(vd.default_enabled);
 			CHECK(vd.text.length() > 0);
-			REQUIRE(vd.group >= 0);
-			REQUIRE(vd.group < int(ParticlesExternalGuardIndexed144::GROUP_COUNT));
-			++group_counts[vd.group];
-			const bool is_fused = ParticlesExternalGuardIndexed144::is_fused_mode(ParticlesExternalGuardIndexed144::Mode(i));
-			if (is_fused) {
-				CHECK_EQ(vd.group, int(ParticlesExternalGuardIndexed144::FUSED_GROUP_INDEX));
+			CHECK_EQ(vd.group, ParticlesExternalGuardIndexed144::group_for_mode(mode));
+			if (ParticlesExternalGuardIndexed144::is_validate_mode(mode)) {
+				CHECK(vd.group >= int(ParticlesExternalGuardIndexed144::GROUP_COUNT));
+				++lazy_validate_count;
 			} else {
-				CHECK_NE(vd.group, int(ParticlesExternalGuardIndexed144::FUSED_GROUP_INDEX));
+				REQUIRE(vd.group >= 0);
+				REQUIRE(vd.group < int(ParticlesExternalGuardIndexed144::GROUP_COUNT));
+				++group_counts[vd.group];
+				const bool is_fused = ParticlesExternalGuardIndexed144::is_fused_mode(mode);
+				if (is_fused) {
+					CHECK_EQ(vd.group, int(ParticlesExternalGuardIndexed144::FUSED_GROUP_INDEX));
+				} else {
+					CHECK_NE(vd.group, int(ParticlesExternalGuardIndexed144::FUSED_GROUP_INDEX));
+				}
 			}
 		}
-		CHECK_EQ(group_counts[0], 4u);
+		CHECK_EQ(group_counts[0], 2u);
 		CHECK_EQ(group_counts[1], 1u);
-		CHECK_EQ(group_counts[0] + group_counts[1], uint32_t(ParticlesExternalGuardIndexed144::MODE_COUNT));
+		CHECK_EQ(lazy_validate_count, 2u);
+		CHECK_EQ(group_counts[0] + group_counts[1] + lazy_validate_count, uint32_t(ParticlesExternalGuardIndexed144::MODE_COUNT));
 		CHECK_EQ(sizeof(ParticlesExternalGuardIndexed144::PushConstant), 32u);
 	}
 }
