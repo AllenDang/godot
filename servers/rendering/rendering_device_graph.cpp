@@ -2143,11 +2143,13 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 		if (is_compute_cmd && driver_workarounds.avoid_draw_after_compute) {
 			workarounds_state.compute_list_found = true;
 		}
-		if (r_compute_pass_open && command_label_count > 0 && (command->label_index != r_current_label_index || p_level != r_current_label_level)) {
+		if (r_compute_pass_open && command_label_count > 0 && command->label_index != r_current_label_index) {
 			driver->command_end_compute_pass(r_command_buffer);
 			r_compute_pass_open = false;
 		}
-		_run_label_command_change(r_command_buffer, command->label_index, p_level, false, true, &p_sorted_commands[i], p_sorted_commands_count - i, r_current_label_index, r_current_label_level);
+		if (!(r_compute_pass_open && command_label_count > 0 && command->label_index == r_current_label_index)) {
+			_run_label_command_change(r_command_buffer, command->label_index, p_level, false, true, &p_sorted_commands[i], p_sorted_commands_count - i, r_current_label_index, r_current_label_level);
+		}
 
 		if (!_is_compute_coalesceable_command(command->type) && r_compute_pass_open) {
 			driver->command_end_compute_pass(r_command_buffer);
@@ -4489,7 +4491,7 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		commands_sorted.clear();
 		commands_sorted.resize(command_count);
 
-		if (driver_coalesce_compute_passes && !p_full_barriers && command_label_count == 0 &&
+		if (driver_coalesce_compute_passes && !p_full_barriers &&
 				!driver_workarounds.avoid_compute_after_draw && !driver_workarounds.avoid_draw_after_compute) {
 			// Schedule ready compute lists into pure-compute levels so independent
 			// graphics/resolve chains (e.g. offscreen UI) cannot interleave with
@@ -4711,7 +4713,7 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 				}
 
 				bool keep_open_for_next = false;
-				if (driver_coalesce_compute_passes && !p_full_barriers && command_label_count == 0 &&
+				if (driver_coalesce_compute_passes && !p_full_barriers &&
 						level_end < command_count &&
 						!(driver_workarounds.avoid_compute_after_draw && workarounds_state.draw_list_found) &&
 						_level_is_all_compute_lists(level_command_ptr, level_command_count)) {
@@ -4721,6 +4723,22 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 						next_end++;
 					}
 					keep_open_for_next = _can_coalesce_next_compute_level(&commands_sorted[level_end], next_end - level_end);
+					if (keep_open_for_next && command_label_count > 0) {
+						// Only coalesce across consecutive levels when label state is unchanged.
+						const int32_t cur_label = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[level_command_ptr[0].index]])->label_index;
+						for (uint32_t ci = 0; ci < level_command_count; ci++) {
+							if (reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[level_command_ptr[ci].index]])->label_index != cur_label) {
+								keep_open_for_next = false;
+								break;
+							}
+						}
+						for (uint32_t ni = level_end; keep_open_for_next && ni < next_end; ni++) {
+							if (reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[commands_sorted[ni].index]])->label_index != cur_label) {
+								keep_open_for_next = false;
+								break;
+							}
+						}
+					}
 				}
 
 				_run_render_commands(current_level, level_command_ptr, level_command_count, r_command_buffer, r_command_buffer_pool, current_label_index, current_label_level, compute_pass_open, keep_open_for_next, coalesced_from_prev);

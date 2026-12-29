@@ -99,14 +99,38 @@ void push_unique_tracker(LocalVector<RDG::ResourceTracker *> &r_trackers, HashSe
 	}
 }
 
-struct WaveCompletionTicket {
-	std::shared_ptr<WaveStatusSharedState> state;
-	uint64_t internal_seq = 0;
-	uint64_t caller_exec_seq = 0;
-	uint32_t ring_slot = 0;
-	uint32_t parity_bank = 0;
-	bool has_status_ring = false;
-};
+using WaveCompletionTicket = WaveStatusSharedState::CompletionTicket;
+
+WaveCompletionTicket *acquire_wave_completion_ticket(
+		const std::shared_ptr<WaveStatusSharedState> &p_state,
+		uint64_t p_internal_seq,
+		uint64_t p_caller_exec_seq,
+		uint32_t p_ring_slot,
+		uint32_t p_parity_bank,
+		bool p_has_status_ring) {
+	WaveCompletionTicket *ticket = nullptr;
+	bool pooled = false;
+	if (p_state && p_ring_slot < WaveStatusSharedState::MAX_RING_DEPTH) {
+		WaveCompletionTicket &slot = p_state->ticket_pool[p_ring_slot];
+		bool expected = false;
+		if (slot.in_use.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+			ticket = &slot;
+			pooled = true;
+		}
+	}
+	if (!ticket) {
+		ticket = memnew(WaveCompletionTicket);
+		ticket->in_use.store(true, std::memory_order_relaxed);
+	}
+	ticket->state = p_state;
+	ticket->internal_seq = p_internal_seq;
+	ticket->caller_exec_seq = p_caller_exec_seq;
+	ticket->ring_slot = p_ring_slot;
+	ticket->parity_bank = p_parity_bank;
+	ticket->has_status_ring = p_has_status_ring;
+	ticket->pooled = pooled;
+	return ticket;
+}
 
 void wave_completion_callback(void *p_userdata, uint64_t p_exec_seq, bool p_succeeded, bool p_gpu_header_written) {
 	(void)p_exec_seq;
@@ -165,7 +189,15 @@ void wave_completion_callback(void *p_userdata, uint64_t p_exec_seq, bool p_succ
 			}
 		}
 	}
-	memdelete(ticket);
+	if (ticket->pooled) {
+		// Release the self-keepalive ref after clearing in_use via a local stack handle
+		// so WaveStatusSharedState cannot be freed before in_use drops to false.
+		std::shared_ptr<WaveStatusSharedState> keepalive = std::move(ticket->state);
+		ticket->in_use.store(false, std::memory_order_release);
+		(void)keepalive;
+	} else {
+		memdelete(ticket);
+	}
 }
 
 void detach_wave_shared_state(CompiledProductionWave &p_wave) {
@@ -1767,17 +1799,30 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				}
 			}
 
-			HashMap<RDG::ResourceTracker *, uint32_t> last_write_level;
-			HashMap<RDG::ResourceTracker *, uint32_t> last_read_level;
+			struct RangeLevel {
+				uint64_t offset = 0;
+				uint64_t size = 0; // 0 == whole buffer (conservatively conflicts with all ranges on tracker).
+				uint32_t level = 0;
+			};
+			auto ranges_overlap = [](uint64_t p_off_a, uint64_t p_size_a, uint64_t p_off_b, uint64_t p_size_b) -> bool {
+				if (p_size_a == 0ull || p_size_b == 0ull) {
+					return true;
+				}
+				const uint64_t end_a = (p_size_a > UINT64_MAX - p_off_a) ? UINT64_MAX : (p_off_a + p_size_a);
+				const uint64_t end_b = (p_size_b > UINT64_MAX - p_off_b) ? UINT64_MAX : (p_off_b + p_size_b);
+				return p_off_a < end_b && p_off_b < end_a;
+			};
+			HashMap<RDG::ResourceTracker *, LocalVector<RangeLevel>> last_write_ranges;
+			HashMap<RDG::ResourceTracker *, LocalVector<RangeLevel>> last_read_ranges;
 			if (est_trackers > 0u) {
 				const uint32_t level_map_cap = est_trackers + (est_trackers >> 1) + 4u;
-				last_write_level.reserve(level_map_cap);
-				last_read_level.reserve(level_map_cap);
+				last_write_ranges.reserve(level_map_cap);
+				last_read_ranges.reserve(level_map_cap);
 			}
 			for (uint32_t k = 0; k < bank_disps.size(); ++k) {
 				const AngeProductionWaveDispatchItemV1 &d = p_input->dispatches[bank_disps[k].orig_index];
 				uint32_t lvl = 0u;
-				auto check_tracker = [&](RDG::ResourceTracker *p_trk, RDG::ResourceUsage p_usage) {
+				auto check_tracker_range = [&](RDG::ResourceTracker *p_trk, RDG::ResourceUsage p_usage, uint64_t p_off, uint64_t p_size) {
 					if (!p_trk) {
 						return;
 					}
@@ -1787,50 +1832,70 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 									(ring_stats_waw_exempt && p_trk == ring_stats_tracker) ||
 									(ring_payload_waw_exempt && p_trk == ring_payload_tracker));
 					if (!is_waw_exempt) {
-						if (uint32_t *w_lvl = last_write_level.getptr(p_trk)) {
-							lvl = MAX(lvl, *w_lvl + 1u);
+						if (const LocalVector<RangeLevel> *w_ranges = last_write_ranges.getptr(p_trk)) {
+							for (uint32_t ri = 0; ri < w_ranges->size(); ++ri) {
+								const RangeLevel &rl = (*w_ranges)[ri];
+								if (ranges_overlap(p_off, p_size, rl.offset, rl.size)) {
+									lvl = MAX(lvl, rl.level + 1u);
+								}
+							}
 						}
 					}
 					if (is_write) {
-						if (uint32_t *r_lvl = last_read_level.getptr(p_trk)) {
-							lvl = MAX(lvl, *r_lvl + 1u);
+						if (const LocalVector<RangeLevel> *r_ranges = last_read_ranges.getptr(p_trk)) {
+							for (uint32_t ri = 0; ri < r_ranges->size(); ++ri) {
+								const RangeLevel &rl = (*r_ranges)[ri];
+								if (ranges_overlap(p_off, p_size, rl.offset, rl.size)) {
+									lvl = MAX(lvl, rl.level + 1u);
+								}
+							}
 						}
 					}
 				};
 				for (uint32_t si = 0; si < d.set_count; ++si) {
 					const RenderingDevice::UniformSet *us = resolved_slots[d.first_set_slot + si].uniform_set;
 					for (int ti = 0; ti < us->draw_trackers.size(); ++ti) {
-						check_tracker(us->draw_trackers[ti], us->draw_trackers_usage[ti]);
+						// UniformSet bindings currently bind whole storage buffers (bd.offset == 0,
+						// no subrange metadata on UniformSet), so pass (0, 0) conservatively.
+						check_tracker_range(us->draw_trackers[ti], us->draw_trackers_usage[ti], 0ull, 0ull);
 					}
 				}
 				if ((d.flags & ANGE_WAVE_DISPATCH_INDIRECT_V1) != 0u) {
-					check_tracker(resolved_slots[d.groups_x].buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ);
+					check_tracker_range(resolved_slots[d.groups_x].buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ, uint64_t(d.groups_y), 12ull);
 				}
 				bank_disps[k].level = lvl;
-				auto record_tracker = [&](RDG::ResourceTracker *p_trk, RDG::ResourceUsage p_usage) {
+				auto record_tracker_range = [&](RDG::ResourceTracker *p_trk, RDG::ResourceUsage p_usage, uint64_t p_off, uint64_t p_size) {
 					if (!p_trk) {
 						return;
 					}
-					if (usage_is_write(p_usage)) {
-						uint32_t *w_lvl = last_write_level.getptr(p_trk);
-						if (!w_lvl || lvl > *w_lvl) {
-							last_write_level.insert(p_trk, lvl);
+					LocalVector<RangeLevel> &ranges = usage_is_write(p_usage) ? last_write_ranges[p_trk] : last_read_ranges[p_trk];
+					if (p_size == 0ull) {
+						uint32_t write_idx = 0u;
+						for (uint32_t ri = 0; ri < ranges.size(); ++ri) {
+							if (ranges[ri].level > lvl) {
+								ranges[write_idx++] = ranges[ri];
+							}
 						}
-					} else {
-						uint32_t *r_lvl = last_read_level.getptr(p_trk);
-						if (!r_lvl || lvl > *r_lvl) {
-							last_read_level.insert(p_trk, lvl);
+						ranges.resize(write_idx);
+						ranges.push_back({ 0ull, 0ull, lvl });
+						return;
+					}
+					for (uint32_t ri = 0; ri < ranges.size(); ++ri) {
+						if (ranges[ri].offset == p_off && ranges[ri].size == p_size) {
+							ranges[ri].level = MAX(ranges[ri].level, lvl);
+							return;
 						}
 					}
+					ranges.push_back({ p_off, p_size, lvl });
 				};
 				for (uint32_t si = 0; si < d.set_count; ++si) {
 					const RenderingDevice::UniformSet *us = resolved_slots[d.first_set_slot + si].uniform_set;
 					for (int ti = 0; ti < us->draw_trackers.size(); ++ti) {
-						record_tracker(us->draw_trackers[ti], us->draw_trackers_usage[ti]);
+						record_tracker_range(us->draw_trackers[ti], us->draw_trackers_usage[ti], 0ull, 0ull);
 					}
 				}
 				if ((d.flags & ANGE_WAVE_DISPATCH_INDIRECT_V1) != 0u) {
-					record_tracker(resolved_slots[d.groups_x].buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ);
+					record_tracker_range(resolved_slots[d.groups_x].buffer->draw_tracker, RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ, uint64_t(d.groups_y), 12ull);
 				}
 			}
 		}
@@ -1854,10 +1919,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			bank.set_patch_offsets.reserve(est_sets + (est_sets >> 1));
 		}
 		LocalVector<RDD::UniformSetID> run_ids;
-		const RDD::DriverWorkarounds workarounds = rd->driver != nullptr ? rd->driver->get_driver_workarounds() : RDD::DriverWorkarounds();
-		const bool keep_pipeline_across_levels = (rd->driver != nullptr &&
-				workarounds.max_barriers_per_command_buffer == 0 &&
-				workarounds.max_dispatches_per_command_buffer == 0);
+		// RDG tracks and rebinds bound_pipeline on intra-list command buffer splits
+		// (rendering_device_graph.cpp), so consecutive wave levels sharing a pipeline
+		// can safely elide redundant TYPE_BIND_PIPELINE instructions across all drivers.
+		const bool keep_pipeline_across_levels = (rd->driver != nullptr);
 		uint32_t prev_level = UINT32_MAX;
 		RDD::PipelineID last_pipeline;
 		for (uint32_t k = 0; k < bank_disps.size(); ++k) {
@@ -2990,13 +3055,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 
 	// Cmd 3: Coalesced StatusRing gather + lightweight completion callback (also frees FrameParamRing slot).
 	if (uses_ring) {
-		WaveCompletionTicket *ticket = memnew(WaveCompletionTicket);
-		ticket->state = wave->shared_state;
-		ticket->internal_seq = next_internal_seq;
-		ticket->caller_exec_seq = p_input->wave_exec_seq;
-		ticket->ring_slot = ring_slot;
-		ticket->parity_bank = parity_bank;
-		ticket->has_status_ring = wave->status_ring_enabled;
+		WaveCompletionTicket *ticket = acquire_wave_completion_ticket(
+				wave->shared_state,
+				next_internal_seq,
+				p_input->wave_exec_seq,
+				ring_slot,
+				parity_bank,
+				wave->status_ring_enabled);
 
 		if (wave->status_ring_enabled) {
 			const uint64_t status_slot_off = uint64_t(ring_slot) * uint64_t(wave->status_slot_stride);
@@ -3362,13 +3427,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 			}
 
 			if (pw.uses_ring) {
-				WaveCompletionTicket *ticket = memnew(WaveCompletionTicket);
-				ticket->state = wave->shared_state;
-				ticket->internal_seq = pw.next_internal_seq;
-				ticket->caller_exec_seq = in.wave_exec_seq;
-				ticket->ring_slot = pw.ring_slot;
-				ticket->parity_bank = pw.parity_bank;
-				ticket->has_status_ring = wave->status_ring_enabled;
+				WaveCompletionTicket *ticket = acquire_wave_completion_ticket(
+						wave->shared_state,
+						pw.next_internal_seq,
+						in.wave_exec_seq,
+						pw.ring_slot,
+						pw.parity_bank,
+						wave->status_ring_enabled);
 
 				const bool untrackable_status_src = wave->status_ring_enabled &&
 						!bank.status_gathers.is_empty() &&

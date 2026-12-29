@@ -64,11 +64,24 @@ struct WaveStatusSharedState {
 	uint32_t bank_gate_count[2] = {};
 	uint32_t bank_count_count[2] = {};
 
+	struct CompletionTicket {
+		std::shared_ptr<WaveStatusSharedState> state;
+		uint64_t internal_seq = 0;
+		uint64_t caller_exec_seq = 0;
+		uint32_t ring_slot = 0;
+		uint32_t parity_bank = 0;
+		bool has_status_ring = false;
+		bool pooled = false;
+		std::atomic<bool> in_use{ false };
+	};
+
 	std::atomic<uint64_t> completed_internal_seq{ 0 };
 	std::atomic<uint64_t> completed_caller_exec_seq{ 0 };
 	std::atomic<uint32_t> completed_ring_slot{ 0 };
 	std::atomic<uint32_t> completed_fault_or{ 0 };
 	std::atomic<uint32_t> completed_has_status{ 0 };
+
+	CompletionTicket ticket_pool[MAX_RING_DEPTH];
 };
 
 struct CompiledProductionWave {
