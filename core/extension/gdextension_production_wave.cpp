@@ -1870,14 +1870,12 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					}
 					LocalVector<RangeLevel> &ranges = usage_is_write(p_usage) ? last_write_ranges[p_trk] : last_read_ranges[p_trk];
 					if (p_size == 0ull) {
-						uint32_t write_idx = 0u;
+						uint32_t max_lvl = lvl;
 						for (uint32_t ri = 0; ri < ranges.size(); ++ri) {
-							if (ranges[ri].level > lvl) {
-								ranges[write_idx++] = ranges[ri];
-							}
+							max_lvl = MAX(max_lvl, ranges[ri].level);
 						}
-						ranges.resize(write_idx);
-						ranges.push_back({ 0ull, 0ull, lvl });
+						ranges.clear();
+						ranges.push_back({ 0ull, 0ull, max_lvl });
 						return;
 					}
 					for (uint32_t ri = 0; ri < ranges.size(); ++ri) {

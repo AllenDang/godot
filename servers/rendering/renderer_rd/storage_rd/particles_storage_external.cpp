@@ -4647,6 +4647,8 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					};
 					static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuard::PushConstant));
 					static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuardIndexed144::PushConstant));
+					static_assert(uint32_t(ParticlesExternalGuard::MODE_FLAG_EMPTY) == uint32_t(ParticlesExternalGuardIndexed144::MODE_FLAG_EMPTY));
+					static_assert(uint32_t(ParticlesExternalGuard::MODE_FLAG_NO_MOTION) == uint32_t(ParticlesExternalGuardIndexed144::MODE_FLAG_NO_MOTION));
 					auto guard_mode_flags = [](uint32_t p_fused_flags) -> uint32_t {
 						uint32_t out = 0u;
 						if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY) != 0u) {
@@ -6078,6 +6080,8 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 			};
 			static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuard::PushConstant));
 			static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuardIndexed144::PushConstant));
+			static_assert(uint32_t(ParticlesExternalGuard::MODE_FLAG_EMPTY) == uint32_t(ParticlesExternalGuardIndexed144::MODE_FLAG_EMPTY));
+			static_assert(uint32_t(ParticlesExternalGuard::MODE_FLAG_NO_MOTION) == uint32_t(ParticlesExternalGuardIndexed144::MODE_FLAG_NO_MOTION));
 			auto guard_mode_flags = [](uint32_t p_fused_flags) -> uint32_t {
 				uint32_t out = 0u;
 				if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY) != 0u) {
