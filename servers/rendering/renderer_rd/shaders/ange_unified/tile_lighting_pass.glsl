@@ -1542,6 +1542,19 @@ void main() {
 			base_env_amb = hvec3(scene_data.ambient_light_color_energy.rgb);
 			gi_diffuse_irr += hvec3(ange_sky_irradiance(vec3(base_env_amb), float(sky_vis), aperture)) * colored_ao;
 		}
+		// When both world bounce and screen bounce are disabled (e.g. mobile direct_ibl / low profile),
+		// downward and anti-solar surfaces lose sunlit ground bounce and crush to near-black.
+		// Add a lightweight daytime ground-hemisphere bounce approximation scaled by sun elevation and AO.
+		// Check scene_data.directional_light_count rather than sc_directional_lights(...), which
+		// TILE_PASS_INDIRECT (Adreno TILE_SPLIT_FINE) specializes to SHADER_COUNT_NONE.
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && !ange_world_gi_enabled() && ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE | ANGE_NO_SCREEN_BOUNCE) && scene_data.directional_light_count > 0u) {
+			float sun_up = clamp(ange_inv_view_dir(directional_lights.data[0].direction).y, 0.0, 1.0);
+			if (sun_up > 0.001 && directional_lights.data[0].energy > 0.0) {
+				float ground_hemi = clamp(0.55 - 0.47 * float(world_normal.y), 0.08, 1.0);
+				vec3 sun_bounce = directional_lights.data[0].color * directional_lights.data[0].energy * (sun_up * 0.11 * ground_hemi) * vec3(1.0, 0.93, 0.84);
+				gi_diffuse_irr += hvec3(min(sun_bounce, vec3(65000.0))) * colored_ao;
+			}
+		}
 		if (working_acescg) {
 			gi_diffuse_irr = max(hmat3(SCENE_REC709_TO_AP1) * gi_diffuse_irr, hvec3(0.0));
 		}

@@ -480,18 +480,28 @@ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_resize(JNIEnv *env, j
 
 		// No need to reset the surface during startup or transient 0x0 teardown.
 		if (step.get() > STEP_SETUP) {
+			ANativeWindow *prev_native_window = nullptr;
 			if (p_surface) {
+				prev_native_window = os_android->get_native_window();
 				ANativeWindow *native_window = ANativeWindow_fromSurface(env, p_surface);
 				os_android->set_native_window(native_window);
 			}
 
 			if (p_width <= 0 || p_height <= 0) {
+				if (prev_native_window != nullptr) {
+					ANativeWindow_release(prev_native_window);
+				}
 				return;
 			}
 
 			DisplayServerAndroid *dsa = DisplayServerAndroid::get_singleton();
+			if (dsa != nullptr) {
+				dsa->reset_window();
+			}
+			if (prev_native_window != nullptr) {
+				ANativeWindow_release(prev_native_window);
+			}
 			ERR_FAIL_NULL(dsa);
-			dsa->reset_window();
 			dsa->notify_surface_changed(p_width, p_height);
 		}
 	}

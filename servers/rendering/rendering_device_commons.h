@@ -1071,6 +1071,7 @@ public:
 		uint32_t max_barriers_per_command_buffer = 0;
 		uint32_t max_dispatches_per_command_buffer = 0;
 		bool split_compute_before_graphics = false;
+		bool avoid_signed_int_div_mod = false;
 	};
 
 	////////////////////////////////////////////

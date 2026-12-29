@@ -32,7 +32,10 @@
 package org.godotengine.godot.vulkan
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
+import android.view.Display
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 
@@ -50,7 +53,7 @@ import android.view.SurfaceView
  * UI thread.
  * </ul>
  */
-open internal class VkSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
+open internal class VkSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback2 {
 	companion object {
 		private val TAG = VkSurfaceView::class.java.simpleName
 
@@ -131,8 +134,45 @@ open internal class VkSurfaceView(context: Context) : SurfaceView(context), Surf
 		return vkThread.requestExitAndWait(timeInMs)
 	}
 
+	private fun applyPreferredFrameRate(surface: Surface?) {
+		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || surface == null || !surface.isValid) {
+			return
+		}
+		val currentDisplay: Display = display ?: context.display ?: return
+		val currentMode = currentDisplay.mode
+		var bestRefreshRate = currentMode.refreshRate
+		for (mode in currentDisplay.supportedModes) {
+			if (mode.physicalWidth == currentMode.physicalWidth &&
+				mode.physicalHeight == currentMode.physicalHeight &&
+				mode.refreshRate > bestRefreshRate + 0.5f
+			) {
+				bestRefreshRate = mode.refreshRate
+			}
+		}
+		if (bestRefreshRate <= 0f) {
+			return
+		}
+		try {
+			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+				surface.setFrameRate(
+					bestRefreshRate,
+					Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+					Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+				)
+			} else {
+				surface.setFrameRate(
+					bestRefreshRate,
+					Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+				)
+			}
+		} catch (e: RuntimeException) {
+			Log.w(TAG, "Unable to set preferred surface frame rate ($bestRefreshRate Hz)", e)
+		}
+	}
+
 	override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
 		Log.v(TAG, "On surface changed [$format]: $width x $height")
+		applyPreferredFrameRate(holder.surface)
 		vkThread.onSurfaceChanged(width, height)
 	}
 
@@ -143,6 +183,18 @@ open internal class VkSurfaceView(context: Context) : SurfaceView(context), Surf
 
 	override fun surfaceCreated(holder: SurfaceHolder) {
 		Log.v(TAG, "On surface created")
+		applyPreferredFrameRate(holder.surface)
 		vkThread.onSurfaceCreated()
+	}
+
+	override fun surfaceRedrawNeededAsync(holder: SurfaceHolder, drawingFinished: Runnable) {
+		Log.v(TAG, "On surface redraw needed async")
+		vkThread.requestRedrawAndNotify(drawingFinished)
+	}
+
+	@Deprecated("Deprecated in Java")
+	override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
+		// On API 26+, Android calls surfaceRedrawNeededAsync instead.
+		vkThread.requestRedrawAndWait()
 	}
 }

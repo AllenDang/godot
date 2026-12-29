@@ -148,6 +148,9 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		PFN_vkQueuePresentKHR QueuePresentKHR = nullptr;
 		PFN_vkCreateRenderPass2KHR CreateRenderPass2KHR = nullptr;
 		PFN_vkCmdEndRenderPass2KHR EndRenderPass2KHR = nullptr;
+		PFN_vkGetBufferDeviceAddress GetBufferDeviceAddress = nullptr;
+		PFN_vkCmdDrawIndirectCount CmdDrawIndirectCount = nullptr;
+		PFN_vkCmdDrawIndexedIndirectCount CmdDrawIndexedIndirectCount = nullptr;
 
 		// Debug marker extensions.
 		PFN_vkCmdDebugMarkerBeginEXT CmdDebugMarkerBeginEXT = nullptr;
@@ -888,6 +891,7 @@ private:
 
 	bool adreno_5xx_empty_descriptor_set_layout_workaround = false;
 	bool adreno_8xx_disable_respv_workaround = false;
+	bool adreno_disable_pipeline_cache_control_probe = false;
 	Error last_uniform_set_create_error = OK;
 
 public:

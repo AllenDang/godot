@@ -64,6 +64,10 @@
 #include <dlfcn.h>
 #include <sys/system_properties.h>
 
+#if defined(VULKAN_ENABLED)
+#include <android/native_window.h>
+#endif
+
 const char *OS_Android::ANDROID_EXEC_PATH = "apk";
 
 String _remove_symlink(const String &dir) {
@@ -1020,4 +1024,10 @@ void OS_Android::load_platform_gdextensions() const {
 }
 
 OS_Android::~OS_Android() {
+#if defined(VULKAN_ENABLED)
+	if (native_window != nullptr) {
+		ANativeWindow_release(native_window);
+		native_window = nullptr;
+	}
+#endif
 }

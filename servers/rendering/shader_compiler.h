@@ -141,8 +141,16 @@ private:
 	HashSet<StringName> internal_functions;
 	HashSet<StringName> fragment_varyings;
 
+	bool avoid_signed_int_div_mod = false;
+	uint32_t const_expr_depth = 0;
+	uint32_t used_signed_int_div_mask = 0;
+	uint32_t used_signed_int_mod_mask = 0;
+	uint32_t used_signed_int_div_assign_mask = 0;
+	uint32_t used_signed_int_mod_assign_mask = 0;
+
 	DefaultIdentifierActions actions;
 
+	static String _build_signed_int_div_mod_helpers(uint32_t p_div_mask, uint32_t p_mod_mask, uint32_t p_div_assign_mask, uint32_t p_mod_assign_mask);
 	static ShaderLanguage::DataType _get_global_shader_uniform_type(const StringName &p_name);
 
 public:

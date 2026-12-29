@@ -729,12 +729,13 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	_register_requested_device_extension(VK_KHR_MAINTENANCE_4_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME, false);
-	if (context_driver->functions_get().GetPhysicalDeviceProperties2 != nullptr) {
+	if (context_driver->functions_get().GetPhysicalDeviceProperties2 != nullptr || context_driver->functions_get().GetPhysicalDeviceProperties2KHR != nullptr) {
 		// VK_EXT_memory_budget requires VK_KHR_get_physical_device_properties2 (VUID-vkCreateDevice-ppEnabledExtensionNames-01387).
 		_register_requested_device_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, false);
 	}
 	_register_requested_device_extension(VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME, false);
@@ -939,6 +940,25 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 					strstr(p_device_properties.deviceName, "Adreno (TM) 8") != nullptr) &&
 			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
 
+	// Workaround for Qualcomm proprietary Adreno Vulkan drivers (observed on Adreno 830,
+	// driver 0800.73.1 / QCC E031.47.18.50): probing VkPipelineCache with
+	// VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT on a cache miss causes the
+	// driver to log misleading "AdrenoVK-0: Shader compilation failed / Failed to link shaders /
+	// Pipeline create failed" errors for every cold pipeline (hundreds on first boot) and
+	// incurs redundant driver entry before the immediately following compile succeeds.
+	adreno_disable_pipeline_cache_control_probe =
+			p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
+			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
+
+	// Workaround for Qualcomm proprietary Adreno Vulkan QCC compiler bug (observed on Adreno 830,
+	// driver 0800.73.1 / QCC E031.47.18.50): shaders computing both signed integer division (/) and
+	// remainder (%) on clamped 32-bit signed integers (int / ivecN) in vertex or fragment stages
+	// leave an unlowered LLVM `sdiv i32` instruction that fails backend instruction selection and
+	// aborts vkCreateGraphicsPipelines with VkResult -13 (VK_ERROR_UNKNOWN).
+	driver_workarounds.avoid_signed_int_div_mod =
+			p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
+			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
+
 	// Workaround for Qualcomm Adreno proprietary Vulkan/KGSL command-buffer barrier/dispatch cliff:
 	// Adreno 740 hits severe KGSL submission/CP stalls when a single VkCommandBuffer accumulates
 	// too many compute barriers/dispatches (~60-115 barriers). Splitting at level and intra-level
@@ -999,10 +1019,71 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 	}
 }
 
-void RenderingDeviceDriverVulkan::_get_device_properties() {
-	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
+static PFN_vkGetPhysicalDeviceFeatures2 _get_physical_device_features2_fn(uint32_t p_device_api_version, const RenderingContextDriverVulkan::Functions &p_functions) {
+	if (p_device_api_version >= VK_API_VERSION_1_1 && p_functions.GetPhysicalDeviceFeatures2 != nullptr) {
+		return p_functions.GetPhysicalDeviceFeatures2;
+	}
+	return p_functions.GetPhysicalDeviceFeatures2KHR;
+}
 
-	if (functions.GetPhysicalDeviceProperties2 != nullptr && enabled_device_extension_names.has(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) {
+static PFN_vkGetPhysicalDeviceProperties2 _get_physical_device_properties2_fn(uint32_t p_device_api_version, const RenderingContextDriverVulkan::Functions &p_functions) {
+	if (p_device_api_version >= VK_API_VERSION_1_1 && p_functions.GetPhysicalDeviceProperties2 != nullptr) {
+		return p_functions.GetPhysicalDeviceProperties2;
+	}
+	return p_functions.GetPhysicalDeviceProperties2KHR;
+}
+
+static PFN_vkGetBufferDeviceAddress _get_buffer_device_address_fn(
+		VkDevice p_device,
+		uint32_t p_device_api_version,
+		bool p_has_khr_buffer_device_address,
+		const RenderingContextDriverVulkan::Functions &p_functions) {
+	// Android libvulkan.so (Vulkan 1.1+ loader) can return a non-null trampoline for Vulkan 1.2
+	// core vkGetBufferDeviceAddress even on a Vulkan 1.1 physical device (e.g. Adreno 730,
+	// Vulkan 1.1.128), whose driver dispatch table slot is NULL -> SIGSEGV at pc=0x0.
+	// Strictly gate core 1.2 symbol resolution on physical_device_properties.apiVersion >= 1.2;
+	// on Vulkan 1.0/1.1 devices, ONLY resolve/use vkGetBufferDeviceAddressKHR when the
+	// VK_KHR_buffer_device_address device extension is enabled.
+	const bool has_core_1_2 = p_device_api_version >= VK_API_VERSION_1_2;
+	if (p_device != VK_NULL_HANDLE && p_functions.GetDeviceProcAddr != nullptr) {
+		if (has_core_1_2) {
+			PFN_vkGetBufferDeviceAddress fn = PFN_vkGetBufferDeviceAddress(p_functions.GetDeviceProcAddr(p_device, "vkGetBufferDeviceAddress"));
+			if (fn != nullptr) {
+				return fn;
+			}
+		}
+		if (p_has_khr_buffer_device_address) {
+			PFN_vkGetBufferDeviceAddress fn = PFN_vkGetBufferDeviceAddress(p_functions.GetDeviceProcAddr(p_device, "vkGetBufferDeviceAddressKHR"));
+			if (fn != nullptr) {
+				return fn;
+			}
+		}
+	}
+#ifdef USE_VOLK
+	if (has_core_1_2 && vkGetBufferDeviceAddress != nullptr) {
+		return vkGetBufferDeviceAddress;
+	}
+	if (p_has_khr_buffer_device_address && vkGetBufferDeviceAddressKHR != nullptr) {
+		return vkGetBufferDeviceAddressKHR;
+	}
+	return nullptr;
+#else
+	if (has_core_1_2) {
+		return vkGetBufferDeviceAddress;
+	}
+	return nullptr;
+#endif
+}
+
+void RenderingDeviceDriverVulkan::_get_device_properties() {
+	// Query Vulkan 1.0 properties first so physical_device_properties.apiVersion is known
+	// before choosing Vulkan 1.1 core vs KHR GetPhysicalDeviceProperties2 dispatch.
+	vkGetPhysicalDeviceProperties(physical_device, &physical_device_properties);
+
+	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
+	const PFN_vkGetPhysicalDeviceProperties2 get_props2 = _get_physical_device_properties2_fn(physical_device_properties.apiVersion, functions);
+
+	if (get_props2 != nullptr && enabled_device_extension_names.has(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) {
 		VkPhysicalDeviceProperties2KHR device_props = {};
 		device_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
 
@@ -1010,14 +1091,12 @@ void RenderingDeviceDriverVulkan::_get_device_properties() {
 		driver_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES_KHR;
 		device_props.pNext = &driver_props;
 
-		functions.GetPhysicalDeviceProperties2(physical_device, &device_props);
+		get_props2(physical_device, &device_props);
 		physical_device_properties = device_props.properties;
 
 		_check_driver_workarounds(physical_device_properties, &driver_props);
 
 	} else {
-		vkGetPhysicalDeviceProperties(physical_device, &physical_device_properties);
-
 		_check_driver_workarounds(physical_device_properties, nullptr);
 	}
 }
@@ -1152,7 +1231,9 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 	// https://www.khronos.org/registry/vulkan/specs/1.2-extensions/man/html/VK_KHR_multiview.html
 	// https://www.khronos.org/blog/vulkan-subgroup-tutorial
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
-	if (functions.GetPhysicalDeviceFeatures2 != nullptr) {
+	const PFN_vkGetPhysicalDeviceFeatures2 get_features2 = _get_physical_device_features2_fn(physical_device_properties.apiVersion, functions);
+	const PFN_vkGetPhysicalDeviceProperties2 get_props2 = _get_physical_device_properties2_fn(physical_device_properties.apiVersion, functions);
+	if (get_features2 != nullptr) {
 		// We must check that the corresponding extension is present before assuming a feature as enabled.
 		// See also: https://github.com/godotengine/godot/issues/65409
 
@@ -1282,7 +1363,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDeviceFeatures2 device_features_2 = {};
 		device_features_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 		device_features_2.pNext = next_features;
-		functions.GetPhysicalDeviceFeatures2(physical_device, &device_features_2);
+		get_features2(physical_device, &device_features_2);
 
 		if (use_1_2_features) {
 #ifdef MACOS_ENABLED
@@ -1346,7 +1427,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		}
 
 		if (enabled_device_extension_names.has(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME)) {
-			pipeline_cache_control_support = pipeline_cache_control_features.pipelineCreationCacheControl;
+			pipeline_cache_control_support = pipeline_cache_control_features.pipelineCreationCacheControl && !adreno_disable_pipeline_cache_control_probe;
 		}
 
 		if (enabled_device_extension_names.has(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
@@ -1380,7 +1461,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		}
 	}
 
-	if (functions.GetPhysicalDeviceProperties2 != nullptr) {
+	if (get_props2 != nullptr) {
 		void *next_properties = nullptr;
 		VkPhysicalDeviceFragmentShadingRatePropertiesKHR fsr_properties = {};
 		VkPhysicalDeviceFragmentDensityMapPropertiesEXT fdm_properties = {};
@@ -1443,7 +1524,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 
 		physical_device_properties_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 		physical_device_properties_2.pNext = next_properties;
-		functions.GetPhysicalDeviceProperties2(physical_device, &physical_device_properties_2);
+		get_props2(physical_device, &physical_device_properties_2);
 
 		subgroup_capabilities.size = subgroup_properties.subgroupSize;
 		subgroup_capabilities.min_size = subgroup_properties.subgroupSize;
@@ -1833,9 +1914,29 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 			device_functions.CreateRenderPass2KHR = PFN_vkCreateRenderPass2KHR(functions.GetDeviceProcAddr(vk_device, "vkCreateRenderPass2KHR"));
 			device_functions.EndRenderPass2KHR = PFN_vkCmdEndRenderPass2KHR(functions.GetDeviceProcAddr(vk_device, "vkCmdEndRenderPass2KHR"));
 		}
-		if (enable_1_2_features && !device_functions.CreateRenderPass2KHR) {
-			device_functions.CreateRenderPass2KHR = PFN_vkCreateRenderPass2KHR(functions.GetDeviceProcAddr(vk_device, "vkCreateRenderPass2"));
-			device_functions.EndRenderPass2KHR = PFN_vkCmdEndRenderPass2KHR(functions.GetDeviceProcAddr(vk_device, "vkCmdEndRenderPass2"));
+		if (enable_1_2_features) {
+			if (!device_functions.CreateRenderPass2KHR) {
+				device_functions.CreateRenderPass2KHR = PFN_vkCreateRenderPass2KHR(functions.GetDeviceProcAddr(vk_device, "vkCreateRenderPass2"));
+			}
+			if (!device_functions.EndRenderPass2KHR) {
+				device_functions.EndRenderPass2KHR = PFN_vkCmdEndRenderPass2KHR(functions.GetDeviceProcAddr(vk_device, "vkCmdEndRenderPass2"));
+			}
+		}
+
+		// Vulkan 1.2 core / VK_KHR_draw_indirect_count: strictly gate core 1.2 symbols on
+		// physical_device_properties.apiVersion >= 1.2 so Vulkan 1.0/1.1 devices never invoke
+		// a NULL 1.2 dispatch slot through Android libvulkan.so's loader trampoline.
+		if (enable_1_2_features) {
+			device_functions.CmdDrawIndirectCount = PFN_vkCmdDrawIndirectCount(functions.GetDeviceProcAddr(vk_device, "vkCmdDrawIndirectCount"));
+			device_functions.CmdDrawIndexedIndirectCount = PFN_vkCmdDrawIndexedIndirectCount(functions.GetDeviceProcAddr(vk_device, "vkCmdDrawIndexedIndirectCount"));
+		}
+		if (enabled_device_extension_names.has(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME)) {
+			if (!device_functions.CmdDrawIndirectCount) {
+				device_functions.CmdDrawIndirectCount = PFN_vkCmdDrawIndirectCount(functions.GetDeviceProcAddr(vk_device, "vkCmdDrawIndirectCountKHR"));
+			}
+			if (!device_functions.CmdDrawIndexedIndirectCount) {
+				device_functions.CmdDrawIndexedIndirectCount = PFN_vkCmdDrawIndexedIndirectCount(functions.GetDeviceProcAddr(vk_device, "vkCmdDrawIndexedIndirectCountKHR"));
+			}
 		}
 
 		// Debug marker extensions.
@@ -1864,6 +1965,17 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 			device_functions.CreateRaytracingPipelinesKHR = PFN_vkCreateRayTracingPipelinesKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateRayTracingPipelinesKHR"));
 			device_functions.GetRayTracingShaderGroupHandlesKHR = PFN_vkGetRayTracingShaderGroupHandlesKHR(functions.GetDeviceProcAddr(vk_device, "vkGetRayTracingShaderGroupHandlesKHR"));
 			device_functions.CmdTraceRaysKHR = PFN_vkCmdTraceRaysKHR(functions.GetDeviceProcAddr(vk_device, "vkCmdTraceRaysKHR"));
+		}
+	}
+
+	if (buffer_device_address_support) {
+		device_functions.GetBufferDeviceAddress = _get_buffer_device_address_fn(
+				vk_device,
+				physical_device_properties.apiVersion,
+				enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME),
+				functions);
+		if (device_functions.GetBufferDeviceAddress == nullptr) {
+			buffer_device_address_support = false;
 		}
 	}
 
@@ -1986,32 +2098,6 @@ Error RenderingDeviceDriverVulkan::_initialize_pipeline_cache() {
 #endif
 
 	return OK;
-}
-
-static PFN_vkGetBufferDeviceAddress _get_buffer_device_address_fn(VkDevice p_device, uint32_t p_api_version, const RenderingContextDriverVulkan::Functions &p_functions) {
-	if (p_device != VK_NULL_HANDLE && p_functions.GetDeviceProcAddr != nullptr) {
-		if (p_api_version >= VK_API_VERSION_1_2) {
-			PFN_vkGetBufferDeviceAddress fn = PFN_vkGetBufferDeviceAddress(p_functions.GetDeviceProcAddr(p_device, "vkGetBufferDeviceAddress"));
-			if (fn != nullptr) {
-				return fn;
-			}
-		}
-		PFN_vkGetBufferDeviceAddress fn = PFN_vkGetBufferDeviceAddress(p_functions.GetDeviceProcAddr(p_device, "vkGetBufferDeviceAddressKHR"));
-		if (fn != nullptr) {
-			return fn;
-		}
-	}
-#ifdef USE_VOLK
-	if (p_api_version >= VK_API_VERSION_1_2 && vkGetBufferDeviceAddress != nullptr) {
-		return vkGetBufferDeviceAddress;
-	}
-	if (vkGetBufferDeviceAddressKHR != nullptr) {
-		return vkGetBufferDeviceAddressKHR;
-	}
-	return nullptr;
-#else
-	return p_api_version >= VK_API_VERSION_1_2 ? vkGetBufferDeviceAddress : nullptr;
-#endif
 }
 
 namespace {
@@ -5294,7 +5380,7 @@ void RenderingDeviceDriverVulkan::_probe_bda_transfer_capability() {
 	const char *disable_bda_env = disable_bda_env_val.get();
 	const bool disabled_env = (disable_bda_env != nullptr && disable_bda_env[0] == '1' && disable_bda_env[1] == '\0');
 	const uint32_t api_ver = physical_device_properties.apiVersion;
-	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, api_ver, context_driver->functions_get());
+	const PFN_vkGetBufferDeviceAddress get_bda_fn = device_functions.GetBufferDeviceAddress;
 	const bool has_get_bda = (get_bda_fn != nullptr);
 	const bool has_bda_api = (api_ver >= VK_API_VERSION_1_2) || enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
 	bda_transfer_capable = !disabled_env && buffer_device_address_support && has_bda_api && has_get_bda;
@@ -5321,12 +5407,15 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 	const char *disable_bda_env = disable_bda_env_val.get();
 	const bool disabled_env = (disable_bda_env != nullptr && disable_bda_env[0] == '1' && disable_bda_env[1] == '\0');
 	const uint32_t api_ver = physical_device_properties.apiVersion;
-	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, api_ver, context_driver->functions_get());
+	const PFN_vkGetBufferDeviceAddress get_bda_fn = device_functions.GetBufferDeviceAddress;
 	const bool has_get_bda = (get_bda_fn != nullptr);
 	const bool has_int64 = (requested_device_features.shaderInt64 == VK_TRUE);
 
 	auto log_boot_status = [&](const char *p_fail_stage, VkResult p_fail_res) {
-		if (p_fail_stage != nullptr) {
+		// Only emit WARN_PRINT when core BDA transfer initialization fails and falls back
+		// to transfer commands; optional auxiliary pipeline failures are folded into the
+		// single one-shot boot summary below to avoid noisy warnings on older drivers.
+		if (p_fail_stage != nullptr && !bda_transfer_supported) {
 #ifdef ANDROID_ENABLED
 			__android_log_print(ANDROID_LOG_WARN, "godot",
 					"[VULKAN_BDA] init failed stage=%s vk_result=%d (falling back to transfer commands)",
@@ -5335,30 +5424,27 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 			WARN_PRINT(vformat("[VULKAN_BDA] init failed stage=%s vk_result=%d (falling back to transfer commands)",
 					p_fail_stage, int(p_fail_res)));
 		}
+		const int p_copy = bda_scatter_copy_pipeline != VK_NULL_HANDLE ? 1 : 0;
+		const int p_clear = bda_bulk_clear_pipeline != VK_NULL_HANDLE ? 1 : 0;
+		const int p_guard = bda_particles_external_guard_fused_pipeline != VK_NULL_HANDLE ? 1 : 0;
+		const int p_gather = bda_wave_status_gather_batch_pipeline != VK_NULL_HANDLE ? 1 : 0;
+		const String aux_suffix = (p_fail_stage != nullptr && bda_transfer_supported)
+				? vformat(" aux_fail=%s(%d)", p_fail_stage, int(p_fail_res))
+				: String();
+		const String summary = vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d pipes=%d%d%d%d%s",
+				bda_transfer_supported ? 1 : 0,
+				int64_t(api_ver),
+				buffer_device_address_support ? 1 : 0,
+				has_int64 ? 1 : 0,
+				has_get_bda ? 1 : 0,
+				disabled_env ? 1 : 0,
+				p_copy, p_clear, p_guard, p_gather,
+				aux_suffix);
 #ifdef ANDROID_ENABLED
-		__android_log_print(ANDROID_LOG_INFO, "godot",
-				"[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d",
-				bda_transfer_supported ? 1 : 0,
-				unsigned(api_ver),
-				buffer_device_address_support ? 1 : 0,
-				has_int64 ? 1 : 0,
-				has_get_bda ? 1 : 0,
-				disabled_env ? 1 : 0);
-		print_verbose(vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d",
-				bda_transfer_supported ? 1 : 0,
-				int64_t(api_ver),
-				buffer_device_address_support ? 1 : 0,
-				has_int64 ? 1 : 0,
-				has_get_bda ? 1 : 0,
-				disabled_env ? 1 : 0));
+		__android_log_print(ANDROID_LOG_INFO, "godot", "%s", summary.utf8().get_data());
+		print_verbose(summary);
 #else
-		print_line(vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d",
-				bda_transfer_supported ? 1 : 0,
-				int64_t(api_ver),
-				buffer_device_address_support ? 1 : 0,
-				has_int64 ? 1 : 0,
-				has_get_bda ? 1 : 0,
-				disabled_env ? 1 : 0));
+		print_line(summary);
 #endif
 	};
 
@@ -5468,7 +5554,9 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 	bda_wave_status_gather_batch_pipeline = create_compute_pipe(kBdaWaveStatusGatherBatchSpv, sizeof(kBdaWaveStatusGatherBatchSpv), "bda_wave_status_gather_batch");
 	if (bda_scatter_copy_pipeline != VK_NULL_HANDLE) {
 		bda_transfer_supported = true;
-		log_boot_status(nullptr, VK_SUCCESS);
+		// Surface auxiliary BDA compute pipeline failures (e.g. driver SPIR-V link errors)
+		// without disabling core scatter-copy support.
+		log_boot_status(fail_stage, fail_res);
 	} else {
 		_destroy_bda_transfer_pipelines_locked();
 		log_boot_status(fail_stage != nullptr ? fail_stage : "vkCreateComputePipelines", fail_res);
@@ -5932,7 +6020,7 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	create_info.size = p_size;
 	create_info.usage = p_usage & ~BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT;
-	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, physical_device_properties.apiVersion, context_driver->functions_get());
+	const PFN_vkGetBufferDeviceAddress get_bda_fn = device_functions.GetBufferDeviceAddress;
 	const bool has_bda_api = (physical_device_properties.apiVersion >= VK_API_VERSION_1_2) ||
 			enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
 	const bool want_bda = buffer_device_address_support &&
@@ -6085,7 +6173,7 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	buf_info->allocation.size = alloc_info.size;
 	buf_info->size = original_size;
 	buf_info->is_host_visible = (p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU || p_allocation_type == MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE);
-	if (want_bda) {
+	if (want_bda && get_bda_fn != nullptr) {
 		VkBufferDeviceAddressInfo addr_info = {};
 		addr_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
 		addr_info.buffer = vk_buffer;
@@ -8911,6 +8999,9 @@ void RenderingDeviceDriverVulkan::_apply_swap_chain_hdr_metadata(SwapChain *p_sw
 		return;
 	}
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
+	if (functions.GetDeviceProcAddr == nullptr) {
+		return;
+	}
 	auto set_metadata = PFN_vkSetHdrMetadataEXT(functions.GetDeviceProcAddr(vk_device, "vkSetHdrMetadataEXT"));
 	if (!set_metadata) {
 		return;
@@ -8930,29 +9021,47 @@ void RenderingDeviceDriverVulkan::_apply_swap_chain_hdr_metadata(SwapChain *p_sw
 	p_swap_chain->hdr_meta_paper_white_nits = paper_white;
 }
 
+// Retrieve surface formats in a single Vulkan call when <= 128 formats exist (Android 15+ AOSP
+// surfaces report >32 formats, so pre-sizing to 128 avoids VK_INCOMPLETE fallbacks and halves
+// redundant AOSP Gralloc4 format probes).
+static bool _query_vulkan_surface_formats(const RenderingContextDriverVulkan::Functions &p_functions, VkPhysicalDevice p_physical_device, VkSurfaceKHR p_vk_surface, TightLocalVector<VkSurfaceFormatKHR> &r_formats) {
+	constexpr uint32_t kInitialSurfaceFormatCapacity = 128;
+	uint32_t format_count = kInitialSurfaceFormatCapacity;
+	r_formats.resize(format_count);
+	VkResult err = p_functions.GetPhysicalDeviceSurfaceFormatsKHR(p_physical_device, p_vk_surface, &format_count, r_formats.ptr());
+	if (err == VK_INCOMPLETE) {
+		format_count = 0;
+		// Loop until we get the full format list. This shouldn't have to loop more than twice on most systems.
+		while (true) {
+			err = p_functions.GetPhysicalDeviceSurfaceFormatsKHR(p_physical_device, p_vk_surface, &format_count, nullptr);
+			ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
+
+			r_formats.resize(format_count);
+			err = p_functions.GetPhysicalDeviceSurfaceFormatsKHR(p_physical_device, p_vk_surface, &format_count, r_formats.ptr());
+			if (err == VK_SUCCESS) {
+				break;
+			}
+
+			ERR_FAIL_COND_V_MSG(err != VK_INCOMPLETE, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
+		}
+	} else {
+		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
+	}
+	r_formats.resize(format_count);
+	return true;
+}
+
 bool RenderingDeviceDriverVulkan::_determine_swap_chain_format(RenderingContextDriver::SurfaceID p_surface, VkFormat &r_format, VkColorSpaceKHR &r_color_space, RDD::ColorSpace &r_rdd_color_space, bool p_force_sdr) {
 	DEV_ASSERT(p_surface != 0);
 
 	RenderingContextDriverVulkan::Surface *surface = (RenderingContextDriverVulkan::Surface *)(p_surface);
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 
-	// Retrieve the formats supported by the surface.
-	uint32_t format_count = 0;
 	TightLocalVector<VkSurfaceFormatKHR> formats;
-	// Loop until we get the full format list. This shouldn't have to loop more than twice on most systems.
-	while (true) {
-		VkResult err = functions.GetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface->vk_surface, &format_count, nullptr);
-		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
-
-		formats.resize(format_count);
-		err = functions.GetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface->vk_surface, &format_count, formats.ptr());
-		if (err == VK_SUCCESS) {
-			break;
-		}
-
-		ERR_FAIL_COND_V_MSG(err != VK_INCOMPLETE, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
+	if (!_query_vulkan_surface_formats(functions, physical_device, surface->vk_surface, formats)) {
+		return false;
 	}
-	formats.resize(format_count);
+	const uint32_t format_count = formats.size();
 
 	// If the format list includes just one entry of VK_FORMAT_UNDEFINED, the surface has no preferred format.
 	if (format_count == 1 && formats[0].format == VK_FORMAT_UNDEFINED) {
@@ -9327,8 +9436,28 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	if (swappy_frame_pacer_enable) {
 		SwappyVk_initAndGetRefreshCycleDuration(get_jni_env(), static_cast<OS_Android *>(OS::get_singleton())->get_godot_java()->get_activity(), physical_device,
 				vk_device, swap_chain->vk_swapchain, &swap_chain->refresh_duration);
+		// When recreating the swapchain after returning from an external Activity (e.g. Android SAF
+		// file picker), the display may still be transitioning back from 60 Hz. Prefer the shortest
+		// supported refresh period so Swappy does not lock a high-refresh panel down to 60 Hz.
+		int supported_count = SwappyVk_getSupportedRefreshPeriodsNS(nullptr, 0, swap_chain->vk_swapchain);
+		if (supported_count > 0) {
+			TightLocalVector<uint64_t> supported_periods;
+			supported_periods.resize(supported_count);
+			int fetched = MIN(SwappyVk_getSupportedRefreshPeriodsNS(supported_periods.ptr(), supported_count, swap_chain->vk_swapchain), supported_count);
+			uint64_t best_period = swap_chain->refresh_duration;
+			for (int i = 0; i < fetched; i++) {
+				if (supported_periods[i] > 0 && (best_period == 0 || supported_periods[i] < best_period)) {
+					best_period = supported_periods[i];
+				}
+			}
+			if (best_period > 0 && (swap_chain->refresh_duration == 0 || best_period < swap_chain->refresh_duration)) {
+				swap_chain->refresh_duration = best_period;
+			}
+		}
 		SwappyVk_setWindow(vk_device, swap_chain->vk_swapchain, static_cast<OS_Android *>(OS::get_singleton())->get_native_window());
-		SwappyVk_setSwapIntervalNS(vk_device, swap_chain->vk_swapchain, swap_chain->refresh_duration);
+		const int max_fps = Engine::get_singleton() ? Engine::get_singleton()->get_max_fps() : 0;
+		const uint64_t max_time = max_fps > 0 ? uint64_t((1000.0 * 1000.0 * 1000.0) / max_fps) : 0;
+		SwappyVk_setSwapIntervalNS(vk_device, swap_chain->vk_swapchain, MAX(swap_chain->refresh_duration, max_time));
 
 		enum SwappyModes {
 			PIPELINE_FORCED_ON,
@@ -9622,22 +9751,11 @@ bool RenderingDeviceDriverVulkan::swap_chain_get_hdr_output_supported(SwapChainI
 	RenderingContextDriverVulkan::Surface *surface = (RenderingContextDriverVulkan::Surface *)(swap_chain->surface);
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 
-	// Retrieve the formats supported by the surface.
-	uint32_t format_count = 0;
 	TightLocalVector<VkSurfaceFormatKHR> formats;
-	while (true) {
-		VkResult err = functions.GetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface->vk_surface, &format_count, nullptr);
-		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
-
-		formats.resize(format_count);
-		err = functions.GetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface->vk_surface, &format_count, formats.ptr());
-		if (err == VK_SUCCESS) {
-			break;
-		}
-
-		ERR_FAIL_COND_V_MSG(err != VK_INCOMPLETE, false, vformat("Couldn't retrieve Vulkan surface formats (VkResult error %d).", err));
+	if (!_query_vulkan_surface_formats(functions, physical_device, surface->vk_surface, formats)) {
+		return false;
 	}
-	formats.resize(format_count);
+	const uint32_t format_count = formats.size();
 
 	// If the format list includes just one entry of VK_FORMAT_UNDEFINED, the surface has no preferred format.
 	// Just to be safe, we assume this means HDR will not be supported.
@@ -13555,10 +13673,11 @@ void RenderingDeviceDriverVulkan::command_render_draw_indexed_indirect(CommandBu
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw_indexed_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {
+	ERR_FAIL_NULL_MSG(device_functions.CmdDrawIndexedIndirectCount, "vkCmdDrawIndexedIndirectCount is not supported on this Vulkan device.");
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *indirect_buf_info = (const BufferInfo *)p_indirect_buffer.id;
 	const BufferInfo *count_buf_info = (const BufferInfo *)p_count_buffer.id;
-	vkCmdDrawIndexedIndirectCount(command_buffer->vk_command_buffer, indirect_buf_info->vk_buffer, p_offset, count_buf_info->vk_buffer, p_count_buffer_offset, p_max_draw_count, p_stride);
+	device_functions.CmdDrawIndexedIndirectCount(command_buffer->vk_command_buffer, indirect_buf_info->vk_buffer, p_offset, count_buf_info->vk_buffer, p_count_buffer_offset, p_max_draw_count, p_stride);
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
@@ -13568,10 +13687,11 @@ void RenderingDeviceDriverVulkan::command_render_draw_indirect(CommandBufferID p
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {
+	ERR_FAIL_NULL_MSG(device_functions.CmdDrawIndirectCount, "vkCmdDrawIndirectCount is not supported on this Vulkan device.");
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *indirect_buf_info = (const BufferInfo *)p_indirect_buffer.id;
 	const BufferInfo *count_buf_info = (const BufferInfo *)p_count_buffer.id;
-	vkCmdDrawIndirectCount(command_buffer->vk_command_buffer, indirect_buf_info->vk_buffer, p_offset, count_buf_info->vk_buffer, p_count_buffer_offset, p_max_draw_count, p_stride);
+	device_functions.CmdDrawIndirectCount(command_buffer->vk_command_buffer, indirect_buf_info->vk_buffer, p_offset, count_buf_info->vk_buffer, p_count_buffer_offset, p_max_draw_count, p_stride);
 }
 
 void RenderingDeviceDriverVulkan::command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) {
@@ -14852,7 +14972,7 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 	if (compute_cache_hit) {
 		return PipelineID(vk_pipeline);
 	}
-	ERR_FAIL_COND_V_MSG(err, PipelineID(), vformat("Couldn't create Vulkan compute pipelines (VkResult error %d).", err));
+	ERR_FAIL_COND_V_MSG(err, PipelineID(), vformat("Couldn't create Vulkan compute pipelines for shader '%s' (VkResult error %d).", shader_info->name, err));
 
 	if (pipeline_cache_control_support) {
 		prewarm_dirty_pipelines.fetch_add(1u, std::memory_order_release);
