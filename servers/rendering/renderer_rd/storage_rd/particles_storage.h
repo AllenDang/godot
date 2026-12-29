@@ -615,6 +615,7 @@ private:
 		uint64_t retire_frame = 0;
 	};
 	LocalVector<DeferredFastRefreshGuardSet> deferred_fast_refresh_guard_sets;
+	const char *last_external_prep_fail_site = nullptr;
 
 public:
 	void defer_fast_refresh_guard_set(RenderingDevice *p_rd, const ExternalOutputOwner *p_owner, uint32_t p_slot_index, RID p_set);
@@ -643,6 +644,7 @@ public:
 	ParticlesCollisionSceneRD *get_collision_scene_rd() { return collision_scene_rd; }
 	const ParticlesCollisionSceneRD *get_collision_scene_rd() const { return collision_scene_rd; }
 	RID get_external_aux_zero_sentinel_buffer() const { return external_aux_zero_sentinel_buffer; }
+	const char *get_last_external_prepare_fail_site() const { return last_external_prep_fail_site; }
 
 	bool free(RID p_rid);
 

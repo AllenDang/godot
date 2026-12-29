@@ -41,6 +41,11 @@
 #include <atomic>
 
 class TestRendererInvocationAccess;
+#ifdef TESTS_ENABLED
+namespace RendererRD {
+class TestParticleP0OwnerAccess;
+}
+#endif
 class RendererSceneRenderRD;
 class RenderingDevice;
 namespace GDExtensionDeviceExit {
@@ -88,6 +93,9 @@ public:
 		// Lazily copied from the existing completed-camera capture on first borrow.
 		class CameraCapture : public RefCounted {
 			friend class RendererViewport;
+#ifdef TESTS_ENABLED
+			friend class RendererRD::TestParticleP0OwnerAccess;
+#endif
 
 			const RID viewport;
 			const ViewPresentationKey presentation_key;

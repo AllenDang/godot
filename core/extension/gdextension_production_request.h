@@ -46,6 +46,9 @@
 
 class TestProductionResourceUseAccess;
 class TestNativeDisposalAccess;
+#ifdef TESTS_ENABLED
+class TestParticleP0DeviceAccess;
+#endif
 namespace TestProductionNativeObserve {
 struct Access;
 }
@@ -285,6 +288,9 @@ class ProductionRequest;
 // Explicit last-use return is mandatory; destruction cannot invent it.
 class ProductionOutputPin {
 	friend class ::RendererRD::ExternalOutputOwner;
+#ifdef TESTS_ENABLED
+	friend class ::RendererRD::TestParticleP0OwnerAccess;
+#endif
 	friend class Registry;
 	friend class ::RenderingDevice;
 	Registry *registry = nullptr;
@@ -742,6 +748,7 @@ class ProductionUseCell {
 	friend class ::RenderingDevice;
 #ifdef TESTS_ENABLED
 	friend class ::TestNativeDisposalAccess;
+	friend class ::TestParticleP0DeviceAccess;
 	friend struct ::TestProductionRequest::Access;
 	friend struct ::TestProductionNativeObserve::Access;
 	friend class ::TestProductionResourceUseAccess;
@@ -1107,6 +1114,7 @@ class ProductionRequest {
 	friend class ::RenderingDevice;
 #ifdef TESTS_ENABLED
 	friend class ::TestNativeDisposalAccess;
+	friend class ::TestParticleP0DeviceAccess;
 	friend struct ::TestProductionRequest::Access;
 	friend struct ::TestProductionNativeObserve::Access;
 	friend class ::TestProductionResourceUseAccess;

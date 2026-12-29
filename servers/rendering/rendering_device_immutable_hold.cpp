@@ -467,6 +467,34 @@ Error RenderingDevice::_native_immutable_resource_eligibility_locked(RID rid, ui
 	return OK;
 }
 
+GDExtensionDeviceExit::QualificationPhysicalReturn *RenderingDevice::_native_immutable_qualification_return_locked(RID rid) {
+	if (auto *qualified_buffer = _native_immutable_buffer(rid)) {
+		return qualified_buffer->qualification_return;
+	}
+	if (auto *qualified_texture = texture_owner.owns(rid) ? texture_owner.get_or_null(rid) : nullptr) {
+		return qualified_texture->qualification_return;
+	}
+	if (auto *qualified_shader = shader_owner.owns(rid) ? shader_owner.get_or_null(rid) : nullptr) {
+		return qualified_shader->qualification_return;
+	}
+	if (auto *qualified_render_pipeline = render_pipeline_owner.owns(rid) ? render_pipeline_owner.get_or_null(rid) : nullptr) {
+		return qualified_render_pipeline->qualification_return;
+	}
+	if (auto *qualified_compute_pipeline = compute_pipeline_owner.owns(rid) ? compute_pipeline_owner.get_or_null(rid) : nullptr) {
+		return qualified_compute_pipeline->qualification_return;
+	}
+	if (auto *qualified_sampler = sampler_owner.owns(rid) ? sampler_owner.get_or_null(rid) : nullptr) {
+		return qualified_sampler->qualification_return;
+	}
+	if (auto *qualified_uniform_set = uniform_set_owner.owns(rid) ? uniform_set_owner.get_or_null(rid) : nullptr) {
+		return qualified_uniform_set->qualification_return;
+	}
+	if (auto *qualified_framebuffer = framebuffer_owner.owns(rid) ? framebuffer_owner.get_or_null(rid) : nullptr) {
+		return qualified_framebuffer->qualification_return;
+	}
+	return nullptr;
+}
+
 template <typename Visitor>
 Error RenderingDevice::_native_immutable_visit_related_locked(RID rid, NativeClosureMode mode, Visitor &&visit) {
 	// Engine-global fallback textures (default white/black/normal/etc.) and default samplers
@@ -505,6 +533,14 @@ Error RenderingDevice::_native_immutable_visit_related_locked(RID rid, NativeClo
 	for (const auto *edges : { dependents, dependencies }) {
 		if (edges) {
 			for (RID related : *edges) {
+				// Request-qualified dependents (e.g. a sibling ProductionRequest's UniformSet
+				// or Pipeline sharing a particle texture, sampler, or shader) have lifetime
+				// owned exclusively by their qualification_return cell. A borrowed
+				// MATERIAL_DISPOSAL observer never frees them and must not fan into them or
+				// fail preflight with ERR_UNAUTHORIZED.
+				if (mode == NativeClosureMode::MATERIAL_DISPOSAL && _native_immutable_qualification_return_locked(related) != nullptr) {
+					continue;
+				}
 				const Error error = visit(related);
 				if (error != OK) {
 					return error;
@@ -1347,20 +1383,7 @@ Error RenderingDevice::_production_output_resource_preflight_locked(GDExtensionD
 #endif
 		return ERR_INVALID_DATA;
 	}
-	QualificationPhysicalReturn *qualified = nullptr;
-	if (auto *qualified_buffer = _native_immutable_buffer(rid)) {
-		qualified = qualified_buffer->qualification_return;
-	} else if (auto *qualified_texture = texture_owner.owns(rid) ? texture_owner.get_or_null(rid) : nullptr) {
-		qualified = qualified_texture->qualification_return;
-	} else if (auto *qualified_shader = shader_owner.owns(rid) ? shader_owner.get_or_null(rid) : nullptr) {
-		qualified = qualified_shader->qualification_return;
-	} else if (auto *qualified_pipeline = compute_pipeline_owner.owns(rid) ? compute_pipeline_owner.get_or_null(rid) : nullptr) {
-		qualified = qualified_pipeline->qualification_return;
-	} else if (auto *qualified_sampler = sampler_owner.owns(rid) ? sampler_owner.get_or_null(rid) : nullptr) {
-		qualified = qualified_sampler->qualification_return;
-	} else if (auto *qualified_uniform_set = uniform_set_owner.owns(rid) ? uniform_set_owner.get_or_null(rid) : nullptr) {
-		qualified = qualified_uniform_set->qualification_return;
-	}
+	QualificationPhysicalReturn *qualified = _native_immutable_qualification_return_locked(rid);
 	if (qualified) {
 		bool original = false;
 		auto same_use = [&](const ProductionResourceUse &use) { return use.physical == qualified && use.request == &request && use.request_serial == request.serial && use.rid == rid.get_id() && use.same_physical() && use.linked(); };

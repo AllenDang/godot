@@ -35,10 +35,12 @@ TEST_FORCE_LINK(test_particle_p0_fixes)
 #ifdef RD_ENABLED
 
 #include "core/extension/gdextension_library_exit_guard.h"
+#include "core/extension/gdextension_production_request.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_device.h"
 
 #include <cstring>
@@ -157,6 +159,68 @@ public:
 
 		owner.state = ExternalOutputOwner::GenerationState::RELEASED;
 	}
+
+	static void run_view_acquire_guard_resources_ready_test(RenderingDevice &p_rd) {
+		ExternalOutputConfig cfg;
+		cfg.profile = ExternalOutputConfig::INSTANCE_192;
+		cfg.capacity = 4;
+		cfg.max_views = 1;
+		cfg.max_inflight = 1;
+		cfg.pass_mask = ExternalOutputConfig::PASS_OPAQUE;
+		cfg.motion = ExternalOutputConfig::DISABLED;
+		cfg.producer_tag = make_tag_bytes(0x11);
+		cfg.device_tag = make_tag_bytes(0x22);
+		cfg.layout_digest = make_tag_bytes(0x33);
+		cfg.mapping_digest = make_tag_bytes(0x44);
+		cfg.numeric_profile_digest = make_tag_bytes(0x55);
+
+		ExternalOutputOwner owner(cfg, 1);
+		owner.device = &p_rd;
+		CHECK(owner.install_reserved_cells(2, 2) == OK);
+		owner.state = ExternalOutputOwner::GenerationState::ACTIVE;
+
+		RendererViewport viewports;
+		RendererViewport::Viewport::ViewPresentationKey key;
+		RendererViewport::Viewport::CameraSourceToken token;
+		RendererSceneRender::CameraData cam_data;
+		RendererViewport::Viewport::CameraInvocation invocation;
+		Ref<RendererViewport::Viewport::CameraCapture> capture(memnew(RendererViewport::Viewport::CameraCapture(
+				RID::from_uint64(0x5001), key, token, cam_data, invocation, token, cam_data)));
+
+		auto &slot = owner.slots[0];
+		slot.state = ExternalOutputOwner::LeaseState::SEALED_RECORDED;
+		slot.publication_closed = false;
+		slot.pass_uses_closed = false;
+		slot.retained_host_snapshot = true;
+		slot.native_camera_source = capture;
+		slot.original_registry = &GDExtensionDeviceExit::Registry::get_singleton();
+		slot.original_pin.registry = slot.original_registry;
+
+		// When guard_resources_ready is false, view_acquire must fail closed with ERR_UNAUTHORIZED.
+		slot.guard_resources_ready = false;
+		ExternalPacketViewLease lease;
+		CHECK(owner.view_acquire(0, viewports, capture, lease) == ERR_UNAUTHORIZED);
+		CHECK(lease.is_empty());
+
+		// Once guard_resources_ready is true, view_acquire passes the slot readiness guard
+		// and proceeds to viewport presentation validation (ERR_INVALID_DATA for unregistered viewport).
+		slot.guard_resources_ready = true;
+		CHECK(owner.view_acquire(0, viewports, capture, lease) == ERR_INVALID_DATA);
+		CHECK(lease.is_empty());
+
+		// Restore clean teardown state.
+		slot.original_pin.registry = nullptr;
+		slot.original_registry = nullptr;
+		slot.native_camera_source.unref();
+		slot.retained_host_snapshot = false;
+		slot.guard_resources_ready = false;
+		slot.publication_closed = true;
+		slot.pass_uses_closed = true;
+		slot.state = ExternalOutputOwner::LeaseState::EMPTY;
+		owner.state = ExternalOutputOwner::GenerationState::CONFIGURED;
+		CHECK(owner.return_reserved_cells() == OK);
+		owner.state = ExternalOutputOwner::GenerationState::RELEASED;
+	}
 };
 
 } // namespace RendererRD
@@ -210,6 +274,125 @@ public:
 		CHECK(visited_bidirectional[0] == unrelated_set_a);
 
 		rd.dependency_map.clear();
+		rd.native_finalization_returned = true;
+	}
+
+	static void run_material_disposal_skips_qualified_dependents_test() {
+		RenderingDevice *prev_rd = RenderingDevice::get_singleton();
+		REQUIRE(prev_rd == nullptr);
+		RenderingDevice rd;
+		rd.render_thread_id = Thread::get_caller_id();
+
+		GDExtensionDeviceExit::QualificationPhysicalReturn sibling_qual_cell;
+
+		RenderingDevice::Texture shared_tex_data;
+		shared_tex_data.driver_id.id = 0x101;
+		const RID shared_tex = rd.texture_owner.make_rid(shared_tex_data);
+
+		RenderingDevice::Texture qualified_tex_data;
+		qualified_tex_data.driver_id.id = 0x102;
+		qualified_tex_data.qualification_return = &sibling_qual_cell;
+		const RID qualified_tex = rd.texture_owner.make_rid(qualified_tex_data);
+
+		RenderingDevice::UniformSet mat_set_data;
+		mat_set_data.driver_id.id = 0x201;
+		const RID mat_set = rd.uniform_set_owner.make_rid(mat_set_data);
+
+		RenderingDevice::UniformSet ordinary_set_data;
+		ordinary_set_data.driver_id.id = 0x202;
+		const RID ordinary_set = rd.uniform_set_owner.make_rid(ordinary_set_data);
+
+		RenderingDevice::UniformSet qualified_set_data;
+		qualified_set_data.driver_id.id = 0x203;
+		qualified_set_data.qualification_return = &sibling_qual_cell;
+		const RID qualified_set = rd.uniform_set_owner.make_rid(qualified_set_data);
+
+		RenderingDevice::RenderPipeline qualified_pipeline_data;
+		qualified_pipeline_data.driver_id.id = 0x301;
+		qualified_pipeline_data.qualification_return = &sibling_qual_cell;
+		const RID qualified_pipeline = rd.render_pipeline_owner.make_rid(qualified_pipeline_data);
+
+		// A shared particle texture has one ordinary sibling UniformSet plus two
+		// request-qualified dependents owned by another ProductionRequest.
+		rd.reverse_dependency_map[mat_set].insert(shared_tex);
+		rd.dependency_map[shared_tex].insert(ordinary_set);
+		rd.dependency_map[shared_tex].insert(qualified_set);
+		rd.dependency_map[shared_tex].insert(qualified_pipeline);
+
+		// 1. MATERIAL_DISPOSAL visits only the ordinary dependent and skips qualified dependents.
+		Vector<RID> visited_disposal;
+		CHECK(rd._test_native_immutable_visit_related_locked(shared_tex, RenderingDevice::NativeClosureMode::MATERIAL_DISPOSAL, visited_disposal) == OK);
+		CHECK(visited_disposal.size() == 1);
+		CHECK(visited_disposal[0] == ordinary_set);
+
+		// 2. BIDIRECTIONAL still visits all dependents including qualified ones.
+		Vector<RID> visited_bidirectional;
+		CHECK(rd._test_native_immutable_visit_related_locked(shared_tex, RenderingDevice::NativeClosureMode::BIDIRECTIONAL, visited_bidirectional) == OK);
+		CHECK(visited_bidirectional.size() == 3);
+		CHECK(visited_bidirectional.has(ordinary_set));
+		CHECK(visited_bidirectional.has(qualified_set));
+		CHECK(visited_bidirectional.has(qualified_pipeline));
+
+		// 3. Prospective MATERIAL_DISPOSAL closure from mat_set excludes sibling qualified dependents,
+		//    and every discovered node passes resource preflight for an unrelated ProductionRequest.
+		const RenderingDevice::NativeProspectiveKey mat_root{ mat_set, UINT32_MAX };
+		Vector<RenderingDevice::NativeProspectiveKey> closure_nodes;
+		CHECK(rd._native_prospective_closure_keys_locked(
+					  VectorView<RenderingDevice::NativeProspectiveKey>(&mat_root, 1),
+					  VectorView<RenderingDevice::NativeProspectiveSymbol>(),
+					  64,
+					  RenderingDevice::NativeClosureMode::MATERIAL_DISPOSAL,
+					  closure_nodes) == OK);
+		CHECK(closure_nodes.has(RenderingDevice::NativeProspectiveKey{ mat_set, UINT32_MAX }));
+		CHECK(closure_nodes.has(RenderingDevice::NativeProspectiveKey{ shared_tex, UINT32_MAX }));
+		CHECK(closure_nodes.has(RenderingDevice::NativeProspectiveKey{ ordinary_set, UINT32_MAX }));
+		CHECK_FALSE(closure_nodes.has(RenderingDevice::NativeProspectiveKey{ qualified_set, UINT32_MAX }));
+		CHECK_FALSE(closure_nodes.has(RenderingDevice::NativeProspectiveKey{ qualified_pipeline, UINT32_MAX }));
+
+		GDExtensionDeviceExit::ProductionRequest unrelated_request;
+		unrelated_request.serial = 42;
+		const RenderingDevice::NativeProspectiveMaterialOrigin origin{ RID::from_uint64(0x9001), 1 };
+		for (const auto &key : closure_nodes) {
+			RenderingDevice::NativeProspectiveDisposalMetadata meta;
+			CHECK(rd._production_output_resource_preflight_locked(
+						  unrelated_request, key.actual, 0,
+						  VectorView<RenderingDevice::NativeProspectiveMaterialOrigin>(&origin, 1), meta) == OK);
+		}
+
+		// 4. Security invariant: if mat_set directly depends on a foreign qualified texture,
+		//    DEPENDENCIES expansion still includes it and preflight rejects with ERR_UNAUTHORIZED.
+		rd.reverse_dependency_map[mat_set].insert(qualified_tex);
+		Vector<RenderingDevice::NativeProspectiveKey> direct_nodes;
+		CHECK(rd._native_prospective_closure_keys_locked(
+					  VectorView<RenderingDevice::NativeProspectiveKey>(&mat_root, 1),
+					  VectorView<RenderingDevice::NativeProspectiveSymbol>(),
+					  64,
+					  RenderingDevice::NativeClosureMode::MATERIAL_DISPOSAL,
+					  direct_nodes) == OK);
+		CHECK(direct_nodes.has(RenderingDevice::NativeProspectiveKey{ qualified_tex, UINT32_MAX }));
+		RenderingDevice::NativeProspectiveDisposalMetadata meta;
+		CHECK(rd._production_output_resource_preflight_locked(
+					  unrelated_request, qualified_tex, 0,
+					  VectorView<RenderingDevice::NativeProspectiveMaterialOrigin>(&origin, 1), meta) == ERR_UNAUTHORIZED);
+
+		// Clean up test RIDs before RenderingDevice destruction.
+		rd.dependency_map.clear();
+		rd.reverse_dependency_map.clear();
+		rd.render_pipeline_owner.free(qualified_pipeline);
+		rd.uniform_set_owner.free(qualified_set);
+		rd.uniform_set_owner.free(ordinary_set);
+		rd.uniform_set_owner.free(mat_set);
+		rd.texture_owner.free(qualified_tex);
+		rd.texture_owner.free(shared_tex);
+		rd.native_finalization_returned = true;
+	}
+
+	static void run_view_acquire_guard_resources_ready_test() {
+		RenderingDevice *prev_rd = RenderingDevice::get_singleton();
+		REQUIRE(prev_rd == nullptr);
+		RenderingDevice rd;
+		rd.render_thread_id = Thread::get_caller_id();
+		RendererRD::TestParticleP0OwnerAccess::run_view_acquire_guard_resources_ready_test(rd);
 		rd.native_finalization_returned = true;
 	}
 
@@ -270,6 +453,14 @@ TEST_CASE("[ExternalOutputOwner] view_epoch forward transition retires old slots
 
 TEST_CASE("[RenderingDevice] MATERIAL_DISPOSAL skips engine singleton default texture dependent fan-out") {
 	TestParticleP0DeviceAccess::run_material_disposal_singleton_fanout_test();
+}
+
+TEST_CASE("[RenderingDevice] MATERIAL_DISPOSAL skips request-qualified dependents while preserving direct qualification checks") {
+	TestParticleP0DeviceAccess::run_material_disposal_skips_qualified_dependents_test();
+}
+
+TEST_CASE("[ExternalOutputOwner] view_acquire rejects slot before guard_resources_ready") {
+	TestParticleP0DeviceAccess::run_view_acquire_guard_resources_ready_test();
 }
 
 TEST_CASE("[ProductionOutput] Registry::Lock non-reentrant and INDEXED_144 skips _ensure_recording_ready") {

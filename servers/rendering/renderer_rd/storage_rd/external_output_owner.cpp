@@ -831,6 +831,8 @@ void ExternalOutputOwner::unselect_preparation_tuple(uint32_t p_slot, uint32_t p
 	row.source_geometry = nullptr;
 	row.source_material = RID();
 	row.source_material_generation = 0;
+	row.prep_fail_site = nullptr;
+	row.last_call_reused = false;
 	row.tuple_state = ExternalPipelinePreparation::TupleState::UNSELECTED;
 	slot.invalidate_replay_row(p_index);
 	if (slot.preparation_selected_count) {
@@ -1682,7 +1684,7 @@ Error ExternalOutputOwner::view_acquire(uint32_t p_slot, RendererViewport &p_vie
 	// This Ref was retained by the original prepared action/seal. Matching
 	// projection bytes or a caller-selected slot cannot issue a view lease.
 	if (slot.native_camera_source.is_null() || slot.native_camera_source != p_source || !slot.retained_host_snapshot ||
-			slot.publication_closed || slot.pass_uses_closed || slot.original_pin.is_empty() || !slot.original_registry ||
+			slot.publication_closed || slot.pass_uses_closed || !slot.guard_resources_ready || slot.original_pin.is_empty() || !slot.original_registry ||
 			(slot.state != LeaseState::SEALED_RECORDED && slot.state != LeaseState::ADOPTED)) {
 		return ERR_UNAUTHORIZED;
 	}

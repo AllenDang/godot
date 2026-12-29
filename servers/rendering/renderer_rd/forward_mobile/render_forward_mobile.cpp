@@ -4564,7 +4564,13 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 			static std::atomic<uint64_t> external_prep_err_count{ 0 };
 			const uint64_t count = external_prep_err_count.fetch_add(1, std::memory_order_relaxed) + 1;
 			if (count <= 4 || (count & (count - 1)) == 0) {
-				WARN_PRINT(vformat("ForwardMobile: external_pipeline_prepare_for_view failed (err=%d, count=%d).", int(prep_err), int64_t(count)));
+				const char *site = (preparation && preparation->prep_fail_site)
+						? preparation->prep_fail_site
+						: particles_storage->get_last_external_prepare_fail_site();
+				const int reused = preparation ? int(preparation->last_call_reused) : 0;
+				const int row_state = preparation ? int(preparation->tuple_state) : -1;
+				WARN_PRINT(vformat("ForwardMobile: external_pipeline_prepare_for_view failed (err=%d, count=%d, site=%s, profile=%d, pass=%d, reused=%d, row_state=%d).",
+						int(prep_err), int64_t(count), site ? site : "unknown", int(view.get_profile()), int(item.request.pass), reused, row_state));
 			}
 		}
 		ERR_FAIL_COND(view.release_checked() != OK);
@@ -6173,8 +6179,11 @@ Error RenderForwardMobile::external_pipeline_prepare(const RendererRD::ExternalS
 #endif
 		return ERR_UNAUTHORIZED;
 	}
-	auto fail = [&]([[maybe_unused]] const char *p_stage, Error p_error) {
+	auto fail = [&](const char *p_stage, Error p_error) {
 		r_preparation.last_error = p_error;
+		if (p_error != OK && !r_preparation.prep_fail_site) {
+			r_preparation.prep_fail_site = p_stage;
+		}
 #ifdef TESTS_ENABLED
 		trace_result(p_stage, p_error);
 #endif
