@@ -3146,29 +3146,31 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 
 		const bool no_previous_records = push.capacity != 0 && (is_instance64 || (proof.options[0] == 0 && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.is_null() && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0));
 		const bool aux_enabled = push.capacity != 0 && proof.options[1] == 1;
+		uint32_t guard_mode_flags = 0u;
 		Guard::Mode init_mode = Guard::INIT;
 		Guard::Mode validate_mode = Guard::VALIDATE;
 		Guard::Mode finalize_mode = Guard::FINALIZE;
 		if (is_instance64) {
+			guard_mode_flags |= Guard::MODE_FLAG_INSTANCE64 | Guard::MODE_FLAG_NO_MOTION;
 			if (push.capacity == 0) {
-				init_mode = Guard::INIT_INSTANCE64_EMPTY;
-				finalize_mode = Guard::FINALIZE_EMPTY;
+				guard_mode_flags |= Guard::MODE_FLAG_EMPTY;
 			} else {
-				init_mode = aux_enabled ? Guard::INIT_INSTANCE64_AUX : Guard::INIT_INSTANCE64;
+				if (aux_enabled) {
+					guard_mode_flags |= Guard::MODE_FLAG_AUX_PARAMS;
+				}
 				validate_mode = aux_enabled ? Guard::VALIDATE_INSTANCE64_AUX : Guard::VALIDATE_INSTANCE64;
-				finalize_mode = aux_enabled ? Guard::FINALIZE_NO_MOTION_AUX : Guard::FINALIZE_NO_MOTION;
 			}
 		} else if (push.capacity == 0) {
-			init_mode = Guard::INIT_EMPTY;
-			finalize_mode = Guard::FINALIZE_EMPTY;
+			guard_mode_flags |= Guard::MODE_FLAG_EMPTY;
 		} else if (no_previous_records) {
-			init_mode = aux_enabled ? Guard::INIT_NO_MOTION_AUX : Guard::INIT_NO_MOTION;
+			guard_mode_flags |= Guard::MODE_FLAG_NO_MOTION;
+			if (aux_enabled) {
+				guard_mode_flags |= Guard::MODE_FLAG_AUX_PARAMS;
+			}
 			validate_mode = aux_enabled ? Guard::VALIDATE_NO_MOTION_AUX : Guard::VALIDATE_NO_MOTION;
-			finalize_mode = aux_enabled ? Guard::FINALIZE_NO_MOTION_AUX : Guard::FINALIZE_NO_MOTION;
 		} else if (aux_enabled) {
-			init_mode = Guard::INIT_AUX;
+			guard_mode_flags |= Guard::MODE_FLAG_AUX_PARAMS;
 			validate_mode = Guard::VALIDATE_AUX;
-			finalize_mode = Guard::FINALIZE_AUX;
 		}
 
 		const bool need_validate = fast_refresh_item_needs_validate(false, push.capacity, proof.options[2]);
@@ -3290,6 +3292,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 		Guard::PushConstant stage_pc = push;
 		stage_pc.record_base = 0;
 		stage_pc.record_count = 0;
+		stage_pc.mode_flags = guard_mode_flags;
 		rd->compute_list_bind_compute_pipeline(cl, init_pipe);
 		rd->compute_list_bind_uniform_set(cl, init_set, 0);
 		rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
@@ -3302,6 +3305,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 				Guard::PushConstant chunk = push;
 				chunk.record_base = base;
 				chunk.record_count = uint32_t(MIN(chunk_capacity, uint64_t(push.capacity - base)));
+				chunk.mode_flags = guard_mode_flags;
 				const uint32_t groups_x = (chunk.record_count + 63u) / 64u;
 				rd->compute_list_bind_compute_pipeline(cl, validate_pipe);
 				rd->compute_list_bind_uniform_set(cl, validate_set, 0);
@@ -3360,16 +3364,15 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 				slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0 &&
 				slot.storage->resources[ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].rid.is_null() &&
 				slot.storage->resources[ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].bytes == 0;
+		uint32_t guard_mode_flags = 0u;
 		Guard::Mode init_mode = Guard::INIT;
 		Guard::Mode validate_mode = Guard::VALIDATE;
 		Guard::Mode finalize_mode = Guard::FINALIZE;
 		if (push.capacity == 0) {
-			init_mode = Guard::INIT_EMPTY;
-			finalize_mode = Guard::FINALIZE_EMPTY;
+			guard_mode_flags |= Guard::MODE_FLAG_EMPTY;
 		} else if (motion_buffers_omitted) {
-			init_mode = Guard::INIT_NO_MOTION;
+			guard_mode_flags |= Guard::MODE_FLAG_NO_MOTION;
 			validate_mode = Guard::VALIDATE_NO_MOTION;
-			finalize_mode = Guard::FINALIZE_NO_MOTION;
 		}
 
 		const bool need_validate = fast_refresh_item_needs_validate(false, push.capacity, proof.options[2]);
@@ -3515,6 +3518,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 		Guard::PushConstant stage_pc = push;
 		stage_pc.segment_base = 0;
 		stage_pc.segment_count = 0;
+		stage_pc.mode_flags = guard_mode_flags;
 		rd->compute_list_bind_compute_pipeline(cl, init_pipe);
 		rd->compute_list_bind_uniform_set(cl, init_set, 0);
 		rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
@@ -3527,6 +3531,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 				Guard::PushConstant chunk = push;
 				chunk.segment_base = base;
 				chunk.segment_count = uint32_t(MIN(chunk_capacity, uint64_t(push.capacity - base)));
+				chunk.mode_flags = guard_mode_flags;
 				const uint32_t groups_x = (chunk.segment_count + 63u) / 64u;
 				rd->compute_list_bind_compute_pipeline(cl, validate_pipe);
 				rd->compute_list_bind_uniform_set(cl, validate_set, 0);
@@ -4006,35 +4011,32 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 
 			const bool no_previous_records = push.capacity != 0 && (is_instance64 || (proof.options[0] == 0 && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.is_null() && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0));
 			const bool aux_enabled = push.capacity != 0 && proof.options[1] == 1;
+			uint32_t guard_fused_flags = 0u;
 			Guard::Mode init_mode = Guard::INIT;
 			Guard::Mode validate_mode = Guard::VALIDATE;
 			Guard::Mode finalize_mode = Guard::FINALIZE;
 			Guard::Mode fused_mode = Guard::INIT_FINALIZE;
 			if (is_instance64) {
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
 				if (push.capacity == 0) {
-					init_mode = Guard::INIT_INSTANCE64_EMPTY;
-					finalize_mode = Guard::FINALIZE_EMPTY;
-					fused_mode = Guard::INIT_FINALIZE_INSTANCE64_EMPTY;
+					guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
 				} else {
-					init_mode = aux_enabled ? Guard::INIT_INSTANCE64_AUX : Guard::INIT_INSTANCE64;
+					if (aux_enabled) {
+						guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+					}
 					validate_mode = aux_enabled ? Guard::VALIDATE_INSTANCE64_AUX : Guard::VALIDATE_INSTANCE64;
-					finalize_mode = aux_enabled ? Guard::FINALIZE_NO_MOTION_AUX : Guard::FINALIZE_NO_MOTION;
-					fused_mode = aux_enabled ? Guard::INIT_FINALIZE_INSTANCE64_AUX : Guard::INIT_FINALIZE_INSTANCE64;
 				}
 			} else if (push.capacity == 0) {
-				init_mode = Guard::INIT_EMPTY;
-				finalize_mode = Guard::FINALIZE_EMPTY;
-				fused_mode = Guard::INIT_FINALIZE_EMPTY;
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
 			} else if (no_previous_records) {
-				init_mode = aux_enabled ? Guard::INIT_NO_MOTION_AUX : Guard::INIT_NO_MOTION;
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
+				if (aux_enabled) {
+					guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+				}
 				validate_mode = aux_enabled ? Guard::VALIDATE_NO_MOTION_AUX : Guard::VALIDATE_NO_MOTION;
-				finalize_mode = aux_enabled ? Guard::FINALIZE_NO_MOTION_AUX : Guard::FINALIZE_NO_MOTION;
-				fused_mode = aux_enabled ? Guard::INIT_FINALIZE_NO_MOTION_AUX : Guard::INIT_FINALIZE_NO_MOTION;
 			} else if (aux_enabled) {
-				init_mode = Guard::INIT_AUX;
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
 				validate_mode = Guard::VALIDATE_AUX;
-				finalize_mode = Guard::FINALIZE_AUX;
-				fused_mode = Guard::INIT_FINALIZE_AUX;
 			}
 
 			const bool need_validate = fast_refresh_item_needs_validate(skip_validate, push.capacity, proof.options[2]);
@@ -4190,32 +4192,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				continue;
 			}
 
-			uint32_t fused_flags = 0u;
-			switch (fused_mode) {
-				case Guard::INIT_FINALIZE_EMPTY:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
-					break;
-				case Guard::INIT_FINALIZE_NO_MOTION:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
-					break;
-				case Guard::INIT_FINALIZE_AUX:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
-					break;
-				case Guard::INIT_FINALIZE_NO_MOTION_AUX:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED | RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
-					break;
-				case Guard::INIT_FINALIZE_INSTANCE64:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
-					break;
-				case Guard::INIT_FINALIZE_INSTANCE64_AUX:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED | RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
-					break;
-				case Guard::INIT_FINALIZE_INSTANCE64_EMPTY:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
-					break;
-				default:
-					break;
-			}
+			uint32_t fused_flags = guard_fused_flags;
 
 			BatchedGuardItem item;
 			item.input_index = idx;
@@ -4289,19 +4266,16 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0 &&
 					slot.storage->resources[ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].rid.is_null() &&
 					slot.storage->resources[ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].bytes == 0;
+			uint32_t guard_fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144;
 			Guard::Mode init_mode = Guard::INIT;
 			Guard::Mode validate_mode = Guard::VALIDATE;
 			Guard::Mode finalize_mode = Guard::FINALIZE;
 			Guard::Mode fused_mode = Guard::INIT_FINALIZE;
 			if (push.capacity == 0) {
-				init_mode = Guard::INIT_EMPTY;
-				finalize_mode = Guard::FINALIZE_EMPTY;
-				fused_mode = Guard::INIT_FINALIZE_EMPTY;
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
 			} else if (motion_buffers_omitted) {
-				init_mode = Guard::INIT_NO_MOTION;
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
 				validate_mode = Guard::VALIDATE_NO_MOTION;
-				finalize_mode = Guard::FINALIZE_NO_MOTION;
-				fused_mode = Guard::INIT_FINALIZE_NO_MOTION;
 			}
 
 			const bool need_validate = fast_refresh_item_needs_validate(skip_validate, push.capacity, proof.options[2]);
@@ -4483,12 +4457,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				continue;
 			}
 
-			uint32_t fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144;
-			if (fused_mode == Guard::INIT_FINALIZE_EMPTY) {
-				fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
-			} else if (fused_mode == Guard::INIT_FINALIZE_NO_MOTION) {
-				fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
-			}
+			uint32_t fused_flags = guard_fused_flags;
 
 			BatchedGuardItem item;
 			item.input_index = idx;
@@ -4673,11 +4642,29 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 						uint32_t surface_count = 0;
 						uint32_t base = 0;
 						uint32_t count = 0;
-						uint32_t reserved0 = 0;
+						uint32_t mode_flags = 0;
 						uint32_t reserved1 = 0;
 					};
 					static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuard::PushConstant));
 					static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuardIndexed144::PushConstant));
+					auto guard_mode_flags = [](uint32_t p_fused_flags) -> uint32_t {
+						uint32_t out = 0u;
+						if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY) != 0u) {
+							out |= ParticlesExternalGuard::MODE_FLAG_EMPTY;
+						}
+						if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED) != 0u) {
+							out |= ParticlesExternalGuard::MODE_FLAG_NO_MOTION;
+						}
+						if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144) == 0u) {
+							if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED) != 0u) {
+								out |= ParticlesExternalGuard::MODE_FLAG_AUX_PARAMS;
+							}
+							if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64) != 0u) {
+								out |= ParticlesExternalGuard::MODE_FLAG_INSTANCE64;
+							}
+						}
+						return out;
+					};
 
 					// Partition the batch inside the same compute_list so single-mesh Tier-2 outputs
 					// always stay on the 0-barrier fused INIT_FINALIZE path even when one or more
@@ -4695,6 +4682,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 						stage_pc.sequence_low = uint32_t(item.next_present_seq);
 						stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
 						stage_pc.surface_count = item.surface_count;
+						stage_pc.mode_flags = guard_mode_flags(item.fused_flags);
 						if (item.fused_pipe != bound_pipe) {
 							rd->compute_list_bind_compute_pipeline(cl, item.fused_pipe);
 							bound_pipe = item.fused_pipe;
@@ -4716,6 +4704,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 							stage_pc.sequence_low = uint32_t(item.next_present_seq);
 							stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
 							stage_pc.surface_count = item.surface_count;
+							stage_pc.mode_flags = guard_mode_flags(item.fused_flags);
 							if (item.init_pipe != bound_pipe) {
 								rd->compute_list_bind_compute_pipeline(cl, item.init_pipe);
 								bound_pipe = item.init_pipe;
@@ -4750,6 +4739,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 									chunk.surface_count = item.surface_count;
 									chunk.base = base;
 									chunk.count = uint32_t(MIN(chunk_capacity, uint64_t(item.capacity - base)));
+									chunk.mode_flags = guard_mode_flags(item.fused_flags);
 									const uint32_t groups_x = (chunk.count + 63u) / 64u;
 									rd->compute_list_set_push_constant(cl, &chunk, sizeof(chunk));
 									rd->compute_list_dispatch(cl, groups_x, 1, 1);
@@ -4773,6 +4763,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 							stage_pc.sequence_low = uint32_t(item.next_present_seq);
 							stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
 							stage_pc.surface_count = item.surface_count;
+							stage_pc.mode_flags = guard_mode_flags(item.fused_flags);
 							if (item.finalize_pipe != bound_pipe) {
 								rd->compute_list_bind_compute_pipeline(cl, item.finalize_pipe);
 								bound_pipe = item.finalize_pipe;
@@ -5246,35 +5237,32 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 
 			const bool no_previous_records = push.capacity != 0 && (is_instance64 || (proof.options[0] == 0 && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.is_null() && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0));
 			const bool aux_enabled = push.capacity != 0 && proof.options[1] == 1;
+			uint32_t guard_fused_flags = 0u;
 			Guard::Mode init_mode = Guard::INIT;
 			Guard::Mode validate_mode = Guard::VALIDATE;
 			Guard::Mode finalize_mode = Guard::FINALIZE;
 			Guard::Mode fused_mode = Guard::INIT_FINALIZE;
 			if (is_instance64) {
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
 				if (push.capacity == 0) {
-					init_mode = Guard::INIT_INSTANCE64_EMPTY;
-					finalize_mode = Guard::FINALIZE_EMPTY;
-					fused_mode = Guard::INIT_FINALIZE_INSTANCE64_EMPTY;
+					guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
 				} else {
-					init_mode = aux_enabled ? Guard::INIT_INSTANCE64_AUX : Guard::INIT_INSTANCE64;
+					if (aux_enabled) {
+						guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+					}
 					validate_mode = aux_enabled ? Guard::VALIDATE_INSTANCE64_AUX : Guard::VALIDATE_INSTANCE64;
-					finalize_mode = aux_enabled ? Guard::FINALIZE_NO_MOTION_AUX : Guard::FINALIZE_NO_MOTION;
-					fused_mode = aux_enabled ? Guard::INIT_FINALIZE_INSTANCE64_AUX : Guard::INIT_FINALIZE_INSTANCE64;
 				}
 			} else if (push.capacity == 0) {
-				init_mode = Guard::INIT_EMPTY;
-				finalize_mode = Guard::FINALIZE_EMPTY;
-				fused_mode = Guard::INIT_FINALIZE_EMPTY;
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
 			} else if (no_previous_records) {
-				init_mode = aux_enabled ? Guard::INIT_NO_MOTION_AUX : Guard::INIT_NO_MOTION;
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
+				if (aux_enabled) {
+					guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
+				}
 				validate_mode = aux_enabled ? Guard::VALIDATE_NO_MOTION_AUX : Guard::VALIDATE_NO_MOTION;
-				finalize_mode = aux_enabled ? Guard::FINALIZE_NO_MOTION_AUX : Guard::FINALIZE_NO_MOTION;
-				fused_mode = aux_enabled ? Guard::INIT_FINALIZE_NO_MOTION_AUX : Guard::INIT_FINALIZE_NO_MOTION;
 			} else if (aux_enabled) {
-				init_mode = Guard::INIT_AUX;
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
 				validate_mode = Guard::VALIDATE_AUX;
-				finalize_mode = Guard::FINALIZE_AUX;
-				fused_mode = Guard::INIT_FINALIZE_AUX;
 			}
 
 			const bool need_validate = fast_refresh_item_needs_validate(skip_validate, push.capacity, proof.options[2]);
@@ -5437,32 +5425,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 				last_presented_viewport = slot.scene_cull_viewport;
 			}
 
-			uint32_t fused_flags = 0u;
-			switch (fused_mode) {
-				case Guard::INIT_FINALIZE_EMPTY:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
-					break;
-				case Guard::INIT_FINALIZE_NO_MOTION:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
-					break;
-				case Guard::INIT_FINALIZE_AUX:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
-					break;
-				case Guard::INIT_FINALIZE_NO_MOTION_AUX:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED | RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
-					break;
-				case Guard::INIT_FINALIZE_INSTANCE64:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
-					break;
-				case Guard::INIT_FINALIZE_INSTANCE64_AUX:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED | RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED;
-					break;
-				case Guard::INIT_FINALIZE_INSTANCE64_EMPTY:
-					fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64 | RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY | RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
-					break;
-				default:
-					break;
-			}
+			uint32_t fused_flags = guard_fused_flags;
 
 			BatchedGuardItem item;
 			item.input_index = idx;
@@ -5577,19 +5540,16 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 					slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0 &&
 					slot.storage->resources[ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].rid.is_null() &&
 					slot.storage->resources[ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].bytes == 0;
+			uint32_t guard_fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144;
 			Guard::Mode init_mode = Guard::INIT;
 			Guard::Mode validate_mode = Guard::VALIDATE;
 			Guard::Mode finalize_mode = Guard::FINALIZE;
 			Guard::Mode fused_mode = Guard::INIT_FINALIZE;
 			if (push.capacity == 0) {
-				init_mode = Guard::INIT_EMPTY;
-				finalize_mode = Guard::FINALIZE_EMPTY;
-				fused_mode = Guard::INIT_FINALIZE_EMPTY;
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
 			} else if (motion_buffers_omitted) {
-				init_mode = Guard::INIT_NO_MOTION;
+				guard_fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
 				validate_mode = Guard::VALIDATE_NO_MOTION;
-				finalize_mode = Guard::FINALIZE_NO_MOTION;
-				fused_mode = Guard::INIT_FINALIZE_NO_MOTION;
 			}
 
 			const bool need_validate = fast_refresh_item_needs_validate(skip_validate, push.capacity, proof.options[2]);
@@ -5778,12 +5738,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 				last_presented_viewport = slot.scene_cull_viewport;
 			}
 
-			uint32_t fused_flags = RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144;
-			if (fused_mode == Guard::INIT_FINALIZE_EMPTY) {
-				fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY;
-			} else if (fused_mode == Guard::INIT_FINALIZE_NO_MOTION) {
-				fused_flags |= RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED;
-			}
+			uint32_t fused_flags = guard_fused_flags;
 
 			BatchedGuardItem item;
 			item.input_index = idx;
@@ -6118,11 +6073,29 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 				uint32_t surface_count = 0;
 				uint32_t base = 0;
 				uint32_t count = 0;
-				uint32_t reserved0 = 0;
+				uint32_t mode_flags = 0;
 				uint32_t reserved1 = 0;
 			};
 			static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuard::PushConstant));
 			static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuardIndexed144::PushConstant));
+			auto guard_mode_flags = [](uint32_t p_fused_flags) -> uint32_t {
+				uint32_t out = 0u;
+				if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_MODE_EMPTY) != 0u) {
+					out |= ParticlesExternalGuard::MODE_FLAG_EMPTY;
+				}
+				if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_MOTION_DISABLED) != 0u) {
+					out |= ParticlesExternalGuard::MODE_FLAG_NO_MOTION;
+				}
+				if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_INDEXED144) == 0u) {
+					if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_AUX_PARAMS_ENABLED) != 0u) {
+						out |= ParticlesExternalGuard::MODE_FLAG_AUX_PARAMS;
+					}
+					if ((p_fused_flags & RDD::ParticlesExternalGuardFusedDesc::FLAG_INSTANCE64) != 0u) {
+						out |= ParticlesExternalGuard::MODE_FLAG_INSTANCE64;
+					}
+				}
+				return out;
+			};
 
 			if (use_fused) {
 				RID bound_pipe;
@@ -6133,6 +6106,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 					stage_pc.sequence_low = uint32_t(item.next_present_seq);
 					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
 					stage_pc.surface_count = item.surface_count;
+					stage_pc.mode_flags = guard_mode_flags(item.fused_flags);
 					if (item.fused_pipe != bound_pipe) {
 						rd->compute_list_bind_compute_pipeline(p_cl, item.fused_pipe);
 						bound_pipe = item.fused_pipe;
@@ -6150,6 +6124,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 					stage_pc.sequence_low = uint32_t(item.next_present_seq);
 					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
 					stage_pc.surface_count = item.surface_count;
+					stage_pc.mode_flags = guard_mode_flags(item.fused_flags);
 					if (item.init_pipe != bound_pipe) {
 						rd->compute_list_bind_compute_pipeline(p_cl, item.init_pipe);
 						bound_pipe = item.init_pipe;
@@ -6183,6 +6158,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 							chunk.surface_count = item.surface_count;
 							chunk.base = base;
 							chunk.count = uint32_t(MIN(chunk_capacity, uint64_t(item.capacity - base)));
+							chunk.mode_flags = guard_mode_flags(item.fused_flags);
 							const uint32_t groups_x = (chunk.count + 63u) / 64u;
 							rd->compute_list_set_push_constant(p_cl, &chunk, sizeof(chunk));
 							rd->compute_list_dispatch(p_cl, groups_x, 1, 1);
@@ -6202,6 +6178,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 					stage_pc.sequence_low = uint32_t(item.next_present_seq);
 					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
 					stage_pc.surface_count = item.surface_count;
+					stage_pc.mode_flags = guard_mode_flags(item.fused_flags);
 					if (item.finalize_pipe != bound_pipe) {
 						rd->compute_list_bind_compute_pipeline(p_cl, item.finalize_pipe);
 						bound_pipe = item.finalize_pipe;

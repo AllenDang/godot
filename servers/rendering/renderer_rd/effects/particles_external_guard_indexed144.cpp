@@ -51,44 +51,41 @@ Error ParticlesExternalGuardIndexed144::_require_main_render_thread() const {
 Vector<ShaderRD::VariantDefine> ParticlesExternalGuardIndexed144::build_variant_defines() {
 	Vector<ShaderRD::VariantDefine> defines;
 	defines.resize(MODE_COUNT);
-	// Group 0: Non-fused variants (8).
-	// Group 1: Fused MODE_INIT_FINALIZE variants (3).
+	// Group 0: Non-fused variants (4): INIT, VALIDATE, FINALIZE, VALIDATE_NO_MOTION.
+	// Group 1: Fused MODE_INIT_FINALIZE variant (1).
 	// All groups start disabled (default_enabled = false) so cold startup does zero compilation.
 	defines.write[INIT] = ShaderRD::VariantDefine(0, "\n#define MODE_INIT\n", false);
 	defines.write[VALIDATE] = ShaderRD::VariantDefine(0, "\n#define MODE_VALIDATE\n", false);
 	defines.write[FINALIZE] = ShaderRD::VariantDefine(0, "\n#define MODE_FINALIZE\n", false);
-	defines.write[INIT_EMPTY] = ShaderRD::VariantDefine(0, "\n#define MODE_INIT\n#define MODE_EMPTY\n", false);
-	defines.write[FINALIZE_EMPTY] = ShaderRD::VariantDefine(0, "\n#define MODE_FINALIZE\n#define MODE_EMPTY\n", false);
-	defines.write[INIT_NO_MOTION] = ShaderRD::VariantDefine(0, "\n#define MODE_INIT\n#define MOTION_DISABLED\n", false);
 	defines.write[VALIDATE_NO_MOTION] = ShaderRD::VariantDefine(0, "\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n", false);
-	defines.write[FINALIZE_NO_MOTION] = ShaderRD::VariantDefine(0, "\n#define MODE_FINALIZE\n#define MOTION_DISABLED\n", false);
 	defines.write[INIT_FINALIZE] = ShaderRD::VariantDefine(1, "\n#define MODE_INIT_FINALIZE\n", false);
-	defines.write[INIT_FINALIZE_EMPTY] = ShaderRD::VariantDefine(1, "\n#define MODE_INIT_FINALIZE\n#define MODE_EMPTY\n", false);
-	defines.write[INIT_FINALIZE_NO_MOTION] = ShaderRD::VariantDefine(1, "\n#define MODE_INIT_FINALIZE\n#define MOTION_DISABLED\n", false);
 	return defines;
 }
 
-void ParticlesExternalGuardIndexed144::_pipeline_create_task_func(void *p_userdata) {
+void ParticlesExternalGuardIndexed144::_pipeline_create_group_elem(void *p_userdata, uint32_t p_index) {
 	AsyncPipelineJob *job = static_cast<AsyncPipelineJob *>(p_userdata);
-	for (uint32_t i = 0; i < job->shader_variants.size(); ++i) {
+	if (p_index < job->shader_variants.size()) {
+		const int mode_idx = job->shader_variants[p_index].first;
+		const RID variant = job->shader_variants[p_index].second;
 		if (job->cancel_flag != nullptr && job->cancel_flag->load(std::memory_order_acquire)) {
-			job->error = ERR_BUSY;
-			break;
+			int expected = int(OK);
+			job->error.compare_exchange_strong(expected, int(ERR_BUSY), std::memory_order_acq_rel);
+		} else if (variant.is_null()) {
+			int expected = int(OK);
+			job->error.compare_exchange_strong(expected, int(ERR_CANT_CREATE), std::memory_order_acq_rel);
+		} else {
+			const RID pipe = job->rd->compute_pipeline_create(variant);
+			if (pipe.is_null()) {
+				int expected = int(OK);
+				job->error.compare_exchange_strong(expected, int(ERR_CANT_CREATE), std::memory_order_acq_rel);
+			} else {
+				job->created_pipelines[p_index] = { mode_idx, pipe };
+			}
 		}
-		const int mode_idx = job->shader_variants[i].first;
-		const RID variant = job->shader_variants[i].second;
-		if (variant.is_null()) {
-			job->error = ERR_CANT_CREATE;
-			break;
-		}
-		const RID pipe = job->rd->compute_pipeline_create(variant);
-		if (pipe.is_null()) {
-			job->error = ERR_CANT_CREATE;
-			break;
-		}
-		job->created_pipelines.push_back({ mode_idx, pipe });
 	}
-	job->finished.store(true, std::memory_order_release);
+	if (job->remaining.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+		job->finished.store(true, std::memory_order_release);
+	}
 }
 
 void ParticlesExternalGuardIndexed144::_update_progress_atomics() {
@@ -111,7 +108,7 @@ void ParticlesExternalGuardIndexed144::_mark_terminal_error(Error p_err) {
 void ParticlesExternalGuardIndexed144::request_cancel_and_wait_async() {
 	cancel_requested.store(true, std::memory_order_release);
 
-	WorkerThreadPool::TaskID task_to_wait = WorkerThreadPool::INVALID_TASK_ID;
+	WorkerThreadPool::GroupID group_to_wait = WorkerThreadPool::INVALID_TASK_ID;
 	AsyncPipelineJob *job_to_free = nullptr;
 	int compiling_group = -1;
 	ParticlesExternalGuardIndexed144ShaderRD *compiling_shader = nullptr;
@@ -120,8 +117,8 @@ void ParticlesExternalGuardIndexed144::request_cancel_and_wait_async() {
 	{
 		MutexLock lock(async_state_mutex);
 		if (active_phase == GroupPhase::PIPELINE_CREATING) {
-			task_to_wait = active_pipeline_task;
-			active_pipeline_task = WorkerThreadPool::INVALID_TASK_ID;
+			group_to_wait = active_pipeline_group;
+			active_pipeline_group = WorkerThreadPool::INVALID_TASK_ID;
 			job_to_free = active_pipeline_job;
 			active_pipeline_job = nullptr;
 		} else if (active_phase == GroupPhase::SHADER_COMPILING) {
@@ -133,9 +130,9 @@ void ParticlesExternalGuardIndexed144::request_cancel_and_wait_async() {
 		active_phase = GroupPhase::NONE;
 	}
 
-	if (task_to_wait != WorkerThreadPool::INVALID_TASK_ID) {
+	if (group_to_wait != WorkerThreadPool::INVALID_TASK_ID) {
 		if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
-			wtp->wait_for_task_completion(task_to_wait);
+			wtp->wait_for_group_task_completion(group_to_wait);
 		}
 	}
 	if (job_to_free != nullptr) {
@@ -207,7 +204,7 @@ Error ParticlesExternalGuardIndexed144::_clear_pipeline_prefix() {
 }
 
 ParticlesExternalGuardIndexed144::~ParticlesExternalGuardIndexed144() {
-	if (shader || active_pipeline_task != WorkerThreadPool::INVALID_TASK_ID || active_pipeline_job != nullptr) {
+	if (shader || active_pipeline_group != WorkerThreadPool::INVALID_TASK_ID || active_pipeline_job != nullptr) {
 		ERR_FAIL_COND_MSG(_require_main_render_thread() != OK, "Indexed144 external guard pipelines must be retired and destroyed on the render thread.");
 		request_cancel_and_wait_async();
 		ERR_FAIL_COND_MSG(_clear_pipeline_prefix() != OK, "Indexed144 external guard shader version could not be released.");
@@ -297,21 +294,39 @@ bool ParticlesExternalGuardIndexed144::_kick_pipeline_create_for_active_group() 
 		}
 		job->shader_variants.push_back({ mode_idx, variant });
 	}
+	const uint32_t variant_count = job->shader_variants.size();
+	job->created_pipelines.resize(variant_count);
+	for (uint32_t i = 0; i < variant_count; ++i) {
+		job->created_pipelines[i] = { job->shader_variants[i].first, RID() };
+	}
+	if (variant_count == 0u) {
+		job->finished.store(true, std::memory_order_release);
+		MutexLock lock(async_state_mutex);
+		active_pipeline_job = job;
+		active_pipeline_group = WorkerThreadPool::INVALID_TASK_ID;
+		active_phase = GroupPhase::PIPELINE_CREATING;
+		return true;
+	}
+	const int worker_count = int(MIN(4u, variant_count));
+	job->remaining.store(variant_count, std::memory_order_release);
 	{
 		MutexLock lock(async_state_mutex);
 		active_pipeline_job = job;
 		active_phase = GroupPhase::PIPELINE_CREATING;
-		active_pipeline_task = wtp->add_native_task(&_pipeline_create_task_func, job, false, "ExternalGuard144PipelineCreate");
+		active_pipeline_group = wtp->add_native_group_task(&_pipeline_create_group_elem, job, int(variant_count), worker_count, false, "ExternalGuard144PipelineCreate");
 	}
 	return true;
 }
 
 Error ParticlesExternalGuardIndexed144::_create_group_pipelines_sync(int p_group) {
 	RD *rd = RD::get_singleton();
-	if (!rd || !shader || shader_version.is_null()) {
+	if (!rd || !shader || shader_version.is_null() || !shader->version_is_valid(shader_version)) {
 		return ERR_UNAVAILABLE;
 	}
 	const LocalVector<int> &group_variants = shader->get_group_to_variants(p_group);
+	AsyncPipelineJob job;
+	job.rd = rd;
+	job.cancel_flag = &cancel_requested;
 	for (uint32_t i = 0; i < group_variants.size(); ++i) {
 		const int mode_idx = group_variants[i];
 		if (!shader->is_variant_enabled(mode_idx)) {
@@ -319,13 +334,52 @@ Error ParticlesExternalGuardIndexed144::_create_group_pipelines_sync(int p_group
 			continue;
 		}
 		const RID variant = shader->version_get_shader(shader_version, mode_idx);
-		if (variant.is_null() || !shader->version_is_valid(shader_version)) {
+		if (variant.is_null()) {
 			return ERR_CANT_CREATE;
 		}
-		pipelines[mode_idx] = rd->compute_pipeline_create(variant);
-		if (pipelines[mode_idx].is_null() || !rd->compute_pipeline_is_valid(pipelines[mode_idx])) {
-			return ERR_CANT_CREATE;
+		job.shader_variants.push_back({ mode_idx, variant });
+	}
+	const uint32_t variant_count = job.shader_variants.size();
+	if (variant_count == 0u) {
+		completed_group_mask |= (1u << p_group);
+		_update_progress_atomics();
+		return OK;
+	}
+	job.created_pipelines.resize(variant_count);
+	for (uint32_t i = 0; i < variant_count; ++i) {
+		job.created_pipelines[i] = { job.shader_variants[i].first, RID() };
+	}
+	job.remaining.store(variant_count, std::memory_order_release);
+	if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton(); wtp && variant_count > 1u) {
+		const int worker_count = int(MIN(4u, variant_count));
+		const WorkerThreadPool::GroupID gid = wtp->add_native_group_task(&_pipeline_create_group_elem, &job, int(variant_count), worker_count, true, "ExternalGuard144PipelineCreateSync");
+		wtp->wait_for_group_task_completion(gid);
+	} else {
+		for (uint32_t i = 0; i < variant_count; ++i) {
+			_pipeline_create_group_elem(&job, i);
 		}
+	}
+	Error err = static_cast<Error>(job.error.load(std::memory_order_acquire));
+	if (err == OK) {
+		for (uint32_t i = 0; i < variant_count; ++i) {
+			const RID pipe = job.created_pipelines[i].second;
+			if (pipe.is_null() || !rd->compute_pipeline_is_valid(pipe)) {
+				err = ERR_CANT_CREATE;
+				break;
+			}
+		}
+	}
+	if (err != OK) {
+		for (uint32_t i = 0; i < variant_count; ++i) {
+			const RID pipe = job.created_pipelines[i].second;
+			if (pipe.is_valid() && rd->compute_pipeline_is_valid(pipe)) {
+				rd->free_rid(pipe);
+			}
+		}
+		return err;
+	}
+	for (uint32_t i = 0; i < variant_count; ++i) {
+		pipelines[job.created_pipelines[i].first] = job.created_pipelines[i].second;
 	}
 	completed_group_mask |= (1u << p_group);
 	_update_progress_atomics();
@@ -337,28 +391,28 @@ Error ParticlesExternalGuardIndexed144::_adopt_or_sync_active_group(bool p_block
 		if (!p_blocking && (active_pipeline_job == nullptr || !active_pipeline_job->finished.load(std::memory_order_acquire))) {
 			return ERR_BUSY;
 		}
-		WorkerThreadPool::TaskID task_id = WorkerThreadPool::INVALID_TASK_ID;
+		WorkerThreadPool::GroupID group_id = WorkerThreadPool::INVALID_TASK_ID;
 		AsyncPipelineJob *job = nullptr;
 		const int finished_group = active_group;
 		{
 			MutexLock lock(async_state_mutex);
-			task_id = active_pipeline_task;
-			active_pipeline_task = WorkerThreadPool::INVALID_TASK_ID;
+			group_id = active_pipeline_group;
+			active_pipeline_group = WorkerThreadPool::INVALID_TASK_ID;
 			job = active_pipeline_job;
 			active_pipeline_job = nullptr;
 			active_group = -1;
 			active_phase = GroupPhase::NONE;
 		}
-		if (task_id != WorkerThreadPool::INVALID_TASK_ID) {
+		if (group_id != WorkerThreadPool::INVALID_TASK_ID) {
 			if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
-				wtp->wait_for_task_completion(task_id);
+				wtp->wait_for_group_task_completion(group_id);
 			}
 		}
 		if (job == nullptr) {
 			return ERR_BUG;
 		}
 		RD *rd = RD::get_singleton();
-		Error job_err = job->error;
+		Error job_err = static_cast<Error>(job->error.load(std::memory_order_acquire));
 		if (job_err == OK) {
 			for (uint32_t i = 0; i < job->created_pipelines.size(); ++i) {
 				const RID pipe = job->created_pipelines[i].second;
@@ -646,7 +700,7 @@ Error ParticlesExternalGuardIndexed144::plan_layout(
 			p_request.surface_count > ExternalOutputConfig::MAX_FLATTENED_SURFACES ||
 			p_request.segment_base != 0 ||
 			p_request.segment_count != p_request.capacity ||
-			p_request.reserved0 != 0 ||
+			p_request.mode_flags != 0 ||
 			p_request.reserved1 != 0 ||
 			p_max_groups_x == 0) {
 		return ERR_INVALID_PARAMETER;
@@ -742,19 +796,20 @@ Error ParticlesExternalGuardIndexed144::plan_layout(
 	}
 
 	LayoutPlan plan;
+	uint32_t mode_flags = 0u;
+	plan.initialize_mode = INIT;
+	plan.validate_mode = VALIDATE;
+	plan.finalize_mode = FINALIZE;
+	plan.fused_init_finalize_mode = INIT_FINALIZE;
 	if (p_request.capacity == 0) {
-		plan.initialize_mode = INIT_EMPTY;
-		plan.validate_mode = VALIDATE;
-		plan.finalize_mode = FINALIZE_EMPTY;
-		plan.fused_init_finalize_mode = INIT_FINALIZE_EMPTY;
+		mode_flags |= MODE_FLAG_EMPTY;
 	} else if (motion_buffers_omitted) {
-		plan.initialize_mode = INIT_NO_MOTION;
+		mode_flags |= MODE_FLAG_NO_MOTION;
 		plan.validate_mode = VALIDATE_NO_MOTION;
-		plan.finalize_mode = FINALIZE_NO_MOTION;
-		plan.fused_init_finalize_mode = INIT_FINALIZE_NO_MOTION;
 	}
 	plan.initialize = p_request;
 	plan.initialize.segment_count = 0;
+	plan.initialize.mode_flags = mode_flags;
 	plan.finalize = plan.initialize;
 
 	const uint64_t chunk_capacity = MIN(uint64_t(p_max_groups_x) * 64u, uint64_t(p_request.capacity));
@@ -762,6 +817,7 @@ Error ParticlesExternalGuardIndexed144::plan_layout(
 		PushConstant chunk = p_request;
 		chunk.segment_base = base;
 		chunk.segment_count = uint32_t(MIN(chunk_capacity, uint64_t(p_request.capacity - base)));
+		chunk.mode_flags = mode_flags;
 		plan.validation_chunks.push_back(chunk);
 		plan.validation_groups_x.push_back((chunk.segment_count + 63u) / 64u);
 		base += chunk.segment_count;

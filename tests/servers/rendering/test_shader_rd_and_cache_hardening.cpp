@@ -545,11 +545,11 @@ TEST_CASE("[DeferredShaderWarmup] 5-frame startup defer, high-priority bypass, s
 	}
 }
 
-TEST_CASE("[ParticlesExternalGuard] Grouped VariantDefine coverage for Guard (27 modes / 3 groups) and Indexed144 (11 modes / 2 groups)") {
+TEST_CASE("[ParticlesExternalGuard] Grouped VariantDefine coverage for Guard (9 modes / 2 groups) and Indexed144 (5 modes / 2 groups)") {
 	using RendererRD::ParticlesExternalGuard;
 	using RendererRD::ParticlesExternalGuardIndexed144;
 
-	// ParticlesExternalGuard: 27 modes split cleanly across 3 disabled-by-default groups.
+	// ParticlesExternalGuard: 9 modes split cleanly across 2 disabled-by-default groups.
 	{
 		const Vector<ShaderRD::VariantDefine> defines = ParticlesExternalGuard::build_variant_defines();
 		REQUIRE_EQ(defines.size(), int(ParticlesExternalGuard::MODE_COUNT));
@@ -569,12 +569,12 @@ TEST_CASE("[ParticlesExternalGuard] Grouped VariantDefine coverage for Guard (27
 			}
 		}
 		CHECK_EQ(group_counts[0], 8u);
-		CHECK_EQ(group_counts[1], 11u);
-		CHECK_EQ(group_counts[2], 8u);
-		CHECK_EQ(group_counts[0] + group_counts[1] + group_counts[2], uint32_t(ParticlesExternalGuard::MODE_COUNT));
+		CHECK_EQ(group_counts[1], 1u);
+		CHECK_EQ(group_counts[0] + group_counts[1], uint32_t(ParticlesExternalGuard::MODE_COUNT));
+		CHECK_EQ(sizeof(ParticlesExternalGuard::PushConstant), 32u);
 	}
 
-	// ParticlesExternalGuardIndexed144: 11 modes split cleanly across 2 disabled-by-default groups.
+	// ParticlesExternalGuardIndexed144: 5 modes split cleanly across 2 disabled-by-default groups.
 	{
 		const Vector<ShaderRD::VariantDefine> defines = ParticlesExternalGuardIndexed144::build_variant_defines();
 		REQUIRE_EQ(defines.size(), int(ParticlesExternalGuardIndexed144::MODE_COUNT));
@@ -593,9 +593,10 @@ TEST_CASE("[ParticlesExternalGuard] Grouped VariantDefine coverage for Guard (27
 				CHECK_NE(vd.group, int(ParticlesExternalGuardIndexed144::FUSED_GROUP_INDEX));
 			}
 		}
-		CHECK_EQ(group_counts[0], 8u);
-		CHECK_EQ(group_counts[1], 3u);
+		CHECK_EQ(group_counts[0], 4u);
+		CHECK_EQ(group_counts[1], 1u);
 		CHECK_EQ(group_counts[0] + group_counts[1], uint32_t(ParticlesExternalGuardIndexed144::MODE_COUNT));
+		CHECK_EQ(sizeof(ParticlesExternalGuardIndexed144::PushConstant), 32u);
 	}
 }
 

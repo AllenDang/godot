@@ -48,31 +48,20 @@ public:
 		INIT,
 		VALIDATE,
 		FINALIZE,
-		INIT_EMPTY,
-		FINALIZE_EMPTY,
-		INIT_NO_MOTION,
 		VALIDATE_NO_MOTION,
-		FINALIZE_NO_MOTION,
-		INIT_AUX,
 		VALIDATE_AUX,
-		FINALIZE_AUX,
-		INIT_NO_MOTION_AUX,
 		VALIDATE_NO_MOTION_AUX,
-		FINALIZE_NO_MOTION_AUX,
-		INIT_INSTANCE64,
 		VALIDATE_INSTANCE64,
-		INIT_INSTANCE64_AUX,
 		VALIDATE_INSTANCE64_AUX,
-		INIT_INSTANCE64_EMPTY,
 		INIT_FINALIZE,
-		INIT_FINALIZE_EMPTY,
-		INIT_FINALIZE_NO_MOTION,
-		INIT_FINALIZE_AUX,
-		INIT_FINALIZE_NO_MOTION_AUX,
-		INIT_FINALIZE_INSTANCE64,
-		INIT_FINALIZE_INSTANCE64_AUX,
-		INIT_FINALIZE_INSTANCE64_EMPTY,
 		MODE_COUNT,
+	};
+	enum ModeFlags : uint32_t {
+		MODE_FLAG_EMPTY = 1u << 0,
+		MODE_FLAG_NO_MOTION = 1u << 1,
+		MODE_FLAG_AUX_PARAMS = 1u << 2,
+		MODE_FLAG_INSTANCE64 = 1u << 3,
+		MODE_FLAGS_MASK = 0x0Fu,
 	};
 	enum Binding {
 		CURRENT_RECORDS,
@@ -92,8 +81,8 @@ public:
 	};
 	static constexpr uint32_t MAX_STAGE_STORAGE_BUFFERS = 8u;
 	static constexpr uint32_t FUSED_STAGE_STORAGE_BUFFERS = 10u;
-	static constexpr uint32_t GROUP_COUNT = 3u;
-	static constexpr uint32_t FUSED_GROUP_INDEX = 2u;
+	static constexpr uint32_t GROUP_COUNT = 2u;
+	static constexpr uint32_t FUSED_GROUP_INDEX = 1u;
 	enum class AsyncStepStatus {
 		IDLE,
 		IN_PROGRESS,
@@ -119,7 +108,7 @@ public:
 		uint32_t surface_count = 0;
 		uint32_t record_base = 0;
 		uint32_t record_count = 0;
-		uint32_t reserved0 = 0;
+		uint32_t mode_flags = 0;
 		uint32_t reserved1 = 0;
 	};
 	struct GeometryProofHeader {
@@ -193,7 +182,8 @@ private:
 		std::atomic<bool> *cancel_flag = nullptr;
 		LocalVector<Pair<int, RID>> shader_variants;
 		LocalVector<Pair<int, RID>> created_pipelines;
-		Error error = OK;
+		std::atomic<int> error{ int(OK) };
+		std::atomic<uint32_t> remaining{ 0 };
 		std::atomic<bool> finished{ false };
 	};
 
@@ -207,7 +197,7 @@ private:
 	int active_group = -1;
 	GroupPhase active_phase = GroupPhase::NONE;
 	bool group_compile_starting = false;
-	WorkerThreadPool::TaskID active_pipeline_task = WorkerThreadPool::INVALID_TASK_ID;
+	WorkerThreadPool::GroupID active_pipeline_group = WorkerThreadPool::INVALID_TASK_ID;
 	AsyncPipelineJob *active_pipeline_job = nullptr;
 	mutable Mutex async_state_mutex;
 	std::atomic<bool> cancel_requested{ false };
@@ -217,7 +207,7 @@ private:
 #ifdef TESTS_ENABLED
 	bool standalone_rd_test_owner = false;
 #endif
-	static void _pipeline_create_task_func(void *p_userdata);
+	static void _pipeline_create_group_elem(void *p_userdata, uint32_t p_index);
 	Error _require_main_render_thread() const;
 	Error _clear_pipeline_prefix();
 	Error _initialize_shader_shell_impl();
@@ -279,8 +269,9 @@ static_assert(ParticlesExternalGuard::INSTANCE_AUX_PARAMS == 12);
 static_assert(ParticlesExternalGuard::BINDING_COUNT == 13);
 static_assert(ParticlesExternalGuard::MAX_STAGE_STORAGE_BUFFERS <= 8u);
 static_assert(ParticlesExternalGuard::FUSED_STAGE_STORAGE_BUFFERS == 10u);
-static_assert(ParticlesExternalGuard::MODE_COUNT == 27);
+static_assert(ParticlesExternalGuard::MODE_COUNT == 9);
 static_assert(sizeof(ParticlesExternalGuard::PushConstant) == 32);
+static_assert(sizeof(ParticlesExternalGuard::PushConstant) <= 128);
 static_assert(sizeof(ParticlesExternalGuard::GeometryProofHeader) == 240);
 static_assert(offsetof(ParticlesExternalGuard::GeometryProofHeader, source_accessor) == 192);
 static_assert(offsetof(ParticlesExternalGuard::GeometryProofHeader, source_gate_words) == 208);
