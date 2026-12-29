@@ -255,7 +255,7 @@ private:
 	static Error build_native_material_fixed_pass_data(Vector<uint8_t> &r_instance, Vector<uint8_t> &r_implementation, Vector<uint8_t> &r_cluster, Vector<uint8_t> &r_push);
 
 	// Private source-only mode: original raw bindings, no native/cache effects.
-	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas = false, uint32_t p_pass_offset = 0u, Error *p_error = nullptr, Vector<RD::Uniform> *p_native_sources = nullptr);
+	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas = false, uint32_t p_pass_offset = 0u, Error *p_error = nullptr, Vector<RD::Uniform> *p_native_sources = nullptr, RID p_scene_ubo_override = RID());
 	void _pre_opaque_render(RenderDataRD *p_render_data);
 
 	uint64_t lightmap_texture_array_version = 0xFFFFFFFF;
@@ -266,7 +266,8 @@ private:
 	void _fill_instance_data(RenderListType p_render_list, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true, Error *p_error = nullptr);
 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false, LocalVector<GeometryInstanceSurfaceDataCache *> *p_generated_surfaces = nullptr);
 
-	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false, RID p_radiance = RID(), Error *p_error = nullptr);
+	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false, RID p_radiance = RID(), Error *p_error = nullptr, bool p_capture_ubo_cache = false);
+	RID _setup_half_res_scene_ubo(const RenderDataRD *p_render_data, const Size2i &p_half_size);
 	void _setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform);
 
 	RID render_base_uniform_set;
@@ -326,7 +327,7 @@ private:
 		}
 	};
 
-	static constexpr uint32_t MAX_EXTERNAL_PIPELINE_WARM_CACHE = 512;
+	static constexpr uint32_t MAX_EXTERNAL_PIPELINE_WARM_CACHE = 2048;
 	HashSet<ExternalPipelineWarmKey, ExternalPipelineWarmKeyHasher> warmed_external_pipelines;
 
 	/* Light map */
@@ -346,6 +347,9 @@ private:
 
 	struct SceneState {
 		MultiUmaBuffer<1u, 64u> uniform_buffers = MultiUmaBuffer<1u, 64u>("SceneState::uniform_buffers");
+		MultiUmaBuffer<1u, 16u> half_res_uniform_buffers = MultiUmaBuffer<1u, 16u>("SceneState::half_res_uniform_buffers");
+		LocalVector<uint8_t> last_main_ubo_bytes;
+		RID last_main_ubo_rid;
 
 		struct PushConstantUbershader {
 			SceneShaderForwardMobile::ShaderSpecialization specialization;

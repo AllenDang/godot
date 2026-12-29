@@ -2197,7 +2197,8 @@ static RD::FramebufferFormatID _get_ange_shadow_atlas_fb_format(bool p_use_16_bi
 	Vector<RD::AttachmentFormat> attachments;
 	RD::AttachmentFormat att;
 	att.format = RendererRD::LightStorage::get_shadow_atlas_depth_format(p_use_16_bits);
-	att.usage_flags = RendererRD::LightStorage::get_shadow_atlas_depth_usage_bits();
+	att.usage_flags = RendererRD::LightStorage::get_shadow_atlas_depth_usage_bits() |
+			RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 	attachments.push_back(att);
 	return RD::get_singleton()->framebuffer_format_create(attachments);
 }

@@ -7866,19 +7866,51 @@ RID RenderingDevice::_native_render_pipeline_create_internal(RID p_shader, Frame
 	if (p_material_hold) {
 		++p_material_hold->pipeline_borrowers; // Also retain across the synchronous native factory.
 	}
-	pipeline.driver_id = driver->render_pipeline_create(
-			shader->driver_id,
-			driver_vertex_format,
-			p_render_primitive,
-			p_rasterization_state,
-			p_multisample_state,
-			p_depth_stencil_state,
-			p_blend_state,
-			pass.color_attachments,
-			p_dynamic_state_flags,
-			fb_format.render_pass,
-			p_for_render_pass,
-			p_specialization_constants);
+
+	const bool use_shared_pipeline_cache = (p_cell == nullptr);
+	SharedRenderPipelineKey shared_key;
+	bool shared_cache_hit = false;
+	if (use_shared_pipeline_cache) {
+		shared_key.shader_rid = p_shader;
+		shared_key.shader_driver_id = shader->driver_id.id;
+		shared_key.framebuffer_format = p_framebuffer_format;
+		shared_key.for_render_pass = p_for_render_pass;
+		shared_key.vertex_format = p_vertex_format;
+		shared_key.driver_vertex_format_id = driver_vertex_format.id;
+		shared_key.render_primitive = p_render_primitive;
+		shared_key.dynamic_state_flags = uint32_t(p_dynamic_state_flags);
+		shared_key.rasterization_state = p_rasterization_state;
+		shared_key.multisample_state = p_multisample_state;
+		shared_key.depth_stencil_state = p_depth_stencil_state;
+		shared_key.color_blend_state = p_blend_state;
+		shared_key.specialization_constants = p_specialization_constants;
+
+		MutexLock cache_lock(shared_render_pipeline_cache_mutex);
+		if (SharedRenderPipeline **existing = shared_render_pipeline_cache.getptr(shared_key)) {
+			SharedRenderPipeline *entry = *existing;
+			CRASH_COND(entry->live_refs == UINT32_MAX);
+			++entry->live_refs;
+			pipeline.driver_id = entry->driver_id;
+			pipeline.shared_driver_pipeline = entry;
+			shared_cache_hit = true;
+		}
+	}
+
+	if (!shared_cache_hit) {
+		pipeline.driver_id = driver->render_pipeline_create(
+				shader->driver_id,
+				driver_vertex_format,
+				p_render_primitive,
+				p_rasterization_state,
+				p_multisample_state,
+				p_depth_stencil_state,
+				p_blend_state,
+				pass.color_attachments,
+				p_dynamic_state_flags,
+				fb_format.render_pass,
+				p_for_render_pass,
+				p_specialization_constants);
+	}
 
 	if (!pipeline.driver_id && p_material_hold) {
 		CRASH_COND(!p_material_hold->pipeline_borrowers);
@@ -7899,7 +7931,7 @@ RID RenderingDevice::_native_render_pipeline_create_internal(RID p_shader, Frame
 
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
-	if (pipeline_cache_enabled) {
+	if (!shared_cache_hit && pipeline_cache_enabled) {
 		const uint64_t driver_dirty = driver->pipeline_cache_take_dirty_count();
 		const uint64_t added_dirty = driver->pipeline_cache_tracks_dirty_compiles() ? driver_dirty : (1u + driver_dirty);
 		if (added_dirty > 0) {
@@ -7914,6 +7946,33 @@ RID RenderingDevice::_native_render_pipeline_create_internal(RID p_shader, Frame
 #endif
 			}
 			update_pipeline_cache();
+		}
+	}
+
+	if (use_shared_pipeline_cache && !shared_cache_hit) {
+		RDD::PipelineID redundant_driver_id;
+		{
+			MutexLock cache_lock(shared_render_pipeline_cache_mutex);
+			if (SharedRenderPipeline **existing = shared_render_pipeline_cache.getptr(shared_key)) {
+				SharedRenderPipeline *entry = *existing;
+				CRASH_COND(entry->live_refs == UINT32_MAX);
+				++entry->live_refs;
+				redundant_driver_id = pipeline.driver_id;
+				pipeline.driver_id = entry->driver_id;
+				pipeline.shared_driver_pipeline = entry;
+			} else {
+				SharedRenderPipeline *entry = memnew(SharedRenderPipeline);
+				entry->key = shared_key;
+				entry->driver_id = pipeline.driver_id;
+				entry->live_refs = 1;
+				entry->in_cache = true;
+				shared_render_pipeline_cache.insert(shared_key, entry);
+				shared_render_pipelines_by_shader[p_shader].push_back(entry);
+				pipeline.shared_driver_pipeline = entry;
+			}
+		}
+		if (redundant_driver_id) {
+			driver->pipeline_free(redundant_driver_id);
 		}
 	}
 
@@ -7987,6 +8046,58 @@ RID RenderingDevice::_native_render_pipeline_create_internal(RID p_shader, Frame
 	}
 
 	return id;
+}
+
+void RenderingDevice::_dispose_render_pipeline_driver_id(RenderPipeline &p_pipeline) {
+	if (p_pipeline.shared_driver_pipeline != nullptr) {
+		RDD::PipelineID driver_id_to_free;
+		{
+			MutexLock cache_lock(shared_render_pipeline_cache_mutex);
+			SharedRenderPipeline *entry = p_pipeline.shared_driver_pipeline;
+			p_pipeline.shared_driver_pipeline = nullptr;
+			CRASH_COND(entry->live_refs == 0);
+			--entry->live_refs;
+			if (entry->live_refs == 0) {
+				if (entry->in_cache) {
+					shared_render_pipeline_cache.erase(entry->key);
+					if (LocalVector<SharedRenderPipeline *> *bucket = shared_render_pipelines_by_shader.getptr(entry->key.shader_rid)) {
+						for (uint32_t i = 0; i < bucket->size(); ++i) {
+							if ((*bucket)[i] == entry) {
+								(*bucket)[i] = (*bucket)[bucket->size() - 1];
+								bucket->resize(bucket->size() - 1);
+								break;
+							}
+						}
+						if (bucket->is_empty()) {
+							shared_render_pipelines_by_shader.erase(entry->key.shader_rid);
+						}
+					}
+					entry->in_cache = false;
+				}
+				driver_id_to_free = entry->driver_id;
+				memdelete(entry);
+			}
+		}
+		if (driver_id_to_free) {
+			driver->pipeline_free(driver_id_to_free);
+		}
+	} else if (p_pipeline.driver_id) {
+		driver->pipeline_free(p_pipeline.driver_id);
+	}
+}
+
+void RenderingDevice::_shared_render_pipeline_evict_shader(RID p_shader) {
+	MutexLock cache_lock(shared_render_pipeline_cache_mutex);
+	if (LocalVector<SharedRenderPipeline *> *bucket = shared_render_pipelines_by_shader.getptr(p_shader)) {
+		for (uint32_t i = 0; i < bucket->size(); ++i) {
+			SharedRenderPipeline *entry = (*bucket)[i];
+			if (entry->in_cache) {
+				shared_render_pipeline_cache.erase(entry->key);
+				entry->in_cache = false;
+			}
+		}
+		shared_render_pipelines_by_shader.erase(p_shader);
+	}
 }
 
 bool RenderingDevice::render_pipeline_is_valid(RID p_pipeline) {
@@ -17289,6 +17400,7 @@ void RenderingDevice::_free_internal(RID p_id, const MutexLock<Mutex> &p_lock) {
 			_production_disposal_enqueued(shader->production_disposal_uses);
 			frames[frame].shaders_to_dispose_of.push_back(*shader);
 		}
+		_shared_render_pipeline_evict_shader(p_id);
 		shader_owner.free(p_id);
 	} else if (uniform_buffer_owner.owns(p_id)) {
 		Buffer *uniform_buffer = uniform_buffer_owner.get_or_null(p_id);
@@ -17808,7 +17920,7 @@ Error RenderingDevice::_free_pending_resources_step(int p_frame, const NativeDis
 					return ERR_BUSY;
 				}
 				auto &pipeline = f.render_pipelines_to_dispose_of.front()->get();
-				driver->pipeline_free(pipeline.driver_id);
+				_dispose_render_pipeline_driver_id(pipeline);
 				_production_disposal_returned(pipeline.production_disposal_uses);
 				if (pipeline.qualification_dependency) {
 					CRASH_COND(!pipeline.qualification_dependency->dependent_children.load());
@@ -18133,7 +18245,7 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
 	while (frames[p_frame].render_pipelines_to_dispose_of.front()) {
 		RenderPipeline *pipeline = &frames[p_frame].render_pipelines_to_dispose_of.front()->get();
 
-		driver->pipeline_free(pipeline->driver_id);
+		_dispose_render_pipeline_driver_id(*pipeline);
 		_production_disposal_returned(pipeline->production_disposal_uses);
 		if (pipeline->qualification_dependency) {
 			CRASH_COND(!pipeline->qualification_dependency->dependent_children.load());
@@ -21025,6 +21137,8 @@ void RenderingDevice::finalize() {
 	}
 
 	// All these should be clear at this point.
+	ERR_FAIL_COND(!shared_render_pipeline_cache.is_empty());
+	ERR_FAIL_COND(!shared_render_pipelines_by_shader.is_empty());
 	ERR_FAIL_COND(dependency_map.size());
 	ERR_FAIL_COND(reverse_dependency_map.size());
 	native_finalization_returned = true;

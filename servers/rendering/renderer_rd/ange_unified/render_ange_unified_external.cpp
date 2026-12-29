@@ -1036,7 +1036,7 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 		request.view_count = 1;
 		request.wireframe = false;
 		request.reverse_cull = p_reverse_cull;
-		request.double_sided_shadow = false;
+		request.double_sided_shadow = (p_pass == RendererRD::ExternalPacketPass::SHADOW) && (shader_data->cull_mode == RSE::CULL_MODE_DISABLED);
 		request.specialization[0] = 0;
 		request.specialization[1] = 0;
 		request.specialization[2] = 0;
