@@ -318,6 +318,14 @@
 				Sets the render callbacks invoked during the flora shadow ([param shadow_cb]), visibility subpass ([param subpass_vis_cb]), and resolve subpass ([param subpass_resolve_cb]) stages.
 			</description>
 		</method>
+		<method name="set_flora_prepare_callback">
+			<return type="void" />
+			<param index="0" name="callback" type="Callable" />
+			<description>
+				Sets the [param callback] invoked on the rendering thread before the flora visibility pass begins. It receives the framebuffer format ID, visibility subpass index, and three booleans indicating compute resolve, velocity output, and coverage resolve, in that order.
+				Use this callback to queue pipelines for the selected layout. Record draw commands in the callbacks set by [method set_flora_pass_callbacks]. Pass an empty [Callable] to clear the preparation callback.
+			</description>
+		</method>
 		<method name="set_flora_tile_vis_active">
 			<return type="void" />
 			<param index="0" name="active" type="bool" />
