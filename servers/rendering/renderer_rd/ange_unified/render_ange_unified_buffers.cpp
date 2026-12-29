@@ -1080,7 +1080,7 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 		u.binding = 1;
 		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC;
 		if (scene_state.instance_buffer[p_render_list].get_size(0u) == 0u) {
-			scene_state.instance_buffer[p_render_list].set_storage_size(0u, INSTANCE_DATA_BUFFER_MIN_SIZE * sizeof(SceneState::InstanceData));
+			scene_state.instance_buffer[p_render_list].set_storage_size(0u, instance_buffer_min_elements(p_render_list) * sizeof(SceneState::InstanceData));
 			scene_state.instance_buffer[p_render_list].prepare_for_upload();
 		}
 		u.append_id(scene_state.instance_buffer[p_render_list]._get(0u));
@@ -1278,7 +1278,7 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	}
 
 	if (scene_state.instance_buffer[p_render_list].get_size(0u) == 0u) {
-		scene_state.instance_buffer[p_render_list].set_storage_size(0u, INSTANCE_DATA_BUFFER_MIN_SIZE * sizeof(SceneState::InstanceData));
+		scene_state.instance_buffer[p_render_list].set_storage_size(0u, instance_buffer_min_elements(p_render_list) * sizeof(SceneState::InstanceData));
 		scene_state.instance_buffer[p_render_list].prepare_for_upload();
 	}
 

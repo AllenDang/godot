@@ -2176,7 +2176,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const RID main_rp_def_depth = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
 	auto resolve_main_rp_uset = [&](RID p_shader_rd, RenderListType p_list, bool p_use_dir_shadow) -> RID {
 		if (scene_state.instance_buffer[p_list].get_size(0u) == 0u) {
-			scene_state.instance_buffer[p_list].set_storage_size(0u, INSTANCE_DATA_BUFFER_MIN_SIZE * sizeof(SceneState::InstanceData));
+			scene_state.instance_buffer[p_list].set_storage_size(0u, instance_buffer_min_elements(p_list) * sizeof(SceneState::InstanceData));
 			scene_state.instance_buffer[p_list].prepare_for_upload();
 		}
 		RenderPassUsetKey key = main_rp_base_key;
@@ -4495,6 +4495,14 @@ bool RenderAngeUnified::free(RID p_rid) {
 
 void RenderAngeUnified::update() {
 	RendererSceneRenderRD::update();
+	scene_state.shrink_idle_uma_buffers();
+	if (world_voxels.is_allocated()) {
+		const uint64_t cur_frame = RSG::rasterizer ? RSG::rasterizer->get_frame_number() : 0u;
+		if (world_voxels_touched_frame != cur_frame &&
+				(world_voxels_touched_frame == UINT64_MAX || cur_frame > world_voxels_touched_frame + 1u)) {
+			world_voxels.mark_unused_frame();
+		}
+	}
 	_update_global_pipeline_data_requirements_from_project();
 	_update_global_pipeline_data_requirements_from_light_storage();
 }

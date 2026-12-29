@@ -31,6 +31,7 @@
 #include "perfci_client.h"
 
 #include "perfci_gpu_capture.h"
+#include "perfci_memory_tags.h"
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
@@ -474,6 +475,36 @@ bool PerfCIClient::_take_snapshot(const Dictionary &p_params, Dictionary &r_resu
 	metrics["draw_calls"] = static_cast<int64_t>(last_draw_calls.get());
 	metrics["primitives"] = static_cast<int64_t>(last_primitives.get());
 	r_result["metrics"] = metrics;
+
+	Dictionary memory;
+	PerfciProcessMemoryInfo proc_mem{};
+	if (perfci_query_process_memory(&proc_mem) == 0) {
+		memory["phys_footprint_bytes"] = static_cast<int64_t>(proc_mem.phys_footprint_bytes);
+		memory["resident_bytes"] = static_cast<int64_t>(proc_mem.resident_bytes);
+		if (proc_mem.has_headroom) {
+			memory["available_headroom_bytes"] = static_cast<int64_t>(proc_mem.available_headroom_bytes);
+		}
+	}
+	if (OS *os = OS::get_singleton()) {
+		memory["static_mem_bytes"] = static_cast<int64_t>(os->get_static_memory_usage());
+	}
+	if (RenderingServer *rs = RenderingServer::get_singleton()) {
+		memory["vram_texture_bytes"] = static_cast<int64_t>(rs->get_rendering_info(RSE::RENDERING_INFO_TEXTURE_MEM_USED));
+		memory["vram_buffer_bytes"] = static_cast<int64_t>(rs->get_rendering_info(RSE::RENDERING_INFO_BUFFER_MEM_USED));
+		memory["vram_total_bytes"] = static_cast<int64_t>(rs->get_rendering_info(RSE::RENDERING_INFO_VIDEO_MEM_USED));
+	}
+	Dictionary subsystems;
+	for (int tag = PERFCI_SUBSYS_FIRST; tag <= PERFCI_SUBSYS_LAST; ++tag) {
+		const PerfciMemorySubsystem sub = static_cast<PerfciMemorySubsystem>(tag);
+		const uint64_t bytes = perfci::mem::current_bytes(sub);
+		if (bytes > 0) {
+			subsystems[perfci_subsystem_name(sub)] = static_cast<int64_t>(bytes);
+		}
+	}
+	if (!subsystems.is_empty()) {
+		memory["subsystems"] = subsystems;
+	}
+	r_result["memory"] = memory;
 
 	if (bool(p_params.get("include_screenshot", false))) {
 		{

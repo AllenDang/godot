@@ -131,7 +131,11 @@ class WorldVoxelGI {
 	bool gpu_allocated = false;
 	bool shaders_initialized = false;
 	uint32_t idle_frames = 0;
+#if defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
+	static constexpr uint32_t IDLE_RELEASE_FRAMES = 30;
+#else
 	static constexpr uint32_t IDLE_RELEASE_FRAMES = 120;
+#endif
 	RID dummy_geometry;
 	RID dummy_params;
 	bool default_reflections = false;
