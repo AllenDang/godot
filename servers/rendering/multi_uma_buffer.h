@@ -291,8 +291,9 @@ class MultiUmaBuffer : public MultiUmaBufferBase {
 	bool can_upload[NUM_BUFFERS] = {};
 #endif
 
-	void push() {
+	bool push() {
 		RenderingDevice *rd = RD::RenderingDevice::get_singleton();
+		RID created[NUM_BUFFERS];
 		for (uint32_t i = 0u; i < NUM_BUFFERS; ++i) {
 			const BufferInfo &info = buffer_info[i];
 			RID buffer;
@@ -308,8 +309,20 @@ class MultiUmaBuffer : public MultiUmaBufferBase {
 					buffer = rd->uniform_buffer_create(info.size_bytes, Vector<uint8_t>(), RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT);
 					break;
 			}
-			buffers.push_back(buffer);
+			if (buffer.is_null()) {
+				for (uint32_t j = 0u; j < i; ++j) {
+					if (created[j].is_valid()) {
+						rd->free_rid(created[j]);
+					}
+				}
+				return false;
+			}
+			created[i] = buffer;
 		}
+		for (uint32_t i = 0u; i < NUM_BUFFERS; ++i) {
+			buffers.push_back(created[i]);
+		}
+		return true;
 	}
 
 public:
@@ -355,7 +368,8 @@ public:
 	}
 
 	RID _get(uint32_t p_idx) {
-		return buffers[curr_idx * NUM_BUFFERS + p_idx];
+		const uint32_t index = curr_idx * NUM_BUFFERS + p_idx;
+		return index < buffers.size() ? buffers[index] : RID();
 	}
 
 	/**
@@ -378,18 +392,23 @@ public:
 			}
 		}
 		last_frame_mapped = frames_drawn;
-		if (curr_idx * NUM_BUFFERS >= buffers.size()) {
-			push();
+		bool pushed = false;
+		const uint32_t slot_count = buffers.size() / NUM_BUFFERS;
+		if (curr_idx >= slot_count) {
+			// Clamp curr_idx to slot_count before push() so repeated failed push() calls
+			// in the same frame never advance curr_idx past the next successfully pushed slot.
+			curr_idx = slot_count;
+			pushed = push();
 		}
 
 #ifdef DEV_ENABLED
-		if (!p_append) {
+		if (!p_append || pushed) {
 			for (size_t i = 0u; i < NUM_BUFFERS; ++i) {
 				can_upload[i] = true;
 			}
 		}
 #endif
-		return !p_append;
+		return !p_append || pushed;
 	}
 
 	void prepare_for_upload() {
@@ -414,8 +433,12 @@ public:
 		DEV_ASSERT(can_upload[p_idx] && "Forgot to prepare_for_upload first! Or called get_for_upload/upload() twice.");
 		can_upload[p_idx] = false;
 #endif
+		const uint32_t index = curr_idx * NUM_BUFFERS + p_idx;
+		if (unlikely(index >= buffers.size() || buffers[index].is_null())) {
+			return nullptr;
+		}
 		RenderingDevice *rd = RD::RenderingDevice::get_singleton();
-		return rd->buffer_persistent_map_advance(buffers[curr_idx * NUM_BUFFERS + p_idx]);
+		return rd->buffer_persistent_map_advance(buffers[index]);
 	}
 
 	RID get_for_upload(uint32_t p_idx) {
@@ -423,7 +446,8 @@ public:
 		DEV_ASSERT(can_upload[p_idx] && "Forgot to prepare_for_upload first! Or called get_for_upload/upload() twice.");
 		can_upload[p_idx] = false;
 #endif
-		return buffers[curr_idx * NUM_BUFFERS + p_idx];
+		const uint32_t index = curr_idx * NUM_BUFFERS + p_idx;
+		return index < buffers.size() ? buffers[index] : RID();
 	}
 
 	void upload(uint32_t p_idx, const void *p_src_data, uint32_t p_size_bytes) {
@@ -431,7 +455,11 @@ public:
 		DEV_ASSERT(can_upload[p_idx] && "Forgot to prepare_for_upload first! Or called get_for_upload/upload() twice.");
 		can_upload[p_idx] = false;
 #endif
+		const uint32_t index = curr_idx * NUM_BUFFERS + p_idx;
+		if (unlikely(index >= buffers.size() || buffers[index].is_null())) {
+			return;
+		}
 		RenderingDevice *rd = RD::RenderingDevice::get_singleton();
-		rd->buffer_update(buffers[curr_idx * NUM_BUFFERS + p_idx], 0, p_size_bytes, p_src_data, true);
+		rd->buffer_update(buffers[index], 0, p_size_bytes, p_src_data, true);
 	}
 };

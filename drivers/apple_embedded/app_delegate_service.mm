@@ -38,9 +38,11 @@
 #import "drivers/apple_embedded/os_apple_embedded.h"
 #import "drivers/coreaudio/audio_driver_coreaudio.h"
 #include "main/main.h"
+#include "servers/rendering/rendering_device.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioServices.h>
+#include <malloc/malloc.h>
 
 int gargc;
 char **gargv;
@@ -140,6 +142,10 @@ static GDTViewController *mainViewController = nil;
 }
 
 - (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {
+	if (RenderingDevice *rd = RenderingDevice::get_singleton()) {
+		rd->request_memory_pressure_trim();
+	}
+	malloc_zone_pressure_relief(nullptr, 0);
 	if (OS::get_singleton()->get_main_loop()) {
 		OS::get_singleton()->get_main_loop()->notification(MainLoop::NOTIFICATION_OS_MEMORY_WARNING);
 	}

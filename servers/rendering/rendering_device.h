@@ -342,7 +342,8 @@ private:
 	Error _staging_buffer_allocate(StagingBuffers &p_staging_buffers, uint32_t p_amount, uint32_t p_required_align, uint32_t &r_alloc_offset, uint32_t &r_alloc_size, StagingRequiredAction &r_required_action, bool p_can_segment = true);
 	Error _staging_buffer_execute_required_action(StagingBuffers &p_staging_buffers, StagingRequiredAction p_required_action);
 	Error _insert_staging_block(StagingBuffers &p_staging_buffers);
-	void _trim_idle_staging_buffers();
+	void _trim_idle_staging_buffers(bool p_force = false);
+	std::atomic<bool> memory_pressure_trim_pending{ false };
 
 	StagingBuffers upload_staging_buffers;
 	StagingBuffers download_staging_buffers;
@@ -3825,6 +3826,12 @@ private:
 	RID _compute_pipeline_create(RID p_shader, const TypedArray<RDPipelineSpecializationConstant> &p_specialization_constants);
 	RID _raytracing_pipeline_create(const TypedArray<RDPipelineShader> &p_raygen_shaders, const TypedArray<RDPipelineShader> &p_miss_shaders, const TypedArray<RDHitGroup> &p_hit_groups, uint32_t p_max_trace_recursion_depth);
 
+public:
+	/// Thread-safe hook invoked on OS memory warnings (e.g. iOS didReceiveMemoryWarning).
+	/// Triggers aggressive idle staging & backend heap/shader cache trim on the next frame begin.
+	void request_memory_pressure_trim() { memory_pressure_trim_pending.store(true, std::memory_order_release); }
+
+private:
 	void _draw_list_set_push_constant(DrawListID p_list, const Vector<uint8_t> &p_data, uint32_t p_data_size);
 	void _compute_list_set_push_constant(ComputeListID p_list, const Vector<uint8_t> &p_data, uint32_t p_data_size);
 	void _raytracing_list_set_push_constant(RaytracingListID p_list, const Vector<uint8_t> &p_data, uint32_t p_data_size);

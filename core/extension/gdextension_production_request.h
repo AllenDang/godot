@@ -1168,6 +1168,8 @@ class ProductionRequest {
 	uint32_t action_count = 0, resource_count = 0, use_count = 0, readback_count = 0;
 	uint32_t binding_used = 0;
 	uint32_t natives_offset = 0;
+	size_t natives_owned_mmap_bytes = 0;
+	bool natives_owned = false;
 	uint64_t payload_offset = 0, readback_offset = 0, payload_used = 0;
 	uint32_t command_count = 0, frame_count = 0;
 	uint64_t revision = 1;
@@ -1835,6 +1837,7 @@ class ProductionAttachment {
 	GDExtensionProductionMetadataQuoteV1 quote = {};
 	void *arena = nullptr;
 	size_t arena_mmap_bytes = 0;
+	bool natives_lazy = false;
 	ProductionRequest *requests = nullptr;
 	ProductionActionCell *actions = nullptr;
 	MaterialQualificationState *material_qualifications = nullptr;

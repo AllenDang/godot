@@ -78,6 +78,11 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 
 	uint64_t frame = RSG::rasterizer->get_frame_number();
 	scene_state.grow_instance_buffer(p_render_list, p_offset + element_total, p_offset != 0u);
+	if (unlikely(element_total > 0u && scene_state.instance_buffer[p_render_list]._get_if_ready(0u).is_null())) {
+		WARN_PRINT_ONCE("RenderAngeUnified: instance buffer allocation failed (OOM); skipping instance upload.");
+		memset(rl->element_info.ptr() + p_offset, 0, sizeof(RenderElementInfo) * element_total);
+		return;
+	}
 	if (!scene_state.curr_gpu_ptr[p_render_list] && element_total > 0u) {
 		element_total += p_offset;
 		p_offset = 0u;
@@ -88,6 +93,11 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 	TextureStreaming *texture_streaming = TextureStreaming::get_singleton();
 #endif
 	SceneState::InstanceData *gpu_base = scene_state.curr_gpu_ptr[p_render_list];
+	if (unlikely(!gpu_base && element_total > 0u)) {
+		WARN_PRINT_ONCE("RenderAngeUnified: instance buffer allocation/map failed (OOM); skipping instance upload.");
+		memset(rl->element_info.ptr() + p_offset, 0, sizeof(RenderElementInfo) * element_total);
+		return;
+	}
 	for (uint32_t i = 0; i < element_total; i++) {
 		GeometryInstanceSurfaceDataCache *surface = rl->elements[i + p_offset];
 		GeometryInstanceAngeUnified *inst = surface->owner;
@@ -165,7 +175,10 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 	}
 
 	if (p_update_buffer && element_total > 0u) {
-		RD::get_singleton()->buffer_flush(scene_state.instance_buffer[p_render_list]._get(0u));
+		RID inst_buf = scene_state.instance_buffer[p_render_list]._get_if_ready(0u);
+		if (inst_buf.is_valid()) {
+			RD::get_singleton()->buffer_flush(inst_buf);
+		}
 	}
 }
 

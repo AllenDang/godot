@@ -98,13 +98,9 @@ size_t reclaim_arena_pod_pages(void *p_base, size_t p_byte_len) {
 		return 0;
 	}
 #if defined(__APPLE__)
-	// Remap reclaimed anonymous arena tail pages with fresh zero-fill anonymous
-	// pages so XNU immediately releases physical frames from both Physical
-	// footprint and RSS (unlike MADV_FREE_REUSABLE, which retains resident pages
-	// until global OS memory pressure).
-	if (mmap(reinterpret_cast<void *>(aligned_start), aligned_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED) {
-		return aligned_len;
-	}
+	// Use MADV_FREE_REUSABLE instead of MAP_FIXED interior remapping so XNU
+	// immediately releases physical frames from phys_footprint (Jetsam RSS)
+	// without splitting vm_map_entry regions or bloating virtual address space.
 #if defined(MADV_FREE_REUSABLE)
 	if (madvise(reinterpret_cast<void *>(aligned_start), aligned_len, MADV_FREE_REUSABLE) == 0) {
 		return aligned_len;
@@ -123,22 +119,25 @@ void *alloc_production_arena(size_t p_bytes, size_t &r_mmap_bytes) {
 		return nullptr;
 	}
 #if (defined(__APPLE__) || defined(__linux__)) && (defined(MAP_ANONYMOUS) || defined(MAP_ANON))
-	const long raw_page = sysconf(_SC_PAGESIZE);
-	if (raw_page > 0) {
-		const size_t page_size = size_t(raw_page);
-		if (p_bytes <= SIZE_MAX - (page_size - 1)) {
-			const size_t mapped_bytes = (p_bytes + page_size - 1) & ~(page_size - 1);
+	constexpr size_t kProductionMmapThresholdBytes = 64u * 1024u;
+	if (p_bytes >= kProductionMmapThresholdBytes) {
+		const long raw_page = sysconf(_SC_PAGESIZE);
+		if (raw_page > 0) {
+			const size_t page_size = size_t(raw_page);
+			if (p_bytes <= SIZE_MAX - (page_size - 1)) {
+				const size_t mapped_bytes = (p_bytes + page_size - 1) & ~(page_size - 1);
 #if defined(MAP_ANONYMOUS)
-			constexpr int anon_flag = MAP_ANONYMOUS;
+				constexpr int anon_flag = MAP_ANONYMOUS;
 #else
-			constexpr int anon_flag = MAP_ANON;
+				constexpr int anon_flag = MAP_ANON;
 #endif
-			void *mapped = mmap(nullptr, mapped_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | anon_flag, -1, 0);
-			if (mapped != MAP_FAILED) {
-				r_mmap_bytes = mapped_bytes;
-				return mapped;
+				void *mapped = mmap(nullptr, mapped_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | anon_flag, -1, 0);
+				if (mapped != MAP_FAILED) {
+					r_mmap_bytes = mapped_bytes;
+					return mapped;
+				}
+				return nullptr;
 			}
-			return nullptr;
 		}
 	}
 #endif
@@ -960,11 +959,36 @@ GDExtensionDeviceSessionResultV1 Registry::production_accept(const GDExtensionDe
 	}
 	// Allocate demand-paged anonymous virtual memory (mmap on macOS/Linux, calloc
 	// fallback elsewhere) so large contiguous production arenas do not pre-fault
-	// RSS or bloat DefaultMallocZone Malloc Large. Only ProductionAttachment and
-	// the small requests table are eagerly constructed; all other cell pools
-	// construct lazily via per-pool high-water marks (BUG-76 / BUG-183B-2).
+	// RSS or bloat DefaultMallocZone Malloc Large. When the ProductionNativeCell
+	// pool is >= 1 MiB (e.g. ~750 MiB mobile / ~1.5 GiB desktop), omit it from
+	// the upfront boot mmap and allocate each request's exact native_memberships
+	// slice on demand during production_reserve (freed immediately on release),
+	// reclaiming ~80% of boot VA while preserving quote.allocation_bytes & ABI.
+	const bool lazy_natives = (uint64_t(quote.capacity.native_memberships) * sizeof(ProductionNativeCell)) >= (1ull << 20);
+	uint64_t arena_alloc_bytes = quote.allocation_bytes;
+	if (lazy_natives) {
+		uint64_t layout_bytes = 0;
+		auto add_actual = [&](auto *type, uint64_t count) {
+			using T = std::remove_pointer_t<decltype(type)>;
+			add_layout(layout_bytes, count, sizeof(T), alignof(T));
+		};
+		add_actual(static_cast<ProductionAttachment *>(nullptr), 1);
+		add_actual(static_cast<ProductionRequest *>(nullptr), quote.capacity.requests);
+		add_actual(static_cast<ProductionActionCell *>(nullptr), quote.capacity.suboperations);
+		add_actual(static_cast<MaterialQualificationState *>(nullptr), quote.capacity.suboperations);
+		add_actual(static_cast<ProductionResourceSlot *>(nullptr), quote.capacity.resources);
+		add_actual(static_cast<ProductionUseCell *>(nullptr), quote.capacity.resource_uses);
+		add_actual(static_cast<ProductionReadbackCell *>(nullptr), quote.capacity.readbacks);
+		add_actual(static_cast<ProductionGraphCell *>(nullptr), quote.capacity.graph_memberships);
+		add_actual(static_cast<ProductionReturnCell *>(nullptr), quote.capacity.return_cells);
+		add_actual(static_cast<ProductionCaptureCell *>(nullptr), quote.graph_slots);
+		add_actual(static_cast<ProductionCaptureCell *>(nullptr), quote.graph_frames);
+		add_actual(static_cast<uint8_t *>(nullptr), quote.capacity.retained_payload_bytes);
+		add_actual(static_cast<uint8_t *>(nullptr), quote.capacity.readback_bytes);
+		arena_alloc_bytes = layout_bytes;
+	}
 	size_t arena_mmap_bytes = 0;
-	void *arena = alloc_production_arena(size_t(quote.allocation_bytes), arena_mmap_bytes);
+	void *arena = alloc_production_arena(size_t(arena_alloc_bytes), arena_mmap_bytes);
 	if (!arena) {
 		return result(ERR_OUT_OF_MEMORY, 19);
 	}
@@ -992,13 +1016,14 @@ GDExtensionDeviceSessionResultV1 Registry::production_accept(const GDExtensionDe
 	attachment->uses = reserve_lazy(static_cast<ProductionUseCell *>(nullptr), quote.capacity.resource_uses);
 	attachment->readbacks = reserve_lazy(static_cast<ProductionReadbackCell *>(nullptr), quote.capacity.readbacks);
 	attachment->graphs = reserve_lazy(static_cast<ProductionGraphCell *>(nullptr), quote.capacity.graph_memberships);
-	attachment->natives = reserve_lazy(static_cast<ProductionNativeCell *>(nullptr), quote.capacity.native_memberships);
+	attachment->natives_lazy = lazy_natives;
+	attachment->natives = lazy_natives ? nullptr : reserve_lazy(static_cast<ProductionNativeCell *>(nullptr), quote.capacity.native_memberships);
 	attachment->returns = reserve_lazy(static_cast<ProductionReturnCell *>(nullptr), quote.capacity.return_cells);
 	attachment->commands = reserve_lazy(static_cast<ProductionCaptureCell *>(nullptr), quote.graph_slots);
 	attachment->frames = reserve_lazy(static_cast<ProductionCaptureCell *>(nullptr), quote.graph_frames);
 	attachment->payload = reserve_lazy(static_cast<uint8_t *>(nullptr), quote.capacity.retained_payload_bytes);
 	attachment->readback_bytes = reserve_lazy(static_cast<uint8_t *>(nullptr), quote.capacity.readback_bytes);
-	CRASH_COND(offset != quote.allocation_bytes);
+	CRASH_COND(offset != arena_alloc_bytes);
 	production_serials.take(attachment->serial);
 	attachment->library = library;
 	attachment->device = device;
@@ -1723,7 +1748,8 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			? (c.graph_memberships ? &a.graphs[graphs_offset] : a.graphs)
 			: nullptr;
 	uint32_t natives_offset = 0;
-	auto *nc = free_natives(c.native_memberships, a.quote.capacity.native_memberships, is_native_output, natives_offset) ? (c.native_memberships ? &a.natives[natives_offset] : a.natives) : nullptr;
+	const bool natives_ok = free_natives(c.native_memberships, a.quote.capacity.native_memberships, is_native_output, natives_offset);
+	ProductionNativeCell *nc = (!a.natives_lazy && natives_ok) ? (c.native_memberships ? &a.natives[natives_offset] : a.natives) : nullptr;
 	auto *tc = find_free_cell_interval(
 			a.returns, c.return_cells, a.quote.capacity.return_cells, a.returns_hwm, a.returns_top_lwm, a.returns_free_cursor, is_native_output,
 			[&](const ProductionRequest &q, uint64_t &start, uint64_t &len) {
@@ -1756,7 +1782,7 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 					   frames_offset, need_frames_hwm, need_frames_top_lwm)
 			? (request_quote.graph_frames ? &a.frames[frames_offset] : a.frames)
 			: nullptr;
-	if ((c.suboperations && !ac) || (c.resources && !rc) || (c.resource_uses && !uc) || (c.readbacks && !bc) || (c.graph_memberships && !gc) || (c.native_memberships && !nc) || (c.return_cells && !tc) || (request_quote.graph_slots && !cc) || (request_quote.graph_frames && !fc)) {
+	if ((c.suboperations && !ac) || (c.resources && !rc) || (c.resource_uses && !uc) || (c.readbacks && !bc) || (c.graph_memberships && !gc) || (c.native_memberships && !natives_ok) || (c.return_cells && !tc) || (request_quote.graph_slots && !cc) || (request_quote.graph_frames && !fc)) {
 		// Declared cell counts already fit the accepted pool. A changed RD
 		// prefix can still make this request's derived capture slice too large.
 		if (request_quote.graph_slots > a.quote.graph_slots || request_quote.graph_frames > a.quote.graph_frames) {
@@ -1838,6 +1864,16 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			!free_bytes(c.readback_bytes, a.quote.capacity.readback_bytes, true, is_native_output, readback)) {
 		return ERR_BUSY;
 	}
+	size_t nc_owned_mmap_bytes = 0;
+	bool nc_owned = false;
+	if (a.natives_lazy && c.native_memberships > 0) {
+		const size_t req_bytes = size_t(c.native_memberships) * sizeof(ProductionNativeCell);
+		nc = static_cast<ProductionNativeCell *>(alloc_production_arena(req_bytes, nc_owned_mmap_bytes));
+		if (!nc) {
+			return ERR_OUT_OF_MEMORY;
+		}
+		nc_owned = true;
+	}
 	// All validation and every finite slice succeed before publishing any cell.
 	auto extend_pool = [](auto *cells, uint32_t total, uint32_t &hwm, uint32_t &top_lwm, uint32_t need_hwm, uint32_t need_top_lwm) {
 		using T = std::remove_pointer_t<decltype(cells)>;
@@ -1915,6 +1951,8 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	r->graphs = gc;
 	r->natives = nc;
 	r->natives_offset = natives_offset;
+	r->natives_owned = nc_owned;
+	r->natives_owned_mmap_bytes = nc_owned_mmap_bytes;
 	r->returns = tc;
 	r->commands = cc;
 	r->frames = fc;
@@ -6612,7 +6650,12 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 	} else {
 		reset_prefix(r->graphs, r->graph_count, r->capacity.graph_memberships);
 	}
-	if (r->native_count) {
+	if (r->natives_owned) {
+		free_production_arena(r->natives, r->natives_owned_mmap_bytes);
+		r->natives = nullptr;
+		r->natives_owned = false;
+		r->natives_owned_mmap_bytes = 0;
+	} else if (r->native_count) {
 		for (uint32_t i = 0; i < r->native_count; ++i) {
 			r->natives[i] = ProductionNativeCell{};
 		}
