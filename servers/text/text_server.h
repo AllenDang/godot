@@ -280,6 +280,7 @@ public:
 	virtual int64_t font_get_face_index(const RID &p_font_rid) const = 0;
 
 	virtual int64_t font_get_face_count(const RID &p_font_rid) const = 0;
+	virtual bool font_validate(const RID &p_font_rid) const { return true; }
 
 	virtual void font_set_style(const RID &p_font_rid, BitField<FontStyle> p_style) = 0;
 	virtual BitField<FontStyle> font_get_style(const RID &p_font_rid) const = 0;

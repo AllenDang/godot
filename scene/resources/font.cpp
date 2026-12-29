@@ -634,7 +634,9 @@ _FORCE_INLINE_ void FontFile::_ensure_rid(int p_cache_index, int p_make_linked_f
 			for (const KeyValue<String, bool> &E : language_support_overrides) {
 				TS->font_set_language_support_override(cache[p_cache_index], E.key, E.value);
 			}
-			TS->font_set_opentype_feature_overrides(cache[p_cache_index], feature_overrides);
+			if (!feature_overrides.is_empty()) {
+				TS->font_set_opentype_feature_overrides(cache[p_cache_index], feature_overrides);
+			}
 		}
 	}
 }
@@ -3351,7 +3353,7 @@ void SystemFont::_update_base_font() {
 		Ref<FontFile> file;
 		file.instantiate();
 		Error err = file->load_dynamic_font(path);
-		if (err != OK) {
+		if (err != OK || file->get_data().is_empty() || !TS->font_validate(file->_get_rid())) {
 			continue;
 		}
 
@@ -3360,6 +3362,9 @@ void SystemFont::_update_base_font() {
 		for (int i = 0; i < file->get_face_count(); i++) {
 			int score = 0;
 			file->set_face_index(0, i);
+			if (i > 0 && !TS->font_validate(file->_get_rid())) {
+				continue;
+			}
 			const String n = file->get_font_name();
 			if (n.to_upper() == E.to_upper()) {
 				score += 80;

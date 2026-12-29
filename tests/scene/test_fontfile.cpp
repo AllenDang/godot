@@ -33,6 +33,7 @@
 TEST_FORCE_LINK(test_fontfile)
 
 #include "scene/resources/font.h"
+#include "tests/test_tools.h"
 
 #include "modules/modules_enabled.gen.h" // For freetype.
 
@@ -122,6 +123,70 @@ TEST_CASE("[FontFile] Create font file and check data") {
 	CHECK_MESSAGE(font_file->get_glyph_index(2, 0x4416, 0) == 0, "Glyph index is invalid.");
 	CHECK_MESSAGE(font_file->get_glyph_index(2, 0x5555, 0) == 0, "Glyph index is invalid.");
 	CHECK_MESSAGE(font_file->get_glyph_index(2, 0x2901, 0) == 0, "Glyph index is invalid.");
+#endif
+}
+
+TEST_CASE("[FontFile] TextServer::font_validate silently rejects undecodable font and reports non-empty FT error") {
+#ifdef MODULE_FREETYPE_ENABLED
+	// 1. Valid font validates silently with 0 errors.
+	{
+		ErrorDetector ed;
+		Ref<FontFile> valid_font;
+		valid_font.instantiate();
+		CHECK(valid_font->load_dynamic_font("thirdparty/fonts/Inter_Regular.woff2") == OK);
+		CHECK(TS->font_validate(valid_font->_get_rid()));
+		CHECK_FALSE(ed.has_error);
+	}
+
+	// 2. Undecodable dynamic font bytes (e.g. corrupt or unsupported outline table like Apple hvgl)
+	//    must return false from TS->font_validate() without emitting any ERR_PRINT.
+	PackedByteArray bad_bytes;
+	bad_bytes.resize(64);
+	uint8_t *w = bad_bytes.ptrw();
+	memset(w, 0, 64);
+	// Write a plausible SFNT header with zero valid tables so FreeType fails to open face 0.
+	w[0] = 0x00;
+	w[1] = 0x01;
+	w[2] = 0x00;
+	w[3] = 0x00;
+	{
+		ErrorDetector ed;
+		Ref<FontFile> bad_font;
+		bad_font.instantiate();
+		bad_font->set_data(bad_bytes);
+		CHECK_FALSE(TS->font_validate(bad_font->_get_rid()));
+		CHECK_FALSE(ed.has_error);
+	}
+
+	// 3. Non-silent FreeType load failure must never print an empty '' error string.
+	{
+		struct MessageCapture {
+			String message;
+			static void handler(void *p_self, const char *p_func, const char *p_file, int p_line, const char *p_error, const char *p_errorexp, bool p_editor_notify, ErrorHandlerType p_type) {
+				MessageCapture *self = static_cast<MessageCapture *>(p_self);
+				if (p_errorexp && p_errorexp[0] != '\0') {
+					self->message += String(p_errorexp);
+				} else if (p_error && p_error[0] != '\0') {
+					self->message += String(p_error);
+				}
+			}
+		} capture;
+
+		ErrorHandlerList eh;
+		eh.errfunc = MessageCapture::handler;
+		eh.userdata = &capture;
+		add_error_handler(&eh);
+		ERR_PRINT_OFF
+		Ref<FontFile> bad_font;
+		bad_font.instantiate();
+		bad_font->set_data(bad_bytes);
+		CHECK(bad_font->get_font_name().is_empty());
+		ERR_PRINT_ON
+		remove_error_handler(&eh);
+
+		CHECK(capture.message.contains("FreeType: Error loading font:"));
+		CHECK_FALSE(capture.message.contains("Error loading font: ''"));
+	}
 #endif
 }
 
