@@ -7333,6 +7333,10 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			}
 		}
 	} else {
+		if (shader->uses_framebuffer_fetch && in_slot_count > 0) {
+			WARN_PRINT_ONCE(vformat("Metal: shader '%s' uses framebuffer fetch in subpass %d of a non-tile-fused render pass (%d attachments, %d subpass colors, %d inputs). Apple Tile Imageblock fusion was disabled (e.g. >%d distinct incompatible color slots); input attachment reads may fail validation.",
+					shader->name.get_data(), p_render_subpass, pass->attachments.size(), out_slot_count, in_slot_count, MAX_COLOR_ATTACHMENT_COUNT));
+		}
 		for (uint32_t i = 0; i < out_slot_count; i++) {
 			if (subpass.color_references[i].attachment != AttachmentReference::UNUSED) {
 				out_slot_remap[i] = i;

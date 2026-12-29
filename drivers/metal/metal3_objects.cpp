@@ -2758,6 +2758,19 @@ void MDCommandBuffer::render_next_subpass() {
 		render.current_subpass = prev_subpass + 1;
 		render.dirty.set_flag(RenderState::DIRTY_PIPELINE);
 		render.dirty.set_flag(RenderState::DIRTY_RASTER);
+		// Clear any aliased transient color attachment whose lifetime begins in this subpass.
+		const MDSubpass &next_sp = *render.current_subpass;
+		uint32_t alias_clear_count = 0;
+		RDD::AttachmentClear alias_clears[MAX_COLOR_ATTACHMENT_COUNT];
+		for (uint32_t idx = 0; idx < pass.attachments.size() && alias_clear_count < MAX_COLOR_ATTACHMENT_COUNT; idx++) {
+			const MDAttachment &att = pass.attachments[idx];
+			if (att.metal_color_slot_aliased && att.metal_color_slot != UINT32_MAX && att.isFirstUseOf(next_sp) && att.shouldClear(next_sp, false)) {
+				alias_clears[alias_clear_count++] = { .aspect = RDD::TEXTURE_ASPECT_COLOR_BIT, .color_attachment = idx, .value = render.clear_values[idx] };
+			}
+		}
+		if (alias_clear_count > 0) {
+			render_clear_attachments(VectorView(alias_clears, alias_clear_count), { render.render_area });
+		}
 		return;
 	}
 
@@ -2790,7 +2803,7 @@ void MDCommandBuffer::render_next_subpass() {
 				continue;
 			}
 			const uint32_t slot = attachment.metal_color_slot;
-			if (slot == UINT32_MAX) {
+			if (slot == UINT32_MAX || attachment.metal_color_slot_aliased) {
 				continue;
 			}
 
