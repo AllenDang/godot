@@ -992,16 +992,7 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				}
 			}
 
-			if (vnode->name == time_name) {
-				if (p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_VERTEX) {
-					r_gen_code.uses_vertex_time = true;
-				}
-				if (p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_FRAGMENT) {
-					r_gen_code.uses_fragment_time = true;
-				}
-			} else if (vertex_camera_builtins.has(vnode->name) && p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_VERTEX) {
-				r_gen_code.uses_vertex_view_or_projection = true;
-			}
+			_track_stage_builtin_usage(vnode->name, r_gen_code, p_actions);
 
 		} break;
 		case SL::Node::NODE_TYPE_ARRAY_CONSTRUCT: {
@@ -1114,16 +1105,7 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				code += _dump_node_code(anode->assign_expression, p_level, r_gen_code, p_actions, p_default_actions, true, false);
 			}
 
-			if (anode->name == time_name) {
-				if (p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_VERTEX) {
-					r_gen_code.uses_vertex_time = true;
-				}
-				if (p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_FRAGMENT) {
-					r_gen_code.uses_fragment_time = true;
-				}
-			} else if (vertex_camera_builtins.has(anode->name) && p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_VERTEX) {
-				r_gen_code.uses_vertex_view_or_projection = true;
-			}
+			_track_stage_builtin_usage(anode->name, r_gen_code, p_actions);
 
 		} break;
 		case SL::Node::NODE_TYPE_CONSTANT: {
@@ -1562,6 +1544,35 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 	return code;
 }
 
+void ShaderCompiler::_track_stage_builtin_usage(const StringName &p_name, GeneratedCode &r_gen_code, const IdentifierActions &p_actions) const {
+	const HashMap<StringName, Stage>::ConstIterator stage_it = p_actions.entry_point_stages.find(current_func_name);
+	if (!stage_it) {
+		return;
+	}
+	const Stage stage = stage_it->value;
+	if (p_name == time_name) {
+		if (stage == STAGE_VERTEX) {
+			r_gen_code.uses_vertex_time = true;
+		} else if (stage == STAGE_FRAGMENT) {
+			r_gen_code.uses_fragment_time = true;
+		}
+	} else if (stage == STAGE_VERTEX) {
+		if (vertex_camera_builtins.has(p_name)) {
+			r_gen_code.uses_vertex_view_or_projection = true;
+		}
+	} else if (stage == STAGE_FRAGMENT) {
+		if (p_name == model_matrix_name || p_name == node_position_world_name || p_name == node_position_view_name) {
+			r_gen_code.uses_fragment_model_matrix = true;
+		} else if (p_name == inv_model_matrix_name) {
+			r_gen_code.uses_fragment_inv_model_matrix = true;
+			r_gen_code.uses_fragment_model_matrix = true;
+		} else if (p_name == model_normal_matrix_name) {
+			r_gen_code.uses_fragment_model_normal_matrix = true;
+			r_gen_code.uses_fragment_model_matrix = true;
+		}
+	}
+}
+
 ShaderLanguage::DataType ShaderCompiler::_get_global_shader_uniform_type(const StringName &p_name) {
 	RSE::GlobalShaderParameterType gvt = RSG::material_storage->global_shader_parameter_get_type(p_name);
 	return (ShaderLanguage::DataType)RS::global_shader_uniform_type_get_shader_datatype(gvt);
@@ -1666,6 +1677,9 @@ Error ShaderCompiler::compile(RSE::ShaderMode p_mode, const String &p_code, Iden
 	r_gen_code.uses_fragment_time = false;
 	r_gen_code.uses_vertex_time = false;
 	r_gen_code.uses_vertex_view_or_projection = false;
+	r_gen_code.uses_fragment_model_matrix = false;
+	r_gen_code.uses_fragment_inv_model_matrix = false;
+	r_gen_code.uses_fragment_model_normal_matrix = false;
 	r_gen_code.uses_global_textures = false;
 	r_gen_code.uses_screen_texture_mipmaps = false;
 	r_gen_code.uses_screen_texture = false;
@@ -1689,6 +1703,11 @@ void ShaderCompiler::initialize(DefaultIdentifierActions p_actions) {
 	actions = p_actions;
 
 	time_name = "TIME";
+	model_matrix_name = "MODEL_MATRIX";
+	inv_model_matrix_name = "INV_MODEL_MATRIX";
+	model_normal_matrix_name = "MODEL_NORMAL_MATRIX";
+	node_position_world_name = "NODE_POSITION_WORLD";
+	node_position_view_name = "NODE_POSITION_VIEW";
 	vertex_camera_builtins.clear();
 	vertex_camera_builtins.insert("VIEW_MATRIX");
 	vertex_camera_builtins.insert("INV_VIEW_MATRIX");

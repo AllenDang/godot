@@ -97,7 +97,7 @@ RID RenderSceneDataRD::create_uniform_buffer() {
 	return RD::get_singleton()->uniform_buffer_create(sizeof(UBODATA));
 }
 
-void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, RenderSceneBuffersRD *p_flora_view, RID p_radiance, Error *p_error) {
+void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, RenderSceneBuffersRD *p_flora_view, RID p_radiance, Error *p_error, LocalVector<uint8_t> *r_ubo_cache) {
 	RendererSceneRenderRD *render_scene_render = RendererSceneRenderRD::get_singleton();
 
 	UBODATA ubo_data{};
@@ -433,11 +433,41 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		p_flora_view->get_flora_air_callback().call(params, p_radiance, next.is_valid() ? next : p_radiance, RendererRD::AerialPerspective::get_singleton()->get_texture(0), cloud_plate_resources(p_env), active || f.air.froxel_params[0] > 0, RID(), RID(), RID(), Array(), NearVolumetricFog::texture(p_flora_view, false), NearVolumetricFog::texture(p_flora_view, true));
 	}
 
+	const uint32_t upload_size = calculate_motion_vectors ? sizeof(UBODATA) : sizeof(UBO);
+	if (r_ubo_cache) {
+		r_ubo_cache->resize(upload_size);
+		memcpy(r_ubo_cache->ptr(), &ubo_data, upload_size);
+	}
+
 	uniform_buffer = p_uniform_buffer;
-	const Error error = RD::get_singleton()->buffer_update(uniform_buffer, 0, calculate_motion_vectors ? sizeof(UBODATA) : sizeof(UBO), &ubo);
+	const Error error = RD::get_singleton()->buffer_update(uniform_buffer, 0, upload_size, &ubo_data);
 	if (p_error && *p_error == OK) {
 		*p_error = error;
 	}
+}
+
+Error RenderSceneDataRD::upload_resized_ubo_from_cache(RID p_target_uniform_buffer, const LocalVector<uint8_t> &p_ubo_cache, const Size2i &p_screen_size, const Size2 &p_viewport_size) {
+	ERR_FAIL_COND_V(p_target_uniform_buffer.is_null(), ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(p_ubo_cache.size() != sizeof(UBO) && p_ubo_cache.size() != sizeof(UBODATA), ERR_INVALID_DATA);
+	ERR_FAIL_COND_V(p_screen_size.x <= 0 || p_screen_size.y <= 0, ERR_INVALID_PARAMETER);
+
+	UBODATA patched{};
+	memcpy(&patched, p_ubo_cache.ptr(), p_ubo_cache.size());
+
+	const Size2 screen_pixel_size = Vector2(1.0, 1.0) / Size2(p_screen_size);
+	patched.ubo.viewport_size[0] = p_viewport_size.x;
+	patched.ubo.viewport_size[1] = p_viewport_size.y;
+	patched.ubo.screen_pixel_size[0] = screen_pixel_size.x;
+	patched.ubo.screen_pixel_size[1] = screen_pixel_size.y;
+
+	if (p_ubo_cache.size() == sizeof(UBODATA)) {
+		patched.prev_ubo.viewport_size[0] = p_viewport_size.x;
+		patched.prev_ubo.viewport_size[1] = p_viewport_size.y;
+		patched.prev_ubo.screen_pixel_size[0] = screen_pixel_size.x;
+		patched.prev_ubo.screen_pixel_size[1] = screen_pixel_size.y;
+	}
+
+	return RD::get_singleton()->buffer_update(p_target_uniform_buffer, 0, p_ubo_cache.size(), &patched);
 }
 
 RID RenderSceneDataRD::get_uniform_buffer() const {

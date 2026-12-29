@@ -1939,7 +1939,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool deferred_tile_fog = (tile_fog_mode != AngeGpuDriverQuirks::TILE_FOG_INLINE);
 	p_render_data->scene_data->dual_source_fog = deferred_tile_fog;
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required || use_contact_shadows;
-	_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid(), false, radiance_texture);
+	_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid(), false, radiance_texture, !is_reflection_probe);
 	if (is_environment(p_render_data->environment)) {
 		if (fog.options[2] > 0.0f) {
 			base_forward_features |= SceneShaderAngeUnified::FWD_NATIVE_HEIGHT_FOG;
@@ -2190,7 +2190,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		uint32_t bh = hash_murmur3_one_64(p_shader_rd.get_id());
 		bh = hash_murmur3_one_32((uint32_t(p_list) << 8) | (p_use_dir_shadow ? 0x80u : 0u), bh);
 		bh = hash_murmur3_one_64(key.scene_ubo.get_id(), bh);
-		const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_BUCKETS - 1u);
+		const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_HASH_BUCKETS - 1u);
 		return _resolve_cached_render_pass_uset(key, bucket, samplers);
 	};
 
@@ -2263,7 +2263,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				}
 				key.water_scene_color_full = water_scene_color_full;
 			}
-			water_params.render_pass_uniform_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 1, samplers);
+			water_params.render_pass_uniform_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_WATER_BUCKET, samplers);
 			// Soft waterfall particles can reuse the populated linear depth pyramid.
 			if (water_pyramid) {
 				p_params.render_pass_uniform_set = water_params.render_pass_uniform_set;
@@ -3440,7 +3440,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			rd->buffer_update(refl.dispatch, 0, sizeof(args), args);
 		}
 		key.water_hiz = cache.depth_mip[cache.produced_slot][0];
-		RID pre_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 2, samplers);
+		RID pre_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_WATER_PREPASS_BUCKET, samplers);
 		RenderListParameters pre(alpha_elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), water_count, reverse_cull,
 				PASS_MODE_COLOR_TRANSPARENT, pre_set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier,
 				p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, true);
@@ -3744,10 +3744,13 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						? full_back_depth_tex
 						: raw_scene_depth_tex;
 
-				auto build_alpha_rp_uset = [&]() -> RID {
+				auto build_alpha_rp_uset = [&](RID p_scene_ubo_override = RID()) -> RID {
 					if (water_pyramid) {
 						RenderPassUsetKey key;
 						_build_base_render_pass_uset_key(key, scene_shader.default_shader_rd, RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true, 0, false);
+						if (p_scene_ubo_override.is_valid()) {
+							key.scene_ubo = p_scene_ubo_override;
+						}
 						const auto &cache = rb_data->screen_history.cache;
 						if (lake_reflection.is_valid()) {
 							key.lake_reflection = lake_reflection;
@@ -3760,13 +3763,20 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 							key.water_reflection_guide = water_reflection_guide;
 						}
 						key.water_scene_color_full = water_scene_color_full;
-						return _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 1, samplers);
+						// Keep full-res and half-res water_pyramid alpha uniform sets in distinct
+						// dedicated 2-way ping-pong buckets outside the hashed range so alternating
+						// produced_slot (0/1) hits 100% with zero hash-bucket collisions.
+						const uint32_t water_bucket = p_scene_ubo_override.is_valid() ? RP_USET_MEMO_WATER_HALF_RES_BUCKET : RP_USET_MEMO_WATER_BUCKET;
+						return _resolve_cached_render_pass_uset(key, water_bucket, samplers);
+					}
+					if (p_scene_ubo_override.is_valid()) {
+						return _get_cached_render_pass_uniform_set(scene_shader.default_shader_rd, RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true, 0u, false, p_scene_ubo_override);
 					}
 					return _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true);
 				};
-				RID full_rp_uniform_set = build_alpha_rp_uset();
-				_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, rb.is_valid(), false, radiance_texture);
-				RID half_rp_uniform_set = build_alpha_rp_uset();
+				RID full_rp_uniform_set;
+				RID half_scene_ubo = _setup_half_res_scene_ubo(p_render_data, half_size);
+				RID half_rp_uniform_set = build_alpha_rp_uset(half_scene_ubo);
 
 				// 4. Execute order-preserving alpha runs across [water_count, alpha_total).
 				struct PendingHalfResComposite {
@@ -3911,6 +3921,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						}
 						RD::get_singleton()->draw_command_end_label();
 					} else {
+						if (full_rp_uniform_set.is_null()) {
+							full_rp_uniform_set = build_alpha_rp_uset();
+						}
 						RenderListParameters full_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, PASS_MODE_COLOR_TRANSPARENT, full_rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, run.start, true);
 						full_params.allow_reflection_probes = quality.local_reflections;
 						full_params.framebuffer_format = fb_fmt;
@@ -3955,8 +3968,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					flush_standalone_half_res_composite(pending_fused_half_res_composite);
 				}
 
-				// 5. Unconditionally restore full-resolution scene UBO before subsequent passes.
-				_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid(), false, radiance_texture);
+				// 5. Dedicated half_res_uniform_buffers never mutated scene_state.uniform_buffers
+				//    or p_render_data->scene_data->get_uniform_buffer(), so full-res SceneData UBO
+				//    remains active for all subsequent passes without a redundant restore upload.
 
 				// 6. Capture VFX fragment end timestamp outside any draw list.
 				if (capture_vfx_frag_ts) {
@@ -4411,7 +4425,7 @@ Error RenderAngeUnified::_render_particle_collider_heightfield_checked(RID p_fb,
 	return r_sink.reject(ERR_UNAVAILABLE);
 }
 
-void RenderAngeUnified::_setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers, bool p_pancake_shadows, RID p_radiance) {
+void RenderAngeUnified::_setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers, bool p_pancake_shadows, RID p_radiance, bool p_capture_ubo_cache) {
 	RID env = is_environment(p_render_data->environment) ? p_render_data->environment : RID();
 	RID ref_probe = p_render_data->reflection_probe.is_valid() ? RendererRD::LightStorage::get_singleton()->reflection_probe_instance_get_probe(p_render_data->reflection_probe) : RID();
 
@@ -4431,7 +4445,29 @@ void RenderAngeUnified::_setup_environment(const RenderDataRD *p_render_data, bo
 		}
 	}
 	p_render_data->scene_data->roughness_limiter_scale = scale_sq;
-	p_render_data->scene_data->update_ubo(scene_state.uniform_buffers.get_for_upload(0u), get_debug_draw_mode(), env, ref_probe, p_render_data->camera_attributes, p_pancake_shadows, p_screen_size, p_viewport_size, p_default_bg_color, lum_mult, p_opaque_render_buffers, false, p_opaque_render_buffers && !p_no_fog ? p_render_data->render_buffers.ptr() : nullptr, p_radiance);
+	RID target_ubo = scene_state.uniform_buffers.get_for_upload(0u);
+	LocalVector<uint8_t> *ubo_cache = p_capture_ubo_cache ? &scene_state.last_main_ubo_bytes : nullptr;
+	p_render_data->scene_data->update_ubo(target_ubo, get_debug_draw_mode(), env, ref_probe, p_render_data->camera_attributes, p_pancake_shadows, p_screen_size, p_viewport_size, p_default_bg_color, lum_mult, p_opaque_render_buffers, false, p_opaque_render_buffers && !p_no_fog ? p_render_data->render_buffers.ptr() : nullptr, p_radiance, nullptr, ubo_cache);
+	if (p_capture_ubo_cache) {
+		scene_state.last_main_ubo_rid = target_ubo;
+	}
+}
+
+RID RenderAngeUnified::_setup_half_res_scene_ubo(const RenderDataRD *p_render_data, const Size2i &p_half_size) {
+	if (scene_state.half_res_uniform_buffers.get_size(0u) == 0u) {
+		scene_state.half_res_uniform_buffers.set_uniform_size(0u, p_render_data->scene_data->get_uniform_buffer_size_bytes());
+	}
+	scene_state.half_res_uniform_buffers.prepare_for_upload();
+	RID half_ubo = scene_state.half_res_uniform_buffers.get_for_upload(0u);
+
+	const RID main_ubo = scene_state.uniform_buffers._get_if_ready(0u);
+	DEV_ASSERT(main_ubo.is_valid() && main_ubo == scene_state.last_main_ubo_rid && !scene_state.last_main_ubo_bytes.is_empty());
+	if (likely(main_ubo.is_valid() && main_ubo == scene_state.last_main_ubo_rid && !scene_state.last_main_ubo_bytes.is_empty())) {
+		if (likely(RenderSceneDataRD::upload_resized_ubo_from_cache(half_ubo, scene_state.last_main_ubo_bytes, p_half_size, p_half_size) == OK)) {
+			return half_ubo;
+		}
+	}
+	return main_ubo;
 }
 
 void RenderAngeUnified::enable_features(BitField<FeatureBits> p_feature_bits) {
@@ -4787,6 +4823,7 @@ RenderAngeUnified::~RenderAngeUnified() {
 	}
 
 	scene_state.uniform_buffers.uninit();
+	scene_state.half_res_uniform_buffers.uninit();
 	for (uint32_t i = 0; i < RENDER_LIST_MAX; i++) {
 		scene_state.instance_buffer[i].uninit();
 	}

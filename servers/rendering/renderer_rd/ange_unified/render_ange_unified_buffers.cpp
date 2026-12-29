@@ -1594,15 +1594,18 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 	return uset;
 }
 
-RID RenderAngeUnified::_get_cached_render_pass_uniform_set(RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture) {
+RID RenderAngeUnified::_get_cached_render_pass_uniform_set(RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture, RID p_scene_ubo_override) {
 	RenderPassUsetKey key;
 	_build_base_render_pass_uset_key(key, p_shader_rd, p_render_list, p_render_data, p_is_multiview, p_radiance_texture, p_samplers, p_use_directional_shadow_atlas, p_pass_offset, p_voxel_capture);
+	if (p_scene_ubo_override.is_valid()) {
+		key.scene_ubo = p_scene_ubo_override;
+	}
 
 	// Fast 2-way ping-pong associative bucket keyed by pass identity + shader so alternating frames hit 100%.
 	uint32_t bh = hash_murmur3_one_64(p_shader_rd.get_id());
 	bh = hash_murmur3_one_32((uint32_t(p_render_list) << 8) | (p_pass_offset & 0x3Fu) | (p_voxel_capture ? 0x40u : 0u) | (p_use_directional_shadow_atlas ? 0x80u : 0u), bh);
 	bh = hash_murmur3_one_64(key.scene_ubo.get_id(), bh);
-	const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_BUCKETS - 1u);
+	const uint32_t bucket = hash_fmix32(bh) & (RP_USET_MEMO_HASH_BUCKETS - 1u);
 
 	return _resolve_cached_render_pass_uset(key, bucket, p_samplers);
 }

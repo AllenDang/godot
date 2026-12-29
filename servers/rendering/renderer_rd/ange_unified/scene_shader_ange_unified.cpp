@@ -388,6 +388,15 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	if (writes_depth) {
 		gen_code.defines.push_back("\n#define FRAGMENT_DEPTH_USED\n");
 	}
+	if (gen_code.uses_fragment_model_matrix) {
+		gen_code.defines.push_back("\n#define FRAGMENT_MODEL_MATRIX_USED\n");
+	}
+	if (gen_code.uses_fragment_inv_model_matrix) {
+		gen_code.defines.push_back("\n#define FRAGMENT_INV_MODEL_MATRIX_USED\n");
+	}
+	if (gen_code.uses_fragment_model_normal_matrix) {
+		gen_code.defines.push_back("\n#define FRAGMENT_MODEL_NORMAL_MATRIX_USED\n");
+	}
 	// PREMUL_ALPHA_FACTOR can discard dry edges even in a shader without a user discard.
 	water_early_z = single_layer_water && !unshaded && depth_test == DEPTH_TEST_ENABLED && !stencil_enabled &&
 			!uses_discard && !writes_depth && !is_cutout_or_a2c() && !uses_alpha_antialiasing &&

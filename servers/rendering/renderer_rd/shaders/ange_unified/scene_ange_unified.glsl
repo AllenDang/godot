@@ -964,7 +964,7 @@ layout(early_fragment_tests) in;
 #define ANGE_FRAG_NEEDS_INV_VIEW_MATRIX
 #endif
 
-#if defined(MODEL_MATRIX_USED) || defined(MODEL_NORMAL_MATRIX_USED) || defined(NODE_POSITION_VIEW_USED) || defined(ALPHA_HASH_USED) || defined(INV_MODEL_MATRIX_USED)
+#if defined(FRAGMENT_MODEL_MATRIX_USED) || defined(FRAGMENT_MODEL_NORMAL_MATRIX_USED) || defined(FRAGMENT_INV_MODEL_MATRIX_USED) || defined(ALPHA_HASH_USED)
 #define ANGE_FRAG_NEEDS_MODEL_MATRIX
 #endif
 
@@ -1435,7 +1435,7 @@ void main() {
 	vec3 light_vertex = vertex;
 #endif
 
-#ifdef MODEL_NORMAL_MATRIX_USED
+#ifdef FRAGMENT_MODEL_NORMAL_MATRIX_USED
 #ifdef USE_INSTANCE192_OUTPUT
 	mat3 model_normal_matrix = instance192_record.normal;
 #else
@@ -1448,7 +1448,7 @@ void main() {
 #endif
 #endif
 
-#ifdef INV_MODEL_MATRIX_USED
+#ifdef FRAGMENT_INV_MODEL_MATRIX_USED
 #ifdef USE_INSTANCE192_OUTPUT
 	mat4 read_inv_model_matrix = instance192_record.inverse_model;
 #else

@@ -669,7 +669,11 @@ private:
 		RID water_depth, water_hiz, water_radiance, water_input, lake_reflection, water_dispatch;
 		RID water_reflection_resolved, water_caustics_map, water_height_grid, water_shafts, water_scene_color_full, water_wave_field, water_reflection_guide;
 	};
-	static constexpr uint32_t RP_USET_MEMO_BUCKETS = 32;
+	static constexpr uint32_t RP_USET_MEMO_HASH_BUCKETS = 32;
+	static constexpr uint32_t RP_USET_MEMO_WATER_BUCKET = RP_USET_MEMO_HASH_BUCKETS + 0u;
+	static constexpr uint32_t RP_USET_MEMO_WATER_PREPASS_BUCKET = RP_USET_MEMO_HASH_BUCKETS + 1u;
+	static constexpr uint32_t RP_USET_MEMO_WATER_HALF_RES_BUCKET = RP_USET_MEMO_HASH_BUCKETS + 2u;
+	static constexpr uint32_t RP_USET_MEMO_BUCKETS = RP_USET_MEMO_HASH_BUCKETS + 3u;
 	struct RenderPassUsetMemoEntry {
 		RenderPassUsetKey key;
 		RID uset;
@@ -685,7 +689,7 @@ private:
 
 	void _build_base_render_pass_uset_key(RenderPassUsetKey &r_key, RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture = false);
 	RID _resolve_cached_render_pass_uset(const RenderPassUsetKey &p_key, uint32_t p_bucket, const RendererRD::MaterialStorage::Samplers &p_samplers);
-	RID _get_cached_render_pass_uniform_set(RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture = false);
+	RID _get_cached_render_pass_uniform_set(RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture = false, RID p_scene_ubo_override = RID());
 
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas = false, uint32_t p_pass_offset = 0u, Error *p_error = nullptr, Vector<RD::Uniform> *p_native_sources = nullptr);
 	RID _setup_tile_lighting_pass_uniform_set(const RenderDataRD *p_render_data, bool p_is_multiview, RID p_tile_shader_rd, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers);
@@ -698,7 +702,8 @@ private:
 	Rect2i _separate_translucency_rect(const RenderSceneDataRD &p_scene, Size2i p_size) const;
 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false, bool p_defer_fog = false, LocalVector<GeometryInstanceSurfaceDataCache *> *p_generated_surfaces = nullptr);
 
-	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false, RID p_radiance = RID());
+	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false, RID p_radiance = RID(), bool p_capture_ubo_cache = false);
+	RID _setup_half_res_scene_ubo(const RenderDataRD *p_render_data, const Size2i &p_half_size);
 	void _setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform);
 
 	RID render_base_uniform_set;
@@ -774,6 +779,9 @@ private:
 
 	struct SceneState {
 		MultiUmaBuffer<1u, 64u> uniform_buffers = MultiUmaBuffer<1u, 64u>("AngeUnified::uniform_buffers");
+		MultiUmaBuffer<1u, 16u> half_res_uniform_buffers = MultiUmaBuffer<1u, 16u>("AngeUnified::half_res_uniform_buffers");
+		LocalVector<uint8_t> last_main_ubo_bytes;
+		RID last_main_ubo_rid;
 
 		struct PushConstantUbershader {
 			SceneShaderAngeUnified::ShaderSpecialization specialization;

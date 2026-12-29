@@ -289,6 +289,15 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	} else if (blend_mode == BLEND_MODE_PREMULTIPLIED_ALPHA) {
 		gen_code.defines.push_back("\n#define HEIGHT_FOG_BLEND_PREMULTIPLIED\n");
 	}
+	if (gen_code.uses_fragment_model_matrix) {
+		gen_code.defines.push_back("\n#define FRAGMENT_MODEL_MATRIX_USED\n");
+	}
+	if (gen_code.uses_fragment_inv_model_matrix) {
+		gen_code.defines.push_back("\n#define FRAGMENT_INV_MODEL_MATRIX_USED\n");
+	}
+	if (gen_code.uses_fragment_model_normal_matrix) {
+		gen_code.defines.push_back("\n#define FRAGMENT_MODEL_NORMAL_MATRIX_USED\n");
+	}
 	SceneShaderForwardMobile::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
 
 	ubo_size = gen_code.uniform_total_size;
