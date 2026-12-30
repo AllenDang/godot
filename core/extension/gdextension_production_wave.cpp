@@ -1096,6 +1096,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		key.shader_set = item.shader_set;
 
 		LocalVector<RenderingDevice::Uniform> create_uniforms;
+		LocalVector<RenderingDevice::ProductionOutputUniformSource> create_sources;
+		bool has_subrange_source = false;
 		LocalVector<QualificationPhysicalReturn *> create_deps;
 		LocalVector<uint64_t> create_external_rids;
 		create_deps.push_back(unit_rs.phys);
@@ -1108,9 +1110,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			}
 			PersistentSetBindingKey *kb = key.prepare_bindings(b_cnt);
 			create_uniforms.resize(b_cnt);
+			create_sources.resize(b_cnt);
 			for (uint32_t b = 0; b < b_cnt; ++b) {
 				const auto &bd = bindings[b];
-				if (!production_dto_valid(bd) || bd.set != item.shader_set || bd.array_element || bd.offset ||
+				if (!production_dto_valid(bd) || bd.set != item.shader_set || bd.array_element ||
 						bd.resource_slot >= resolved_slots.size() ||
 						resolved_slots[bd.resource_slot].kind != SlotKind::STORAGE ||
 						(b > 0u && bindings[b - 1u].binding >= bd.binding)) {
@@ -1118,8 +1121,22 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
 				}
 				const ResolvedSlot &st_rs = resolved_slots[bd.resource_slot];
-				kb[b] = { bd.binding, st_rs.primary_rid, st_rs.backing_serial };
+				uint64_t norm_off = 0ull;
+				uint64_t norm_size = 0ull;
+				if (!normalize_persistent_set_range(bd.offset, bd.bytes, st_rs.byte_size, norm_off, norm_size)) {
+					cleanup_wave_on_error();
+					return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
+				}
+				kb[b] = { bd.binding, st_rs.primary_rid, st_rs.backing_serial, norm_off, norm_size };
 				create_uniforms[b] = RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, int(bd.binding), RID::from_uint64(st_rs.primary_rid));
+				if (norm_size > 0ull) {
+					RenderingDevice::ProductionOutputUniformSource src;
+					src.buffer = RID::from_uint64(st_rs.primary_rid);
+					src.byte_offset = norm_off;
+					src.byte_size = norm_size;
+					create_sources[b] = src;
+					has_subrange_source = true;
+				}
 				if (st_rs.phys) {
 					if (!create_deps.has(st_rs.phys)) {
 						create_deps.push_back(st_rs.phys);
@@ -1158,6 +1175,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					}
 					expanded_keys.push_back({ bd.binding, lut_zero_rid, WAVE_PERSISTENT_SET_IMMORTAL_SERIAL });
 					create_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, int(bd.binding), RID::from_uint64(lut_zero_rid)));
+					create_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
 					b_cursor = MAX(b_cursor, bd.binding + 1u);
 				} else if (bd.resource_slot == RECORD_RING_STATS_RESOURCE_SLOT) {
 					if (!ring_stats_rid) {
@@ -1166,6 +1184,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					}
 					expanded_keys.push_back({ bd.binding, ring_stats_rid, WAVE_PERSISTENT_SET_IMMORTAL_SERIAL });
 					create_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, int(bd.binding), RID::from_uint64(ring_stats_rid)));
+					create_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
 					b_cursor = MAX(b_cursor, bd.binding + 1u);
 				} else if (bd.resource_slot == RECORD_RING_PAYLOAD_RESOURCE_SLOT) {
 					if (!ring_payload_rid) {
@@ -1174,11 +1193,26 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					}
 					expanded_keys.push_back({ bd.binding, ring_payload_rid, WAVE_PERSISTENT_SET_IMMORTAL_SERIAL });
 					create_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, int(bd.binding), RID::from_uint64(ring_payload_rid)));
+					create_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
 					b_cursor = MAX(b_cursor, bd.binding + 1u);
 				} else if (bd.resource_slot < resolved_slots.size() && resolved_slots[bd.resource_slot].kind == SlotKind::STORAGE) {
 					const ResolvedSlot &st_rs = resolved_slots[bd.resource_slot];
-					expanded_keys.push_back({ bd.binding, st_rs.primary_rid, st_rs.backing_serial });
+					uint64_t norm_off = 0ull;
+					uint64_t norm_size = 0ull;
+					if (!normalize_persistent_set_range(bd.offset, bd.bytes, st_rs.byte_size, norm_off, norm_size)) {
+						cleanup_wave_on_error();
+						return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
+					}
+					expanded_keys.push_back({ bd.binding, st_rs.primary_rid, st_rs.backing_serial, norm_off, norm_size });
 					create_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, int(bd.binding), RID::from_uint64(st_rs.primary_rid)));
+					RenderingDevice::ProductionOutputUniformSource src;
+					if (norm_size > 0ull) {
+						src.buffer = RID::from_uint64(st_rs.primary_rid);
+						src.byte_offset = norm_off;
+						src.byte_size = norm_size;
+						has_subrange_source = true;
+					}
+					create_sources.push_back(src);
 					if (st_rs.phys && !create_deps.has(st_rs.phys)) {
 						create_deps.push_back(st_rs.phys);
 					} else if (!st_rs.phys) {
@@ -1200,6 +1234,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			tmpl.shader_rid = unit_rs.secondary_rid;
 			tmpl.has_scene_depth = has_scene_depth;
 			tmpl.tail_uniforms = create_uniforms;
+			tmpl.tail_sources.resize(create_sources.size());
+			for (uint32_t si = 0; si < create_sources.size(); ++si) {
+				tmpl.tail_sources[si] = { create_sources[si].buffer.get_id(), create_sources[si].byte_offset, create_sources[si].byte_size };
+			}
 			tmpl.tail_external_rids = create_external_rids;
 			wave->dynamic_set_templates.insert(item.resource_slot, tmpl);
 		}
@@ -1380,7 +1418,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				}
 				register_wave_compiling_locked();
 				LocalVector<RenderingDevice::Uniform> sd_full_uniforms;
+				LocalVector<RenderingDevice::ProductionOutputUniformSource> sd_full_sources;
 				sd_full_uniforms.reserve(sd_exp + create_uniforms.size());
+				if (has_subrange_source) {
+					sd_full_sources.reserve(sd_exp + create_sources.size());
+				}
 				PersistentSetBindingKey *kb_mut = const_cast<PersistentSetBindingKey *>(key.data());
 				for (uint32_t d = 0; d < sd_count; ++d) {
 					const uint32_t base = sd_specs[d].base_binding;
@@ -1390,10 +1432,17 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					create_external_rids.push_back(acq_depth[d].get_id());
 					sd_full_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, int(base + 0u), acq_meta[d]));
 					sd_full_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_TEXTURE, int(base + 1u), acq_depth[d]));
+					if (has_subrange_source) {
+						sd_full_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
+						sd_full_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
+					}
 					if (sd_specs[d].want_normal) {
 						kb_mut[base + 2u] = { base + 2u, acq_normal[d].get_id(), WAVE_PERSISTENT_SET_EXTERNAL_SERIAL };
 						create_external_rids.push_back(acq_normal[d].get_id());
 						sd_full_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_TEXTURE, int(base + 2u), acq_normal[d]));
+						if (has_subrange_source) {
+							sd_full_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
+						}
 					}
 					if (d == 0u && sd_count == 1u) {
 						compiled_sd_depth_rid = acq_depth[0].get_id();
@@ -1426,8 +1475,14 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				}
 				for (uint32_t ui = 0; ui < create_uniforms.size(); ++ui) {
 					sd_full_uniforms.push_back(create_uniforms[ui]);
+					if (has_subrange_source && ui < create_sources.size()) {
+						sd_full_sources.push_back(create_sources[ui]);
+					}
 				}
 				create_uniforms = std::move(sd_full_uniforms);
+				if (has_subrange_source) {
+					create_sources = std::move(sd_full_sources);
+				}
 				key.cached_hash64 = 0ull;
 				if (PersistentSetEntry **found_sd = attachment->persistent_set_lookup.getptr(key)) {
 					if (*found_sd && !(*found_sd)->evicted && !(*found_sd)->physical.use_closed.load(std::memory_order_acquire)) {
@@ -1472,6 +1527,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 						!rd->production_recording_request)) {
 				(void)rd->_ensure_recording_ready();
 			}
+			const VectorView<RenderingDevice::ProductionOutputUniformSource> create_sources_view(create_sources.ptr(), create_sources.size());
 			const RID rid = rd->_uniform_set_create_qualification(
 					VectorView(create_uniforms.ptr(), create_uniforms.size()),
 					RID::from_uint64(unit_rs.secondary_rid),
@@ -1480,7 +1536,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					&entry->physical,
 					&create_deps,
 					nullptr,
-					nullptr);
+					nullptr,
+					has_subrange_source ? &create_sources_view : nullptr);
 			relock_mutex_after_call();
 			// Re-verify attachment and physical epoch after temporary Registry unlock.
 			ProductionAttachment *rechecked = nullptr;
@@ -1805,12 +1862,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				uint32_t level = 0;
 			};
 			auto ranges_overlap = [](uint64_t p_off_a, uint64_t p_size_a, uint64_t p_off_b, uint64_t p_size_b) -> bool {
-				if (p_size_a == 0ull || p_size_b == 0ull) {
-					return true;
-				}
-				const uint64_t end_a = (p_size_a > UINT64_MAX - p_off_a) ? UINT64_MAX : (p_off_a + p_size_a);
-				const uint64_t end_b = (p_size_b > UINT64_MAX - p_off_b) ? UINT64_MAX : (p_off_b + p_size_b);
-				return p_off_a < end_b && p_off_b < end_a;
+				return wave_ranges_overlap(p_off_a, p_size_a, p_off_b, p_size_b);
 			};
 			HashMap<RDG::ResourceTracker *, LocalVector<RangeLevel>> last_write_ranges;
 			HashMap<RDG::ResourceTracker *, LocalVector<RangeLevel>> last_read_ranges;
@@ -1870,7 +1922,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 						return;
 					}
 					LocalVector<RangeLevel> &ranges = usage_is_write(p_usage) ? last_write_ranges[p_trk] : last_read_ranges[p_trk];
-					if (p_size == 0ull) {
+					if (p_size == 0ull || p_size == UINT64_MAX) {
 						uint32_t max_lvl = lvl;
 						for (uint32_t ri = 0; ri < ranges.size(); ++ri) {
 							max_lvl = MAX(max_lvl, ranges[ri].level);
@@ -2564,17 +2616,31 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 				continue;
 			}
 			LocalVector<RenderingDevice::Uniform> ov_uniforms;
+			LocalVector<RenderingDevice::ProductionOutputUniformSource> ov_sources;
+			bool ov_has_subrange = false;
 			ov_uniforms.reserve(req_bindings + tmpl->tail_uniforms.size());
+			ov_sources.reserve(req_bindings + tmpl->tail_sources.size());
 			ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 0, meta_rid));
+			ov_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
 			ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_TEXTURE, 1, depth_rid));
+			ov_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
 			if (want_triple) {
 				ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_TEXTURE, 2, RID::from_uint64(normal_rid_u64)));
+				ov_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
 			}
 			LocalVector<QualificationPhysicalReturn *> ov_deps;
 			ov_deps.push_back(sh->qualification_return);
 			for (uint32_t ti = 0; ti < tmpl->tail_uniforms.size(); ++ti) {
 				const RenderingDevice::Uniform &tu = tmpl->tail_uniforms[ti];
 				ov_uniforms.push_back(tu);
+				RenderingDevice::ProductionOutputUniformSource ts;
+				if (ti < tmpl->tail_sources.size() && tmpl->tail_sources[ti].byte_size > 0ull) {
+					ts.buffer = RID::from_uint64(tmpl->tail_sources[ti].buffer_rid);
+					ts.byte_offset = tmpl->tail_sources[ti].byte_offset;
+					ts.byte_size = tmpl->tail_sources[ti].byte_size;
+					ov_has_subrange = true;
+				}
+				ov_sources.push_back(ts);
 				if (tu.uniform_type == RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER && tu.get_id_count() == 1u) {
 					const RenderingDevice::Buffer *tb = rd->storage_buffer_owner.get_or_null(tu.get_id(0u));
 					if (tb && tb->qualification_return && !ov_deps.has(tb->qualification_return)) {
@@ -2607,6 +2673,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 			}
 			const uint32_t create_shader_set = tmpl->shader_set;
 			unlock_mutex_for_call();
+			const VectorView<RenderingDevice::ProductionOutputUniformSource> ov_sources_view(ov_sources.ptr(), ov_sources.size());
 			const RID created_rid = target_rd->_uniform_set_create_qualification(
 					VectorView(ov_uniforms.ptr(), ov_uniforms.size()),
 					shader_rid,
@@ -2615,7 +2682,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 					&new_entry->physical,
 					&ov_deps,
 					nullptr,
-					nullptr);
+					nullptr,
+					ov_has_subrange ? &ov_sources_view : nullptr);
 			relock_mutex_after_call();
 
 			ProductionAttachment *rechecked_att = nullptr;
@@ -3920,17 +3988,31 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 					continue;
 				}
 				LocalVector<RenderingDevice::Uniform> ov_uniforms;
+				LocalVector<RenderingDevice::ProductionOutputUniformSource> ov_sources;
+				bool ov_has_subrange = false;
 				ov_uniforms.reserve(req_bindings + tmpl->tail_uniforms.size());
+				ov_sources.reserve(req_bindings + tmpl->tail_sources.size());
 				ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 0, meta_rid));
+				ov_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
 				ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_TEXTURE, 1, depth_rid));
+				ov_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
 				if (want_triple) {
 					ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_TEXTURE, 2, RID::from_uint64(normal_rid_u64)));
+					ov_sources.push_back(RenderingDevice::ProductionOutputUniformSource{});
 				}
 				LocalVector<QualificationPhysicalReturn *> ov_deps;
 				ov_deps.push_back(sh->qualification_return);
 				for (uint32_t ti = 0; ti < tmpl->tail_uniforms.size(); ++ti) {
 					const RenderingDevice::Uniform &tu = tmpl->tail_uniforms[ti];
 					ov_uniforms.push_back(tu);
+					RenderingDevice::ProductionOutputUniformSource ts;
+					if (ti < tmpl->tail_sources.size() && tmpl->tail_sources[ti].byte_size > 0ull) {
+						ts.buffer = RID::from_uint64(tmpl->tail_sources[ti].buffer_rid);
+						ts.byte_offset = tmpl->tail_sources[ti].byte_offset;
+						ts.byte_size = tmpl->tail_sources[ti].byte_size;
+						ov_has_subrange = true;
+					}
+					ov_sources.push_back(ts);
 					if (tu.uniform_type == RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER && tu.get_id_count() == 1u) {
 						const RenderingDevice::Buffer *tb = rd->storage_buffer_owner.get_or_null(tu.get_id(0u));
 						if (tb && tb->qualification_return && !ov_deps.has(tb->qualification_return)) {
@@ -3964,6 +4046,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 				flush_pending_group();
 				const uint32_t create_shader_set = tmpl->shader_set;
 				unlock_mutex_for_call();
+				const VectorView<RenderingDevice::ProductionOutputUniformSource> ov_sources_view(ov_sources.ptr(), ov_sources.size());
 				const RID created_rid = target_rd->_uniform_set_create_qualification(
 						VectorView(ov_uniforms.ptr(), ov_uniforms.size()),
 						shader_rid,
@@ -3972,7 +4055,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 						&new_entry->physical,
 						&ov_deps,
 						nullptr,
-						nullptr);
+						nullptr,
+						ov_has_subrange ? &ov_sources_view : nullptr);
 				relock_mutex_after_call();
 
 				ProductionAttachment *rechecked_att = nullptr;

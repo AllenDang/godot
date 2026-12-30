@@ -114,7 +114,13 @@ struct CompiledProductionWave {
 		uint32_t scene_depth_binding_count = 0; // 2 for PAIR, 3 for TRIPLE (single scene_depth slot)
 		bool has_scene_depth = false;
 		bool want_normal = false;
+		struct TailSourceRange {
+			uint64_t buffer_rid = 0;
+			uint64_t byte_offset = 0;
+			uint64_t byte_size = 0;
+		};
 		LocalVector<RenderingDevice::Uniform> tail_uniforms;
+		LocalVector<TailSourceRange> tail_sources;
 		LocalVector<uint64_t> tail_external_rids;
 		NormalCacheEntry normal_cache[NORMAL_CACHE_CAPACITY] = {};
 		uint32_t normal_cache_cursor = 0;

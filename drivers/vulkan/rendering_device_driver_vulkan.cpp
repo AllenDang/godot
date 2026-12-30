@@ -4930,9 +4930,11 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 				if (probe_err == VK_SUCCESS && probed != VK_NULL_HANDLE) {
 					out_pipes[idx] = probed;
 					cache_hit = true;
+					pipeline_cache_hits.fetch_add(1u, std::memory_order_relaxed);
 				}
 			}
 			if (!cache_hit) {
+				pipeline_cache_misses.fetch_add(1u, std::memory_order_relaxed);
 				miss_indices[miss_count] = idx;
 				miss_infos[miss_count] = pipe_infos[idx];
 				++miss_count;
@@ -10024,6 +10026,7 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 			VkResult probe_err = vkCreateComputePipelines(vk_device, vk_cache, 1, &probe_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &tmp_pipeline);
 			if (probe_err == VK_SUCCESS && tmp_pipeline != VK_NULL_HANDLE) {
 				prewarm_cache_hit = true;
+				pipeline_cache_hits.fetch_add(1u, std::memory_order_relaxed);
 				vkDestroyPipeline(vk_device, tmp_pipeline, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE));
 				tmp_pipeline = VK_NULL_HANDLE;
 			} else {
@@ -10031,6 +10034,7 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 			}
 		}
 		if (!prewarm_cache_hit) {
+			pipeline_cache_misses.fetch_add(1u, std::memory_order_relaxed);
 			active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
 			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
@@ -12288,20 +12292,46 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_create(const Vector<uint8_t> &p
 		// Release the loaded initial cache payload immediately after Vulkan
 		// ingests it; retaining only the small header avoids holding a 50-150 MB
 		// duplicate of Mali/Adreno VkPipelineCache in CPU RAM permanently.
+		const uint64_t ingested_bytes = pipelines_cache.buffer.size() > (int64_t)sizeof(PipelineCacheHeader)
+				? static_cast<uint64_t>(pipelines_cache.buffer.size() - sizeof(PipelineCacheHeader))
+				: 0u;
+		pipeline_cache_warm_load.store(ingested_bytes > 0u && !pipelines_cache.load_rejected, std::memory_order_release);
+		pipeline_cache_loaded_bytes.store(ingested_bytes, std::memory_order_release);
+		pipeline_cache_hits.store(0u, std::memory_order_relaxed);
+		pipeline_cache_misses.store(0u, std::memory_order_relaxed);
+		pipeline_cache_summary_logged.store(false, std::memory_order_release);
 		if (pipelines_cache.buffer.size() > (int64_t)sizeof(PipelineCacheHeader)) {
 			Vector<uint8_t> header_only;
 			header_only.resize(sizeof(PipelineCacheHeader));
 			memcpy(header_only.ptrw(), pipelines_cache.buffer.ptr(), sizeof(PipelineCacheHeader));
 			pipelines_cache.buffer = header_only;
 		}
+		print_line(vformat("[PSO-Cache][Vulkan] phase=load warm=%d loaded_bytes=%d rejected=%d",
+				pipeline_cache_warm_load.load(std::memory_order_relaxed) ? 1 : 0,
+				int64_t(ingested_bytes),
+				pipelines_cache.load_rejected ? 1 : 0));
 	}
 
 	return true;
 }
 
+void RenderingDeviceDriverVulkan::_log_pipeline_cache_summary_once(const char *p_phase, size_t p_current_bytes) {
+	if (pipeline_cache_summary_logged.exchange(true, std::memory_order_acq_rel)) {
+		return;
+	}
+	print_line(vformat("[PSO-Cache][Vulkan] phase=%s warm=%d loaded_bytes=%d hits=%d misses=%d current_bytes=%d",
+			String::utf8(p_phase ? p_phase : "unknown"),
+			pipeline_cache_warm_load.load(std::memory_order_relaxed) ? 1 : 0,
+			int64_t(pipeline_cache_loaded_bytes.load(std::memory_order_relaxed)),
+			int64_t(pipeline_cache_hits.load(std::memory_order_relaxed)),
+			int64_t(pipeline_cache_misses.load(std::memory_order_relaxed)),
+			int64_t(p_current_bytes)));
+}
+
 void RenderingDeviceDriverVulkan::pipeline_cache_free() {
 	_join_prewarm_tasks();
 	MutexLock cache_lock(pipeline_cache_mutex);
+	_log_pipeline_cache_summary_once("teardown", pipelines_cache.current_size);
 	DEV_ASSERT(pipelines_cache.vk_cache);
 
 	vkDestroyPipelineCache(vk_device, pipelines_cache.vk_cache, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE));
@@ -12606,6 +12636,7 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_release_ram() {
 	}
 
 	VkPipelineCache old_cache = VK_NULL_HANDLE;
+	size_t released_bytes = 0u;
 	{
 		MutexLock cache_lock(pipeline_cache_mutex);
 		MutexLock vendor_lock(vendor_pipeline_compile_mutex);
@@ -12626,6 +12657,7 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_release_ram() {
 		}
 
 		old_cache = pipelines_cache.vk_cache;
+		released_bytes = pipelines_cache.current_size;
 		pipelines_cache.vk_cache = fresh_cache;
 		pipelines_cache.current_size = 0;
 	}
@@ -12637,6 +12669,7 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_release_ram() {
 	if (old_cache != VK_NULL_HANDLE) {
 		vkDestroyPipelineCache(vk_device, old_cache, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE));
 	}
+	_log_pipeline_cache_summary_once("release_ram", released_bytes);
 	_android_purge_scudo_now();
 	print_verbose("Released post-warmup Vulkan VkPipelineCache RAM and purged Scudo arenas.");
 	return true;
@@ -13661,6 +13694,7 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 			if (probe_err == VK_SUCCESS && vk_pipeline != VK_NULL_HANDLE) {
 				err = VK_SUCCESS;
 				warm_cache_hit = true;
+				pipeline_cache_hits.fetch_add(1u, std::memory_order_relaxed);
 			} else {
 				vk_pipeline = VK_NULL_HANDLE;
 			}
@@ -13669,6 +13703,7 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 		uint64_t compile_elapsed_usec = 0u;
 #endif
 		if (!warm_cache_hit) {
+			pipeline_cache_misses.fetch_add(1u, std::memory_order_relaxed);
 			active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
 			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
@@ -14396,11 +14431,13 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 			VkResult probe_err = vkCreateComputePipelines(vk_device, vk_cache, 1, &probe_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
 			if (probe_err == VK_SUCCESS && vk_pipeline != VK_NULL_HANDLE) {
 				compute_cache_hit = true;
+				pipeline_cache_hits.fetch_add(1u, std::memory_order_relaxed);
 			} else {
 				vk_pipeline = VK_NULL_HANDLE;
 			}
 		}
 		if (!compute_cache_hit) {
+			pipeline_cache_misses.fetch_add(1u, std::memory_order_relaxed);
 			active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
 			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
@@ -14500,13 +14537,16 @@ void RenderingDeviceDriverVulkan::compute_pipelines_create_batch(VectorView<Shad
 				VkResult probe_err = vkCreateComputePipelines(vk_device, vk_cache, 1, &probe_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &probed);
 				if (probe_err == VK_SUCCESS && probed != VK_NULL_HANDLE) {
 					out_pipes[i] = probed;
+					pipeline_cache_hits.fetch_add(1u, std::memory_order_relaxed);
 				} else {
+					pipeline_cache_misses.fetch_add(1u, std::memory_order_relaxed);
 					miss_infos.push_back(create_infos[i]);
 					miss_indices.push_back(i);
 				}
 			}
 		} else {
 			for (uint32_t i = 0; i < count; ++i) {
+				pipeline_cache_misses.fetch_add(1u, std::memory_order_relaxed);
 				miss_infos.push_back(create_infos[i]);
 				miss_indices.push_back(i);
 			}

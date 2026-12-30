@@ -823,6 +823,12 @@ private:
 	LocalVector<WorkerThreadPool::TaskID> prewarm_tasks;
 	std::atomic<bool> prewarm_tearing_down{ false };
 	std::atomic<uint64_t> prewarm_dirty_pipelines{ 0 };
+	std::atomic<uint64_t> pipeline_cache_hits{ 0 };
+	std::atomic<uint64_t> pipeline_cache_misses{ 0 };
+	std::atomic<bool> pipeline_cache_warm_load{ false };
+	std::atomic<uint64_t> pipeline_cache_loaded_bytes{ 0 };
+	std::atomic<bool> pipeline_cache_summary_logged{ false };
+	void _log_pipeline_cache_summary_once(const char *p_phase, size_t p_current_bytes);
 	static void _prewarm_compute_task(void *p_userdata);
 	void _prewarm_compute_container_sync(const Ref<RenderingShaderContainer> &p_shader_container);
 	void _join_prewarm_tasks();

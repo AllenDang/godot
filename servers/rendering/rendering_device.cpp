@@ -7160,10 +7160,11 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 				"All the shader bindings for the given set must be covered by the uniforms provided. Binding (" + itos(set_uniform.binding) + "), set (" + itos(p_shader_set) + ") was not provided.");
 
 		const Uniform &uniform = uniforms[uniform_idx];
-		auto source_range_for = [&](RID p_buffer_id) -> UniformSet::TrackerRange {
+		auto source_range_for = [&](RID p_buffer_id, uint64_t p_buffer_size) -> UniformSet::TrackerRange {
 			if (p_sources != nullptr && (uint32_t)uniform_idx < p_sources->size()) {
 				const ProductionOutputUniformSource &src = (*p_sources)[uniform_idx];
-				if (src.buffer == p_buffer_id && src.byte_size > 0u) {
+				if (src.buffer == p_buffer_id && src.byte_size > 0u && src.byte_size != UINT64_MAX &&
+						src.byte_offset <= p_buffer_size && src.byte_size <= p_buffer_size - src.byte_offset) {
 					return { src.byte_offset, src.byte_size };
 				}
 			}
@@ -7392,7 +7393,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 						} else {
 							draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_TEXTURE_BUFFER_READ);
 						}
-						draw_trackers_ranges.push_back(source_range_for(buffer_id));
+						draw_trackers_ranges.push_back(source_range_for(buffer_id, buffer->size));
 					} else {
 						untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_TEXTURE_BUFFER_READ;
 					}
@@ -7426,7 +7427,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 					if (buffer->draw_tracker != nullptr) {
 						draw_trackers.push_back(buffer->draw_tracker);
 						draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_TEXTURE_BUFFER_READ);
-						draw_trackers_ranges.push_back(source_range_for(buffer_id));
+						draw_trackers_ranges.push_back(source_range_for(buffer_id, buffer->size));
 					} else {
 						untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_TEXTURE_BUFFER_READ;
 					}
@@ -7459,7 +7460,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 				if (buffer->draw_tracker != nullptr) {
 					draw_trackers.push_back(buffer->draw_tracker);
 					draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_UNIFORM_BUFFER_READ);
-					draw_trackers_ranges.push_back(source_range_for(buffer_id));
+					draw_trackers_ranges.push_back(source_range_for(buffer_id, buffer->size));
 				} else {
 					untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_UNIFORM_BUFFER_READ;
 				}
@@ -7514,7 +7515,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 					} else {
 						draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
 					}
-					draw_trackers_ranges.push_back(source_range_for(buffer_id));
+					draw_trackers_ranges.push_back(source_range_for(buffer_id, buffer->size));
 				} else {
 					untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ;
 				}

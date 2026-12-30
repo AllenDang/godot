@@ -138,11 +138,14 @@ protected:
 	RDD::FragmentShadingRateCapabilities fsr_capabilities;
 	RDD::FragmentDensityMapCapabilities fdm_capabilities;
 
+public:
 	enum class PipelineCacheMode {
 		DISABLED,
 		RELEASE_AFTER_WARMUP,
 		PERSIST,
 	};
+
+protected:
 #if defined(IOS_ENABLED)
 	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES = 30;
 	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 6;
@@ -156,6 +159,11 @@ protected:
 	// read-only MTLBinaryArchives promptly so they don't overlap scene capture.
 	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES_4GB_IOS_CLEAN = 4;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES_4GB_IOS_CLEAN = 30;
+#if defined(IOS_ENABLED)
+	static constexpr uint32_t ARCHIVE_REOPEN_COOLDOWN_FRAMES = 60;
+#else
+	static constexpr uint32_t ARCHIVE_REOPEN_COOLDOWN_FRAMES = 30;
+#endif
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 512;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 64;
 	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 64ull * 1024ull * 1024ull;
@@ -202,7 +210,11 @@ protected:
 	std::atomic<bool> archive_disk_enabled{ false };
 	std::atomic<bool> archive_disk_write_disabled{ false };
 	std::atomic<bool> archive_released_after_warmup{ false };
+	std::atomic<bool> archive_ram_released{ false };
+	std::atomic<uint32_t> archive_ram_released_frame{ 0 };
 	std::atomic<bool> archive_tearing_down{ false };
+	std::atomic<uint64_t> archive_layer_overflows{ 0 };
+	std::atomic<bool> archive_summary_logged{ false };
 	uint32_t archive_count = 0;
 	uint32_t archive_added_pipelines = 0;
 	uint32_t archive_added_compute_pipelines = 0;
@@ -246,6 +258,9 @@ protected:
 	std::atomic<bool> compute_archive_disk_enabled{ false };
 	std::atomic<bool> compute_archive_disk_write_disabled{ false };
 	std::atomic<bool> compute_archive_released_after_warmup{ false };
+	std::atomic<bool> compute_archive_ram_released{ false };
+	std::atomic<uint32_t> compute_archive_ram_released_frame{ 0 };
+	std::atomic<uint64_t> compute_archive_layer_overflows{ 0 };
 	uint32_t compute_archive_added_pipelines = 0;
 	uint32_t compute_archive_idle_frames = 0;
 	uint32_t compute_archive_open_frames = 0;
@@ -467,7 +482,12 @@ protected:
 	static std::atomic<uint64_t> total_render_libraries_released;
 	static std::atomic<uint64_t> total_lazy_libraries_unloaded;
 	static std::atomic<uint64_t> total_compute_archive_hits;
+	static std::atomic<uint64_t> total_compute_archive_misses;
 	static std::atomic<uint64_t> total_compute_archive_additions;
+	static std::atomic<uint64_t> total_render_archive_hits;
+	static std::atomic<uint64_t> total_render_archive_misses;
+	std::atomic<uint64_t> render_archive_loaded_disk_bytes{ 0 };
+	std::atomic<uint64_t> compute_archive_loaded_disk_bytes{ 0 };
 
 	struct WarmLazyLibraryEntry {
 		std::weak_ptr<MDLibrary> library;
@@ -1002,9 +1022,10 @@ private:
 	void _rebuild_fresh_compute_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
 	void _reset_poisoned_render_archive(MTL::BinaryArchive *p_poisoned);
 	void _reset_poisoned_compute_archive(MTL::BinaryArchive *p_poisoned);
-	NS::SharedPtr<MTL::BinaryArchive> _load_archive_layer(const String &p_user_path, const String &p_aot_dir, bool p_use_user_cache, uint64_t p_max_bytes);
+	NS::SharedPtr<MTL::BinaryArchive> _load_archive_layer(const String &p_user_path, const String &p_aot_dir, bool p_use_user_cache, uint64_t p_max_bytes, uint64_t *r_loaded_bytes = nullptr);
 	NS::SharedPtr<MTL::BinaryArchive> _acquire_pipeline_archive();
 	NS::SharedPtr<MTL::BinaryArchive> _ensure_compute_archive(bool p_enable_disk);
+	void _log_pipeline_cache_summary_once(const char *p_phase);
 	bool _can_add_to_pipeline_archive(MTL::BinaryArchive *p_archive, bool p_is_compute, uint64_t p_pipeline_key_hash = 0, bool p_check_unarchivable = false);
 	void _record_pipeline_archive_addition(MTL::BinaryArchive *p_archive, bool p_is_compute, uint64_t p_pipeline_key_hash = 0, NS::SharedPtr<MTL::RenderPipelineDescriptor> p_desc = nullptr, const CharString &p_shader_name = CharString());
 	void _clear_recorded_render_archive_entries_for(MTL::BinaryArchive *p_owner);
@@ -1043,6 +1064,9 @@ private:
 
 public:
 	static String compute_pipeline_cache_fingerprint(const String &p_device_name, uint32_t p_api_major, uint32_t p_api_minor);
+	static bool compute_archive_should_reopen(PipelineCacheMode p_mode, bool p_released_after_warmup, bool p_ram_released, uint32_t p_ram_released_frame, uint32_t p_current_frame, uint32_t p_cooldown_frames, bool p_enable_disk);
+	static uint32_t select_archive_write_layer_index(const bool *p_layer_exists, const uint64_t *p_layer_mtimes, const bool *p_layer_is_shipped, uint32_t p_layer_count, bool &r_overflow);
+	static bool rotate_cache_generation_file_non_destructive(const String &p_cache_path, uint64_t p_cap_bytes);
 	virtual bool pipeline_cache_create(const Vector<uint8_t> &p_data) override final;
 	virtual void pipeline_cache_free() override final;
 	virtual size_t pipeline_cache_query_size() override final;
@@ -1244,7 +1268,10 @@ public:
 	static uint64_t get_total_render_libraries_released() { return total_render_libraries_released.load(std::memory_order_relaxed); }
 	static uint64_t get_total_lazy_libraries_unloaded() { return total_lazy_libraries_unloaded.load(std::memory_order_relaxed); }
 	static uint64_t get_total_compute_archive_hits() { return total_compute_archive_hits.load(std::memory_order_relaxed); }
+	static uint64_t get_total_compute_archive_misses() { return total_compute_archive_misses.load(std::memory_order_relaxed); }
 	static uint64_t get_total_compute_archive_additions() { return total_compute_archive_additions.load(std::memory_order_relaxed); }
+	static uint64_t get_total_render_archive_hits() { return total_render_archive_hits.load(std::memory_order_relaxed); }
+	static uint64_t get_total_render_archive_misses() { return total_render_archive_misses.load(std::memory_order_relaxed); }
 	bool is_pipeline_archive_active() const { return archive_active.load(std::memory_order_acquire); }
 	bool is_compute_archive_active() const { return compute_archive_active.load(std::memory_order_acquire); }
 #ifdef TESTS_ENABLED
@@ -1332,6 +1359,24 @@ public:
 	}
 	uint64_t test_get_compute_archive_rotations() const {
 		return compute_archive_rotations.load(std::memory_order_acquire);
+	}
+	bool test_is_render_archive_released_after_warmup() const {
+		return archive_released_after_warmup.load(std::memory_order_acquire);
+	}
+	bool test_is_compute_archive_released_after_warmup() const {
+		return compute_archive_released_after_warmup.load(std::memory_order_acquire);
+	}
+	bool test_is_render_archive_ram_released() const {
+		return archive_ram_released.load(std::memory_order_acquire);
+	}
+	bool test_is_compute_archive_ram_released() const {
+		return compute_archive_ram_released.load(std::memory_order_acquire);
+	}
+	uint64_t test_get_archive_layer_overflows() const {
+		return archive_layer_overflows.load(std::memory_order_acquire);
+	}
+	uint64_t test_get_compute_archive_layer_overflows() const {
+		return compute_archive_layer_overflows.load(std::memory_order_acquire);
 	}
 	void test_set_archive_caps(uint64_t p_render_max_bytes, uint64_t p_compute_max_bytes) {
 		archive_max_bytes = p_render_max_bytes;
