@@ -3201,6 +3201,7 @@ static const uint32_t kBdaScatterCopySpv[986] = {
 //       for (uint i = lid; i < words; i += 64u) { dst.data[i] = 0u; }
 //     }
 //   }
+// clang-format off
 static const uint32_t kBdaBulkClearSpv[720] = {
 	0x07230203u, 0x00010300u, 0x0008000bu, 0x000000afu, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
 	0x000014e3u, 0x0009000au, 0x5f565053u, 0x5f52484bu, 0x73796870u, 0x6c616369u, 0x6f74735fu, 0x65676172u,
@@ -3293,6 +3294,7 @@ static const uint32_t kBdaBulkClearSpv[720] = {
 	0x000000aeu, 0x00000056u, 0x000200f9u, 0x00000099u, 0x000200f8u, 0x0000009bu, 0x000200f9u, 0x00000042u,
 	0x000200f8u, 0x00000042u, 0x000200f9u, 0x000000a8u, 0x000200f8u, 0x000000a8u, 0x000100fdu, 0x00010038u,
 };
+// clang-format on
 
 static_assert(offsetof(RDD::ParticlesExternalGuardFusedDesc, output_meta_addr) == 0, "GuardFusedDesc::output_meta_addr offset mismatch");
 static_assert(offsetof(RDD::ParticlesExternalGuardFusedDesc, source_count_addr) == 8, "GuardFusedDesc::source_count_addr offset mismatch");
@@ -4683,6 +4685,7 @@ static_assert(offsetof(BdaStatusWordCopyDesc, dst_addr) == 8, "BdaStatusWordCopy
 //     uvec4 d = DescBuf(pc.desc_addr).descs[idx];
 //     DstU32(d.zw).data[0u] = SrcU32(d.xy).data[0u];
 //   }
+// clang-format off
 static const uint32_t kBdaWaveStatusGatherBatchSpv[373] = {
 	0x07230203u, 0x00010300u, 0x0008000bu, 0x00000043u, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
 	0x000014e3u, 0x0009000au, 0x5f565053u, 0x5f52484bu, 0x73796870u, 0x6c616369u, 0x6f74735fu, 0x65676172u,
@@ -4732,6 +4735,7 @@ static const uint32_t kBdaWaveStatusGatherBatchSpv[373] = {
 	0x00000022u, 0x00000022u, 0x0005003eu, 0x0000003du, 0x0000003cu, 0x00000002u, 0x00000004u, 0x000200f9u,
 	0x00000041u, 0x000200f8u, 0x00000041u, 0x000100fdu, 0x00010038u,
 };
+// clang-format on
 
 } // namespace
 
