@@ -1307,7 +1307,7 @@ void ShaderRD::_cleanup_failed_optional_group(Version *p_version, int p_group) {
 	}
 }
 
-bool ShaderRD::_compile_version_end(Version *p_version, int p_group, bool p_optional) {
+bool ShaderRD::_compile_version_end_impl(Version *p_version, int p_group, bool p_optional) {
 	if (p_version->group_compilation_tasks.size() <= p_group || p_version->group_compilation_tasks[p_group] == 0) {
 		return p_version->valid;
 	}
@@ -1399,6 +1399,10 @@ bool ShaderRD::_compile_version_end(Version *p_version, int p_group, bool p_opti
 
 	p_version->valid = true;
 	return true;
+}
+
+void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
+	(void)_compile_version_end_impl(p_version, p_group, false);
 }
 
 void ShaderRD::_compile_ensure_finished(Version *p_version) {
@@ -1748,7 +1752,7 @@ bool ShaderRD::version_finish_group_compile(RID p_version, int p_group, bool p_o
 	if (version->dirty || !_version_group_enabled(version, p_group)) {
 		return false;
 	}
-	return _compile_version_end(version, p_group, p_optional);
+	return _compile_version_end_impl(version, p_group, p_optional);
 }
 
 bool ShaderRD::version_compile_group_sync_optional(RID p_version, int p_group) {

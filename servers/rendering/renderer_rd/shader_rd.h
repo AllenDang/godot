@@ -121,7 +121,8 @@ private:
 	void _clear_version(Version *p_version);
 	void _compile_version_start(Version *p_version, int p_group);
 	void _cleanup_failed_optional_group(Version *p_version, int p_group);
-	bool _compile_version_end(Version *p_version, int p_group, bool p_optional = false);
+	bool _compile_version_end_impl(Version *p_version, int p_group, bool p_optional);
+	void _compile_version_end(Version *p_version, int p_group);
 	void _compile_ensure_finished(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
 	_FORCE_INLINE_ bool _version_group_enabled(const Version *p_version, int p_group) const {
