@@ -7844,6 +7844,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			pipeline->depth_stencil = cached->depth_stencil;
 			pipeline->sample_count = cached->sample_count;
 			pipeline->raster_state = cached->raster_state;
+			pipeline->has_fragment = cached->has_fragment;
 			pipeline->shader = shader;
 			render_pso_cache_hits.fetch_add(1, std::memory_order_relaxed);
 			total_render_pso_cache_hits.fetch_add(1, std::memory_order_relaxed);
@@ -8315,6 +8316,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
 	}
 	pipeline->shader = shader;
+	pipeline->has_fragment = (desc->fragmentFunction() != nullptr);
 
 	if (error != nullptr || !pipeline->state) {
 		if (!archive_fail_on_miss) {
@@ -8363,6 +8365,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		entry.depth_stencil = pipeline->depth_stencil;
 		entry.sample_count = pipeline->sample_count;
 		entry.raster_state = pipeline->raster_state;
+		entry.has_fragment = pipeline->has_fragment;
 		entry.last_used_tick = ++render_pso_cache_lru_clock;
 		failed_render_pso_keys.erase(cache_key);
 		render_pso_cache.insert(std::move(cache_key), std::move(entry));

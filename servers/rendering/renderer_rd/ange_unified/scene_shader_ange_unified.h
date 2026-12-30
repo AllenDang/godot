@@ -481,9 +481,11 @@ public:
 		bool uses_normal_texture = false;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_time = false;
+		bool uses_instance_id = false;
 		bool uses_dynamic_voxel_inputs = true;
 		bool uses_vertex_time = false;
 		bool uses_fragment_time = false;
+		bool shadow_pass_uses_time = false;
 		bool uses_vertex_view_or_projection = false;
 		bool uses_override_position = false;
 		bool uses_z_clip_scale = false;
@@ -556,10 +558,7 @@ public:
 		}
 
 		_FORCE_INLINE_ bool uses_shadow_time() const {
-			// Animated varyings (such as scrolling UVs) can feed fragment coverage or depth.
-			const bool shadow_frag = uses_discard || uses_alpha_clip || uses_alpha_antialiasing || uses_depth_prepass_alpha || writes_depth;
-			const bool shadow_vert = uses_vertex || uses_camera_dependent_vertex() || uses_point_size || uses_particle_trails;
-			return (uses_vertex_time && (shadow_vert || shadow_frag)) || (uses_fragment_time && shadow_frag);
+			return shadow_pass_uses_time;
 		}
 
 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {

@@ -363,6 +363,7 @@ protected:
 		NS::SharedPtr<MTL::DepthStencilState> depth_stencil;
 		SampleCount sample_count = SampleCount1;
 		MDRenderPipeline::RasterState raster_state;
+		bool has_fragment = true;
 		uint64_t last_used_tick = 0;
 	};
 
@@ -954,6 +955,7 @@ public:
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override final;
 	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) override final;
 	virtual bool supports_compute_batch_transfers() const override final;
+	virtual bool supports_compute_transfer_any_buffer() const override final { return supports_compute_batch_transfers(); }
 	virtual bool command_wave_status_gather(
 			CommandBufferID p_cmd_buffer,
 			BufferID p_dst_status_buffer,

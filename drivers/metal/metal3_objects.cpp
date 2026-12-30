@@ -705,6 +705,16 @@ void MDCommandBuffer::clear_color_texture(RDD::TextureID p_texture, RDD::Texture
 }
 
 void MDCommandBuffer::clear_buffer(RDD::BufferID p_buffer, uint64_t p_offset, uint64_t p_size) {
+	if (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr &&
+			device_driver->supports_compute_batch_transfers() &&
+			p_buffer.id != 0 && p_size > 0u && ((p_offset | p_size) & 3ull) == 0ull) {
+		RDD::BufferBatchClear bc;
+		bc.buffer = p_buffer;
+		bc.offset = p_offset;
+		bc.size = p_size;
+		clear_buffer_batch(VectorView(&bc, 1u));
+		return;
+	}
 	MTL::BlitCommandEncoder *blit_enc = _ensure_blit_encoder();
 	const RDM::BufferInfo *buffer = (const RDM::BufferInfo *)p_buffer.id;
 
@@ -1100,6 +1110,31 @@ void MDCommandBuffer::clear_depth_stencil_texture(RDD::TextureID p_texture, RDD:
 }
 
 void MDCommandBuffer::copy_buffer(RDD::BufferID p_src_buffer, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferCopyRegion> p_regions) {
+	const uint32_t region_count = p_regions.size();
+	if (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr &&
+			sync_mode == RDM::SyncMode::Barriers &&
+			device_driver->get_device_properties().features.supports_gpu_address &&
+			p_src_buffer.id != 0 && p_dst_buffer.id != 0 &&
+			region_count > 0u && region_count <= 64u) {
+		bool all_small = true;
+		for (uint32_t i = 0; i < region_count; i++) {
+			if (p_regions[i].size > 65536ull) {
+				all_small = false;
+				break;
+			}
+		}
+		if (all_small) {
+			RDD::BufferBatchCopy stack_copies[64];
+			for (uint32_t i = 0; i < region_count; i++) {
+				stack_copies[i].source = p_src_buffer;
+				stack_copies[i].destination = p_dst_buffer;
+				stack_copies[i].region = p_regions[i];
+			}
+			copy_buffer_batch(VectorView(stack_copies, region_count));
+			return;
+		}
+	}
+
 	const RDM::BufferInfo *src = (const RDM::BufferInfo *)p_src_buffer.id;
 	const RDM::BufferInfo *dst = (const RDM::BufferInfo *)p_dst_buffer.id;
 
@@ -1107,7 +1142,7 @@ void MDCommandBuffer::copy_buffer(RDD::BufferID p_src_buffer, RDD::BufferID p_ds
 	MTL::Buffer *src_buf = src->buffer.get();
 	MTL::Buffer *dst_buf = dst->buffer.get();
 
-	for (uint32_t i = 0; i < p_regions.size(); i++) {
+	for (uint32_t i = 0; i < region_count; i++) {
 		const RDD::BufferCopyRegion &region = p_regions[i];
 		enc->copyFromBuffer(src_buf, region.src_offset,
 				dst_buf, region.dst_offset, region.size);
@@ -2424,32 +2459,39 @@ void MDCommandBuffer::_render_set_dirty_state() {
 	if (render.dirty.has_flag(RenderState::DIRTY_PUSH)) {
 		if (push_constant_binding.is_valid()) {
 			const uint32_t slot = push_constant_binding.get_binding();
+			const bool has_frag = (render.pipeline == nullptr || render.pipeline->has_fragment);
+			const uint32_t effective_stages = has_frag
+					? push_constant_binding.value
+					: (push_constant_binding.value & ~MetalPushConstantBinding::stage_bit(RDD::SHADER_STAGE_FRAGMENT));
 			const bool same_push = render.last_push_binding == slot &&
-					render.last_push_stages == push_constant_binding.value &&
+					render.last_push_stages == effective_stages &&
 					render.last_push_len == push_constant_data_len &&
 					(push_constant_data_len == 0 || memcmp(render.last_push_data, push_constant_data, push_constant_data_len) == 0);
 			if (!same_push) {
+				const bool prev_had_slot = (render.last_push_binding == slot);
 				if (push_constant_binding.has(RDD::SHADER_STAGE_VERTEX)) {
 					render.encoder->setVertexBytes(push_constant_data, push_constant_data_len, slot);
 					render.arg_buffer_cache[RenderState::ARG_BUFFER_STAGE_VERTEX].invalidate_buffer(slot);
 				}
-				if (push_constant_binding.has(RDD::SHADER_STAGE_FRAGMENT)) {
+				if (has_frag && push_constant_binding.has(RDD::SHADER_STAGE_FRAGMENT)) {
 					render.encoder->setFragmentBytes(push_constant_data, push_constant_data_len, slot);
 					render.arg_buffer_cache[RenderState::ARG_BUFFER_STAGE_FRAGMENT].invalidate_buffer(slot);
 				}
 				render.last_push_binding = slot;
-				render.last_push_stages = push_constant_binding.value;
+				render.last_push_stages = effective_stages;
 				render.last_push_len = push_constant_data_len;
 				if (push_constant_data_len > 0) {
 					memcpy(render.last_push_data, push_constant_data, push_constant_data_len);
 				}
-				if (slot < RenderState::MAX_CACHED_ARG_SETS) {
-					render.bound_arg_buffers[slot] = nullptr;
+				if (!prev_had_slot) {
+					if (slot < RenderState::MAX_CACHED_ARG_SETS) {
+						render.bound_arg_buffers[slot] = nullptr;
+					}
+					if (slot < render.uniform_sets.size()) {
+						render.uniform_sets[slot] = nullptr;
+					}
+					binding_cache.invalidate_buffer(slot);
 				}
-				if (slot < render.uniform_sets.size()) {
-					render.uniform_sets[slot] = nullptr;
-				}
-				binding_cache.invalidate_buffer(slot);
 			}
 		}
 	}

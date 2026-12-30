@@ -107,6 +107,7 @@ layout(location = 10) out flat uvec2 instance192_interp;
 #endif
 
 #ifndef ANGE_SHADOW_DEPTH_ONLY
+layout(location = 11) out flat uint instance_index_interp;
 layout(location = 0) out vec3 vertex_interp;
 
 #ifdef NORMAL_USED
@@ -129,6 +130,10 @@ layout(location = 4) out vec2 uv2_interp;
 layout(location = 5) out vec3 tangent_interp;
 layout(location = 6) out vec3 binormal_interp;
 #endif
+#else
+// Depth-only shadow passes omit the fragment varying while keeping
+// `instance_index_interp` available to user #GLOBALS helper functions.
+uint instance_index_interp;
 #endif // !ANGE_SHADOW_DEPTH_ONLY
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && defined(USE_VERTEX_LIGHTING)
@@ -762,6 +767,13 @@ void vertex_shader(in vec3 vertex,
 }
 
 void main() {
+	uint instance_index = draw_call.instance_index;
+#if !defined(USE_INSTANCE192_OUTPUT)
+	if (!sc_multimesh()) {
+		instance_index += INSTANCE_INDEX;
+	}
+#endif
+	instance_index_interp = instance_index;
 #if defined(USE_INDEXED144_VERTEX_INPUT) && defined(MODE_RENDER_MOTION_VECTORS)
 	indexed144_history_interp = uint(indexed144_history_valid(gl_VertexIndex));
 #endif
@@ -786,8 +798,8 @@ void main() {
 #else
 			previous_vertex_attrib,
 #endif
-			instances.data[draw_call.instance_index].compressed_aabb_position_pad.xyz,
-			instances.data[draw_call.instance_index].compressed_aabb_size_pad.xyz,
+			instances.data[instance_index].compressed_aabb_position_pad.xyz,
+			instances.data[instance_index].compressed_aabb_size_pad.xyz,
 #if defined(NORMAL_USED) || defined(TANGENT_USED)
 #ifdef USE_INSTANCE192_OUTPUT
 			axis_tangent_attrib,
@@ -815,13 +827,13 @@ void main() {
 			prev_tangent,
 			prev_binormal,
 #endif
-			draw_call.instance_index, draw_call.multimesh_motion_vectors_previous_offset,
+			instance_index, draw_call.multimesh_motion_vectors_previous_offset,
 #ifdef USE_INSTANCE192_OUTPUT
 			true,
 #endif
-			instances.data[draw_call.instance_index].prev_transform,
+			instances.data[instance_index].prev_transform,
 #ifdef USE_DOUBLE_PRECISION
-			instances.data[draw_call.instance_index].prev_model_precision.xyz,
+			instances.data[instance_index].prev_model_precision.xyz,
 			scene_data_block.prev_data.inv_view_precision.xyz,
 #endif
 #ifdef MODE_DUAL_PARABOLOID
@@ -860,8 +872,8 @@ void main() {
 
 	_unpack_vertex_attributes(
 			vertex_angle_attrib,
-			instances.data[draw_call.instance_index].compressed_aabb_position_pad.xyz,
-			instances.data[draw_call.instance_index].compressed_aabb_size_pad.xyz,
+			instances.data[instance_index].compressed_aabb_position_pad.xyz,
+			instances.data[instance_index].compressed_aabb_size_pad.xyz,
 #if defined(NORMAL_USED) || defined(TANGENT_USED)
 			axis_tangent_attrib,
 #ifdef USE_INDEXED144_VERTEX_INPUT
@@ -883,13 +895,13 @@ void main() {
 			tangent,
 			binormal,
 #endif
-			draw_call.instance_index, draw_call.multimesh_motion_vectors_current_offset,
+			instance_index, draw_call.multimesh_motion_vectors_current_offset,
 #ifdef USE_INSTANCE192_OUTPUT
 			false,
 #endif
-			instances.data[draw_call.instance_index].transform,
+			instances.data[instance_index].transform,
 #ifdef USE_DOUBLE_PRECISION
-			instances.data[draw_call.instance_index].model_precision.xyz,
+			instances.data[instance_index].model_precision.xyz,
 			scene_data_block.data.inv_view_precision.xyz,
 #endif
 #ifdef MODE_DUAL_PARABOLOID
@@ -982,6 +994,7 @@ layout(location = 10) in flat uvec2 instance192_interp;
 #endif
 
 #ifndef ANGE_SHADOW_DEPTH_ONLY
+layout(location = 11) in flat uint instance_index_interp;
 layout(location = 0) in vec3 vertex_interp;
 
 #ifdef NORMAL_USED
@@ -1304,6 +1317,7 @@ hvec4 fog_process(vec3 vertex) {
 #endif
 void main() {
 #ifndef ANGE_SHADOW_DEPTH_ONLY
+	uint instance_index = instance_index_interp;
 	scene_time = scene_data_block.data.time;
 #ifdef USE_INSTANCE192_OUTPUT
 	if (instance192_discard_face(MATERIAL_FRONT_FACING)) {
@@ -1424,9 +1438,9 @@ void main() {
 	Instance192Record instance192_record = instance192_read(instance192_interp.x, false);
 	mat4 read_model_matrix = instance192_record.model;
 #else
-	mat4 read_model_matrix = transpose(mat4(instances.data[draw_call.instance_index].transform[0],
-			instances.data[draw_call.instance_index].transform[1],
-			instances.data[draw_call.instance_index].transform[2],
+	mat4 read_model_matrix = transpose(mat4(instances.data[instance_index].transform[0],
+			instances.data[instance_index].transform[1],
+			instances.data[instance_index].transform[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
 #endif
 #endif
@@ -1440,7 +1454,7 @@ void main() {
 	mat3 model_normal_matrix = instance192_record.normal;
 #else
 	mat3 model_normal_matrix;
-	if (bool(instances.data[draw_call.instance_index].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE)) {
+	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE)) {
 		model_normal_matrix = transpose(inverse(mat3(read_model_matrix)));
 	} else {
 		model_normal_matrix = mat3(read_model_matrix);
@@ -1617,7 +1631,7 @@ void main() {
 	vec3 underside = scene_rec709_to_working(camera_water_lens_with_d(lit, path.water_d), scene_data.flags);
 	frag_color = vec4(clamp(underside * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0)) * coverage, coverage);
 #ifdef WRITE_REACTIVE
-	float reactive = instances.data[draw_call.instance_index].material_reactive;
+	float reactive = instances.data[instance_index].material_reactive;
 	reactive_coverage = vec2(clamp(reactive >= 0.0 ? reactive : coverage, 0.0, 1.0), 0.0);
 #endif
 #else
@@ -1873,7 +1887,7 @@ void main() {
 			}
 			uint face_bit = 1u << f;
 			atomicOr(voxels.words[idx], voxel_quadrant_bit(f, point - vec3(cell)) | (glossy_source ? face_bit << 24u : 0u));
-			atomicOr(voxels.words[VOXEL_LAYERS + slot], instances.data[draw_call.instance_index].layer_mask);
+			atomicOr(voxels.words[VOXEL_LAYERS + slot], instances.data[instance_index].layer_mask);
 			atomicMax(voxels.words[VOXEL_SURFACES + 2 * slot], (depth << 24u) | material);
 			atomicMax(voxels.words[VOXEL_SURFACES + 2 * slot + 1], (depth << 24u) | flux);
 		}
@@ -1904,8 +1918,8 @@ void main() {
 #if defined(NORMAL_USED) && defined(NORMAL_MAP_USED)
 		hvec3 geo_normal = normalize(raw_geo_normal);
 #endif
-		uvec2 decal_indices_gb = instances.data[draw_call.instance_index].decals;
-		uint instance_layer_mask_gb = instances.data[draw_call.instance_index].layer_mask;
+		uvec2 decal_indices_gb = instances.data[instance_index].decals;
+		uint instance_layer_mask_gb = instances.data[instance_index].layer_mask;
 		for (uint i = 0; i < decal_count_gb; i++) {
 			uint decal_index = (i > 3) ? ((decal_indices_gb.y >> ((i - 4) * 8)) & 0xFF) : ((decal_indices_gb.x >> (i * 8)) & 0xFF);
 			if (decal_index == 0xFF) {
@@ -2048,7 +2062,7 @@ void main() {
 	unshaded_rgb = scene_rec709_to_working(unshaded_rgb, scene_data.flags);
 	frag_color = vec4(unshaded_rgb / float(sc_luminance_multiplier()), float(alpha));
 #ifdef WRITE_REACTIVE
-	float mat_r_u = instances.data[draw_call.instance_index].material_reactive;
+	float mat_r_u = instances.data[instance_index].material_reactive;
 	reactive_coverage = vec2(mat_r_u >= 0.0 ? clamp(mat_r_u, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0), 0.0);
 #endif
 	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
@@ -2107,7 +2121,7 @@ void main() {
 	}
 	frag_color = vec4(exposed_em, float(alpha));
 #ifdef WRITE_REACTIVE
-	float mat_r_g = instances.data[draw_call.instance_index].material_reactive;
+	float mat_r_g = instances.data[instance_index].material_reactive;
 	reactive_coverage = vec2(mat_r_g >= 0.0 ? clamp(mat_r_g, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0), 0.0);
 #endif
 
@@ -2218,8 +2232,8 @@ void main() {
 #if !defined(USE_INSTANCE192_OUTPUT) && !defined(USE_INDEXED144_VERTEX_INPUT)
 	uint decal_count = sc_decals(8);
 	if (decal_count > 0u) {
-		uvec2 decal_indices = instances.data[draw_call.instance_index].decals;
-		uint instance_layer_mask = instances.data[draw_call.instance_index].layer_mask;
+		uvec2 decal_indices = instances.data[instance_index].decals;
+		uint instance_layer_mask = instances.data[instance_index].layer_mask;
 		for (uint i = 0; i < decal_count; i++) {
 			uint decal_index = (i > 3) ? ((decal_indices.y >> ((i - 4) * 8)) & 0xFF) : ((decal_indices.x >> (i * 8)) & 0xFF);
 			if (decal_index == 0xFF) {
@@ -2597,8 +2611,8 @@ void main() {
 #endif
 
 #ifdef USE_LIGHTMAP
-		if (bool(instances.data[draw_call.instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP_CAPTURE)) {
-			uint index = instances.data[draw_call.instance_index].gi_offset;
+		if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP_CAPTURE)) {
+			uint index = instances.data[instance_index].gi_offset;
 			hvec3 wnormal = hvec3(ange_inv_view_dir(vec3(indirect_normal)));
 			const half c[5] = half[](half(0.886227), half(1.023327), half(0.858086), half(0.247708), half(0.429043));
 			half norm = half(scene_data.IBL_exposure_normalization);
@@ -2607,10 +2621,10 @@ void main() {
 			ambient_light += c[1] * hvec3(lightmap_captures.data[index].sh[2].rgb) * wnormal.z * norm;
 			ambient_light += c[1] * hvec3(lightmap_captures.data[index].sh[3].rgb) * wnormal.x * norm;
 			ambient_light *= ao;
-		} else if (bool(instances.data[draw_call.instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
-			uint ofs = instances.data[draw_call.instance_index].gi_offset & 0xFFFF;
-			uint slice = instances.data[draw_call.instance_index].gi_offset >> 16;
-			vec3 uvw = vec3(uv2 * instances.data[draw_call.instance_index].lightmap_uv_scale.zw + instances.data[draw_call.instance_index].lightmap_uv_scale.xy, float(slice));
+		} else if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+			uint ofs = instances.data[instance_index].gi_offset & 0xFFFF;
+			uint slice = instances.data[instance_index].gi_offset >> 16;
+			vec3 uvw = vec3(uv2 * instances.data[instance_index].lightmap_uv_scale.zw + instances.data[instance_index].lightmap_uv_scale.xy, float(slice));
 			ambient_light += hvec3(textureLod(sampler2DArray(lightmap_textures[ofs], SAMPLER_LINEAR_CLAMP), uvw, 0.0).rgb * lightmaps.data[ofs].exposure_normalization) * ao;
 		}
 #endif
@@ -2618,7 +2632,7 @@ void main() {
 		// The per-instance list uses the same volume priority as the tile pass.
 		uint probe_count = sc_reflection_probes(8u);
 		{
-			uvec2 indices = instances.data[draw_call.instance_index].reflection_probes;
+			uvec2 indices = instances.data[instance_index].reflection_probes;
 			vec3 reflected = vec3(mix(reflect(-view, indirect_normal), indirect_normal, roughness * roughness));
 #ifdef SINGLE_LAYER_WATER
 			reflected = water_escape(reflected, world_n_fwd);
@@ -2776,7 +2790,7 @@ void main() {
 		[[dont_unroll]]
 #endif
 		for (uint i = 0; i < directional_lights_count; i++) {
-			if (!bool(directional_lights.data[i].mask & instances.data[draw_call.instance_index].layer_mask)) {
+			if (!bool(directional_lights.data[i].mask & instances.data[instance_index].layer_mask)) {
 				continue;
 			}
 			half shadow = half(1.0);
@@ -2872,7 +2886,7 @@ void main() {
 						uint packed = zbin_grid.data[slot];
 						type = packed >> 30u;
 						light_index = packed & 0x3fffffffu;
-						uint layers = instances.data[draw_call.instance_index].layer_mask;
+						uint layers = instances.data[instance_index].layer_mask;
 						if (omni_count != 0u && type == 0u && ((omni_lights.data[light_index].mask & layers) == 0u || omni_lights.data[light_index].inv_radius <= 0.0)) {
 							continue;
 						}
@@ -2891,8 +2905,8 @@ void main() {
 																						 : 2u;
 						index -= type == 0u ? 0u : type == 1u ? omni_count
 															  : omni_count + spot_count;
-						uvec2 indices = type == 0u ? instances.data[draw_call.instance_index].omni_lights : type == 1u ? instances.data[draw_call.instance_index].spot_lights
-																													   : instances.data[draw_call.instance_index].area_lights;
+						uvec2 indices = type == 0u ? instances.data[instance_index].omni_lights : type == 1u ? instances.data[instance_index].spot_lights
+																													   : instances.data[instance_index].area_lights;
 						light_index = (indices[index >> 2u] >> ((index & 3u) * 8u)) & 255u;
 						if (light_index == 255u) {
 							continue;
@@ -2904,7 +2918,7 @@ void main() {
 					if (omni_count != 0u && type == 0u) {
 #else
 		uint omni_light_count = sc_omni_lights(8);
-		uvec2 omni_indices = instances.data[draw_call.instance_index].omni_lights;
+		uvec2 omni_indices = instances.data[instance_index].omni_lights;
 #ifdef GL_EXT_control_flow_attributes
 		[[dont_unroll]]
 #endif
@@ -2946,7 +2960,7 @@ void main() {
 					else if (spot_count != 0u && type == 1u) {
 #else
 		uint spot_light_count = sc_spot_lights(8);
-		uvec2 spot_indices = instances.data[draw_call.instance_index].spot_lights;
+		uvec2 spot_indices = instances.data[instance_index].spot_lights;
 #ifdef GL_EXT_control_flow_attributes
 		[[dont_unroll]]
 #endif
@@ -2988,7 +3002,7 @@ void main() {
 					else if (area_count != 0u && type == 2u) {
 #else
 		uint area_light_count = sc_area_lights(8);
-		uvec2 area_indices = instances.data[draw_call.instance_index].area_lights;
+		uvec2 area_indices = instances.data[instance_index].area_lights;
 #ifdef GL_EXT_control_flow_attributes
 		[[dont_unroll]]
 #endif
@@ -3164,7 +3178,7 @@ void main() {
 	}
 	frag_color = vec4(final_rgb, float(alpha));
 #ifdef WRITE_REACTIVE
-	float mat_reactive = instances.data[draw_call.instance_index].material_reactive;
+	float mat_reactive = instances.data[instance_index].material_reactive;
 	float reactive_r = mat_reactive >= 0.0 ? clamp(mat_reactive, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0);
 	float shading_change = 0.0;
 #if !defined(MODE_UNSHADED) && defined(NORMAL_USED) && defined(ANGE_FRAG_NEEDS_VIEW)

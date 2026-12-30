@@ -198,11 +198,16 @@ void RenderAngeUnified::RenderList::sort_gbuffer_solid_first() {
 	SortKeyEntry *entries = sort_scratch.ptr();
 	for (uint32_t i = 0u; i < p_size; i++) {
 		GeometryInstanceSurfaceDataCache *s = elems[i];
-		// Sort render_priority -> solid Early-ZS before Late-ZS cutouts -> full shader/material/geometry batching
-		// (avoids depth-bucketing cache thrash on TBDR GPUs that already perform hardware FPK).
+		// Sort render_priority -> solid Early-ZS before Late-ZS cutouts -> full shader/material/geometry/lod batching
+		// (avoids depth-bucketing cache thrash on TBDR GPUs that already perform hardware FPK, and keeps identical
+		// (material, geometry, surface, uses_lightmap, lod_index) contiguous for hardware auto-instancing).
 		const uint32_t late_zs = (s->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_LATE_ZS) ? 1u : 0u;
 		const uint32_t bucket_key = (uint32_t(s->sort.priority) << 1u) | late_zs;
-		entries[i] = { bucket_key, s->sort.sort_key2, s->sort.sort_key1, s };
+		const uint64_t key1 = (s->sort.sort_key1 & ~uint64_t(0xFFFFu)) |
+				(uint64_t(s->sort.uses_lightmap) << 12u) |
+				(uint64_t(s->sort.lod_index) << 4u) |
+				uint64_t(s->sort.depth_layer);
+		entries[i] = { bucket_key, s->sort.sort_key2, key1, s };
 	}
 	SortArray<SortKeyEntry, SortKeyEntryComparator> sorter;
 	sorter.sort(entries, p_size);
@@ -221,7 +226,8 @@ void RenderAngeUnified::RenderList::sort_shadow_range(uint32_t p_from, uint32_t 
 	for (uint32_t i = 0u; i < p_size; i++) {
 		GeometryInstanceSurfaceDataCache *s = elems[i];
 		// Solid depth-only casters first (Early-Z occluders), grouped by shared-shadow + cull variant + primitive/multimesh
-		// so PSO/material/vertex-array bindings stay hot; Late-ZS alpha cutouts last.
+		// so PSO/material/vertex-array bindings stay hot and identical (geometry, surface, lod) coalesce into
+		// hardware-instanced draws across depth layers; Late-ZS alpha cutouts last.
 		const uint32_t late_zs = (s->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_LATE_ZS) ? 8u : 0u;
 		const bool shared = (s->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SHARED_SHADOW_MATERIAL) != 0;
 		const uint32_t shared_bit = shared ? 0u : 4u;
@@ -232,10 +238,13 @@ void RenderAngeUnified::RenderList::sort_shadow_range(uint32_t p_from, uint32_t 
 		if (shared) {
 			constexpr uint32_t kMultimeshMask = INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D | INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR | INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA;
 			key2 = (uint64_t(s->primitive) << 4u) | uint64_t((s->owner->flags_cache & kMultimeshMask) >> 12u);
-			key1 = (uint64_t(s->sort.depth_layer) << 48u) | (uint64_t(s->sort.geometry_id) << 16u) | (uint64_t(s->sort.surface_index) << 8u) | uint64_t(s->sort.lod_index);
+			key1 = (uint64_t(s->sort.geometry_id) << 20u) | (uint64_t(s->sort.surface_index) << 12u) | (uint64_t(s->sort.lod_index) << 4u) | uint64_t(s->sort.depth_layer);
 		} else {
 			key2 = s->sort.sort_key2;
-			key1 = s->sort.sort_key1;
+			key1 = (s->sort.sort_key1 & ~uint64_t(0xFFFFu)) |
+					(uint64_t(s->sort.uses_lightmap) << 12u) |
+					(uint64_t(s->sort.lod_index) << 4u) |
+					uint64_t(s->sort.depth_layer);
 		}
 		entries[i] = { bucket_key, key2, key1, s };
 	}
@@ -1362,12 +1371,103 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			}
 
 			bool indirect = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT);
+			uint32_t coalesced = 1;
+			if (!emulate_point_size && !indirect && !water_draw &&
+					!(surf->owner->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_PARTICLES)) &&
+					surf->owner->instance_count == 1 &&
+					surf->external_surface_index == UINT32_MAX &&
+					!shader->uses_instance_id &&
+					!surf->owner->mesh_instance.is_valid() &&
+					!shader->single_layer_water) {
+				const bool base_double_sided_shadow = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS) != 0;
+				const bool base_has_decals = inst->decals_count > 0;
+				for (uint32_t j = i + 1; j < p_to_element; j++) {
+					const GeometryInstanceSurfaceDataCache *ns = p_params->elements[j];
+					const GeometryInstanceAngeUnified *ni = ns->owner;
+					if (ni->instance_count != 1 || ns->external_surface_index != UINT32_MAX ||
+							(ni->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_PARTICLES)) ||
+							ni->mesh_instance.is_valid() || ns->primitive != surf->primitive) {
+						break;
+					}
+					if constexpr (p_pass_mode == PASS_MODE_MOTION_VECTORS) {
+						if (p_params->alpha_motion_only) {
+							if (!ns->material || !ns->material->postfx_motion_vectors) {
+								break;
+							}
+						} else if (p_params->dynamic_motion_only && !_is_moving_instance(ns)) {
+							break;
+						}
+					} else if constexpr (p_pass_mode == PASS_MODE_REACTIVE_OPAQUE) {
+						if (!ns->material || ns->material->postfx_reactive <= 0.0f) {
+							break;
+						}
+					}
+					const RenderElementInfo &ninfo = p_params->element_info[j];
+					if (shadow_pass) {
+						void *n_mesh_surface = ns->surface_shadow ? ns->surface_shadow : ns->surface;
+						if (ns->shader_shadow != shader || ns->material_uniform_set_shadow != material_uniform_set ||
+								n_mesh_surface != mesh_surface || ninfo.lod_index != element_info.lod_index) {
+							break;
+						}
+						const bool n_double_sided = (ns->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS) != 0;
+						if (n_double_sided != base_double_sided_shadow || (!base_double_sided_shadow && ni->mirror != inst->mirror)) {
+							break;
+						}
+					} else {
+						if (ns->surface != mesh_surface || ninfo.value != element_info.value) {
+							break;
+						}
+#ifdef DEBUG_ENABLED
+						if (unlikely(get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW)) {
+							if (ns->shader->uses_instance_id) {
+								break;
+							}
+						} else
+#endif
+						{
+							if (ns->shader != shader || ns->material_uniform_set != material_uniform_set) {
+								break;
+							}
+						}
+						if constexpr (p_pass_mode != PASS_MODE_DEPTH_MATERIAL && p_pass_mode != PASS_MODE_RSM && p_pass_mode != PASS_MODE_VOXEL) {
+							if (ni->mirror != inst->mirror) {
+								break;
+							}
+						}
+						if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
+							if (ni->receiver_mask_slot != inst->receiver_mask_slot || (ni->decals_count > 0) != base_has_decals) {
+								break;
+							}
+						} else if constexpr (p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT || p_pass_mode == PASS_MODE_SEPARATE_TRANSLUCENCY) {
+							if (ni->use_projector != inst->use_projector || ni->use_soft_shadow != inst->use_soft_shadow ||
+									(ni->decals_count > 0) != base_has_decals ||
+									SceneShaderAngeUnified::shader_count_for(p_params->allow_reflection_probes ? ni->reflection_probe_count : 0) != pipeline_specialization.reflection_probes) {
+								break;
+							}
+						}
+					}
+					const RID n_xforms = ni->transforms_uniform_set.is_valid() ? ni->transforms_uniform_set : scene_shader.default_vec4_xform_uniform_set;
+					if (n_xforms != xforms_uniform_set) {
+						break;
+					}
+					if constexpr (!p_prepare) {
+						if (!shadow_pass && ns->material) {
+							ns->material->set_as_used();
+						}
+					}
+					coalesced++;
+				}
+			}
+
 			if (emulate_point_size) {
 				rd->draw_list_draw(p_draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
 			} else if (indirect) {
 				rd->draw_list_draw_indirect(p_draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
 			} else {
-				rd->draw_list_draw(p_draw_list, index_array_rd.is_valid(), instance_count);
+				rd->draw_list_draw(p_draw_list, index_array_rd.is_valid(), coalesced > 1 ? coalesced : instance_count);
+			}
+			if (coalesced > 1) {
+				i += coalesced - 1;
 			}
 		}
 	}

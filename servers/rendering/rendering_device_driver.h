@@ -972,6 +972,9 @@ public:
 	// PIPELINE_STAGE_COMPUTE_SHADER_BIT with shader read/write accesses (e.g. Vulkan BDA compute
 	// transfer), allowing RenderingDeviceGraph to synchronize them natively in compute stage.
 	virtual bool supports_compute_batch_transfers() const { return false; }
+	// Returns true when every GPU buffer exposes a compute-accessible device address
+	// regardless of BUFFER_USAGE_STORAGE_BIT (e.g. Apple Silicon Metal MTL::Buffer::gpuAddress()).
+	virtual bool supports_compute_transfer_any_buffer() const { return false; }
 	// Returns true when the driver can execute batched fused MODE_INIT_FINALIZE
 	// ParticlesExternalGuard items in a single BDA compute dispatch.
 	virtual bool supports_particles_external_guard_fused_batch() const { return false; }
