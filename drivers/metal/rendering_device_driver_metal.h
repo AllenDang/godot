@@ -602,6 +602,11 @@ protected:
 	virtual void add_residency_set_to_main_queue(MTL::ResidencySet *p_set) = 0;
 	virtual void remove_residency_set_to_main_queue(MTL::ResidencySet *p_set) = 0;
 	NS::SharedPtr<MTL::ResidencySet> main_residency_set;
+	Mutex main_residency_mutex;
+	LocalVector<MTL::Heap *> synced_residency_heaps;
+	std::atomic<uint64_t> synced_residency_heap_gen{ 0 };
+	bool _sync_main_residency_set_slow();
+	void _release_main_residency_set();
 	GODOT_CLANG_WARNING_POP
 
 	SyncMode sync_mode = Barriers;
@@ -631,6 +636,15 @@ public:
 	Error native_call_release(uint64_t p_native_serial) override;
 	void encode_imported_resources(MTL::RenderCommandEncoder *p_enc);
 	void encode_imported_resources(MTL::ComputeCommandEncoder *p_enc);
+	_FORCE_INLINE_ bool sync_main_residency_set() {
+		if (!main_residency_set) {
+			return false;
+		}
+		if (likely(allocator != nullptr && allocator->get_heap_generation() == synced_residency_heap_gen.load(std::memory_order_acquire))) {
+			return true;
+		}
+		return _sync_main_residency_set_slow();
+	}
 	MTL::ComputePipelineState *get_scatter_copy_pipeline();
 	MTL::ComputePipelineState *get_scatter_clear_small_pipeline();
 	MTL::ComputePipelineState *get_scatter_clear_bulk_pipeline();

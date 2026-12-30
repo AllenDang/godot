@@ -123,6 +123,7 @@ public:
 		virtual void set_code(const String &p_Code) = 0;
 		virtual bool is_animated() const = 0;
 		virtual bool casts_shadows() const = 0;
+		virtual bool affects_shadow_depth() const { return true; }
 		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const = 0;
 		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const = 0;
 		virtual Error get_native_instance192_shader_features(NativeInstance192ShaderFeatures &r_features) const { return ERR_UNAVAILABLE; }

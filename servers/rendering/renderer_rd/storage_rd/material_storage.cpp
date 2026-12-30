@@ -2377,7 +2377,7 @@ void MaterialStorage::global_shader_parameter_add(const StringName &p_name, RSE:
 		global_shader_uniforms.must_update_buffer_materials = true; //normally there are none
 	}
 
-	RendererUtilities::bump_shadow_mutation_epoch();
+	RendererUtilities::bump_static_shadow_mutation_epoch();
 	global_shader_uniforms.variables[p_name] = gv;
 }
 
@@ -2394,7 +2394,7 @@ void MaterialStorage::global_shader_parameter_remove(const StringName &p_name) {
 		global_shader_uniforms.must_update_texture_materials = true;
 	}
 
-	RendererUtilities::bump_shadow_mutation_epoch();
+	RendererUtilities::bump_static_shadow_mutation_epoch();
 	global_shader_uniforms.variables.erase(p_name);
 }
 
@@ -2415,7 +2415,7 @@ void MaterialStorage::global_shader_parameter_set(const StringName &p_name, cons
 	ERR_FAIL_COND(!global_shader_uniforms.variables.has(p_name));
 	GlobalShaderUniforms::Variable &gv = global_shader_uniforms.variables[p_name];
 	if (gv.value != p_value) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	gv.value = p_value;
 	if (gv.override.get_type() == Variant::NIL) {
@@ -2445,7 +2445,7 @@ void MaterialStorage::global_shader_parameter_set_override(const StringName &p_n
 	GlobalShaderUniforms::Variable &gv = global_shader_uniforms.variables[p_name];
 
 	if (gv.override != p_value) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	gv.override = p_value;
 
@@ -2578,7 +2578,7 @@ void MaterialStorage::global_shader_parameters_load_settings(bool p_load_texture
 }
 
 void MaterialStorage::global_shader_parameters_clear() {
-	RendererUtilities::bump_shadow_mutation_epoch();
+	RendererUtilities::bump_static_shadow_mutation_epoch();
 	global_shader_uniforms.variables.clear(); //not right but for now enough
 }
 
@@ -2798,7 +2798,7 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 	}
 
 	if (new_type == SHADER_TYPE_3D || shader->type == SHADER_TYPE_3D) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	if (new_type != shader->type) {
 		if (shader->data) {
@@ -2898,7 +2898,7 @@ void MaterialStorage::shader_set_default_texture_parameter(RID p_shader, const S
 	ERR_FAIL_NULL(shader);
 	ERR_FAIL_COND_MSG(_shader_native_immutable_busy(shader), "Shader native inputs are immutable while retained.");
 	if (shader->type == SHADER_TYPE_3D) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 
 	if (p_texture.is_valid() && TextureStorage::get_singleton()->owns_texture(p_texture)) {
@@ -3134,7 +3134,7 @@ void MaterialStorage::_material_set_shader(RID p_material, RID p_shader, bool p_
 			(was_spatial != is_spatial || (material->shader && _shader_affects_gi(material->shader)) || (next_shader && _shader_affects_gi(next_shader)))) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 		if ((material->shader && material->shader->type == SHADER_TYPE_3D) || (next_shader && next_shader->type == SHADER_TYPE_3D)) {
-			RendererUtilities::bump_shadow_mutation_epoch();
+			RendererUtilities::bump_static_shadow_mutation_epoch();
 		}
 	}
 
@@ -3247,7 +3247,11 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 	if (changed && _material_affects_gi(material)) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 		if (material->shader && material->shader->type == SHADER_TYPE_3D) {
-			RendererUtilities::bump_shadow_mutation_epoch();
+			if (!material->shader->data || material->shader->data->affects_shadow_depth()) {
+				RendererUtilities::bump_static_shadow_mutation_epoch();
+			} else {
+				RendererUtilities::bump_shadow_mutation_epoch();
+			}
 		}
 	}
 
@@ -3285,7 +3289,7 @@ void MaterialStorage::material_set_next_pass(RID p_material, RID p_next_material
 			(p_next_material.is_valid() && _material_affects_gi(get_material(p_next_material)))) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 		if (material->shader && material->shader->type == SHADER_TYPE_3D) {
-			RendererUtilities::bump_shadow_mutation_epoch();
+			RendererUtilities::bump_static_shadow_mutation_epoch();
 		}
 	}
 	material->next_pass = p_next_material;
@@ -3307,7 +3311,7 @@ void MaterialStorage::material_set_render_priority(RID p_material, int priority)
 	if (material->priority != priority && _material_affects_gi(material)) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 		if (material->shader && material->shader->type == SHADER_TYPE_3D) {
-			RendererUtilities::bump_shadow_mutation_epoch();
+			RendererUtilities::bump_static_shadow_mutation_epoch();
 		}
 	}
 	material->priority = priority;

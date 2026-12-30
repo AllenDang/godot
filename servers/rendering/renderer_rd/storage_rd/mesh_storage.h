@@ -322,6 +322,7 @@ private:
 		bool buffer_set = false;
 		bool indirect = false;
 		bool buffer_exposed = false;
+		bool shadow_static_cached = false;
 		bool motion_vectors_enabled = false;
 		uint32_t motion_vectors_current_offset = 0;
 		uint32_t motion_vectors_previous_offset = 0;
@@ -1172,6 +1173,12 @@ public:
 
 	uint64_t multimesh_get_data_version(RID p_multimesh) const;
 	bool multimesh_is_shadow_cacheable(RID p_multimesh) const;
+
+	_FORCE_INLINE_ void multimesh_mark_shadow_static_cached(RID p_multimesh) {
+		if (MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh)) {
+			multimesh->shadow_static_cached = true;
+		}
+	}
 
 	_FORCE_INLINE_ bool multimesh_uses_indirect(RID p_multimesh) const {
 		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);

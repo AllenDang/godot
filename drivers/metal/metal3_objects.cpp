@@ -97,6 +97,10 @@ void MDCommandBuffer::_encode_residency(MTL::RenderCommandEncoder *p_enc) {
 	if (sync_mode == RDM::SyncMode::HazardTracking) {
 		return; // ResourceTracker handles residency + hazards.
 	}
+	if (device_driver->sync_main_residency_set()) {
+		_active_encoder_heaps_generation = device_driver->get_allocator()->get_heap_generation();
+		return;
+	}
 	MetalAllocator *alloc = device_driver->get_allocator();
 	if (alloc->get_heap_generation() != _resident_heaps_generation) {
 		_resident_heaps.clear();
@@ -111,6 +115,10 @@ void MDCommandBuffer::_encode_residency(MTL::RenderCommandEncoder *p_enc) {
 
 void MDCommandBuffer::_encode_residency(MTL::ComputeCommandEncoder *p_enc) {
 	if (sync_mode == RDM::SyncMode::HazardTracking) {
+		return;
+	}
+	if (device_driver->sync_main_residency_set()) {
+		_active_encoder_heaps_generation = device_driver->get_allocator()->get_heap_generation();
 		return;
 	}
 	MetalAllocator *alloc = device_driver->get_allocator();
@@ -1118,7 +1126,7 @@ void MDCommandBuffer::copy_buffer(RDD::BufferID p_src_buffer, RDD::BufferID p_ds
 			region_count > 0u && region_count <= 64u) {
 		bool all_small = true;
 		for (uint32_t i = 0; i < region_count; i++) {
-			if (p_regions[i].size > 65536ull) {
+			if (p_regions[i].size > 4096ull) {
 				all_small = false;
 				break;
 			}
@@ -1190,7 +1198,7 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 			static constexpr uint32_t TRACK_TABLE_SIZE = 1024u;
 			static constexpr uint32_t TRACK_TABLE_MASK = TRACK_TABLE_SIZE - 1u;
 			static constexpr uint32_t MAX_CHUNK_BYTES = 256u;
-			static constexpr uint64_t MAX_SINGLE_COPY_BYTES = 65536ull;
+			static constexpr uint64_t MAX_SINGLE_COPY_BYTES = 4096ull;
 			static constexpr uint32_t MAX_TOTAL_DESCS = 16384u;
 
 			thread_local LocalVector<ScatterCopyDesc> tls_descs;
@@ -2829,7 +2837,42 @@ void MDCommandBuffer::render_next_subpass() {
 	const MDFrameBuffer &fb = *render.frameBuffer;
 	const MDSubpass &subpass = render.get_subpass();
 
-	NS::SharedPtr<MTL::RenderPassDescriptor> desc = NS::TransferPtr(MTL::RenderPassDescriptor::alloc()->init());
+	if (!render.reusable_rpd) {
+		render.reusable_rpd = NS::TransferPtr(MTL::RenderPassDescriptor::alloc()->init());
+	} else {
+		MTL::RenderPassDescriptor *prev = render.reusable_rpd.get();
+		uint32_t prev_mask = render.reusable_rpd_color_mask;
+		while (prev_mask != 0u) {
+			const uint32_t slot = uint32_t(__builtin_ctz(prev_mask));
+			prev_mask &= prev_mask - 1u;
+			MTL::RenderPassColorAttachmentDescriptor *ca = prev->colorAttachments()->object(slot);
+			ca->setTexture(nullptr);
+			ca->setResolveTexture(nullptr);
+			ca->setLoadAction(MTL::LoadActionDontCare);
+			ca->setStoreAction(MTL::StoreActionDontCare);
+		}
+		if (render.reusable_rpd_has_depth) {
+			MTL::RenderPassDepthAttachmentDescriptor *da = prev->depthAttachment();
+			da->setTexture(nullptr);
+			da->setResolveTexture(nullptr);
+			da->setLoadAction(MTL::LoadActionDontCare);
+			da->setStoreAction(MTL::StoreActionDontCare);
+		}
+		if (render.reusable_rpd_has_stencil) {
+			MTL::RenderPassStencilAttachmentDescriptor *sa = prev->stencilAttachment();
+			sa->setTexture(nullptr);
+			sa->setResolveTexture(nullptr);
+			sa->setLoadAction(MTL::LoadActionDontCare);
+			sa->setStoreAction(MTL::StoreActionDontCare);
+		}
+		prev->setRenderTargetArrayLength(0);
+		prev->setRasterizationRateMap(nullptr);
+		prev->setDefaultRasterSampleCount(0);
+	}
+	render.reusable_rpd_color_mask = 0;
+	render.reusable_rpd_has_depth = false;
+	render.reusable_rpd_has_stencil = false;
+	MTL::RenderPassDescriptor *desc = render.reusable_rpd.get();
 
 	if (subpass.view_count > 1) {
 		desc->setRenderTargetArrayLength(subpass.view_count);
@@ -2850,6 +2893,7 @@ void MDCommandBuffer::render_next_subpass() {
 			}
 
 			attachmentCount += 1;
+			render.reusable_rpd_color_mask |= (1u << slot);
 			MTL::RenderPassColorAttachmentDescriptor *ca = desc->colorAttachments()->object(slot);
 			MTL::Texture *tex = fb.get_texture(idx);
 			ERR_FAIL_NULL_MSG(tex, "Frame buffer color texture is null.");
@@ -2906,6 +2950,7 @@ void MDCommandBuffer::render_next_subpass() {
 			const bool is_memoryless = tex->storageMode() == MTL::StorageModeMemoryless;
 
 			if (attachment.type & MDAttachmentType::Depth) {
+				render.reusable_rpd_has_depth = true;
 				MTL::RenderPassDepthAttachmentDescriptor *da = desc->depthAttachment();
 				uint32_t resolveIdx = last_sp.depth_resolve_reference.attachment;
 				bool has_resolve = resolveIdx != RDD::AttachmentReference::UNUSED;
@@ -2936,6 +2981,7 @@ void MDCommandBuffer::render_next_subpass() {
 			}
 
 			if (attachment.type & MDAttachmentType::Stencil) {
+				render.reusable_rpd_has_stencil = true;
 				MTL::RenderPassStencilAttachmentDescriptor *sa = desc->stencilAttachment();
 				sa->setTexture(tex);
 				MTL::LoadAction load = render.is_rendering_entire_area ? attachment.stencilLoadAction : MTL::LoadActionLoad;
@@ -2961,6 +3007,7 @@ void MDCommandBuffer::render_next_subpass() {
 			}
 
 			attachmentCount += 1;
+			render.reusable_rpd_color_mask |= (1u << i);
 			MTL::RenderPassColorAttachmentDescriptor *ca = desc->colorAttachments()->object(i);
 
 			uint32_t resolveIdx = subpass.resolve_references.is_empty() ? RDD::AttachmentReference::UNUSED : subpass.resolve_references[i].attachment;
@@ -2996,6 +3043,7 @@ void MDCommandBuffer::render_next_subpass() {
 			MTL::Texture *tex = fb.get_texture(idx);
 			ERR_FAIL_NULL_MSG(tex, "Frame buffer depth / stencil texture is null.");
 			if (attachment.type & MDAttachmentType::Depth) {
+				render.reusable_rpd_has_depth = true;
 				MTL::RenderPassDepthAttachmentDescriptor *da = desc->depthAttachment();
 
 				uint32_t resolveIdx = subpass.depth_resolve_reference.attachment;
@@ -3017,6 +3065,7 @@ void MDCommandBuffer::render_next_subpass() {
 			}
 
 			if (attachment.type & MDAttachmentType::Stencil) {
+				render.reusable_rpd_has_stencil = true;
 				MTL::RenderPassStencilAttachmentDescriptor *sa = desc->stencilAttachment();
 				if (attachment.configureDescriptor(sa, pf, subpass, tex, render.is_rendering_entire_area, false, false, true)) {
 					sa->setClearStencil(render.clear_values[idx].stencil);
@@ -3033,9 +3082,16 @@ void MDCommandBuffer::render_next_subpass() {
 		// If there are no attachments, delay the creation of the encoder,
 		// so we can use a matching sample count for the pipeline, by setting
 		// the defaultRasterSampleCount from the pipeline's sample count.
-		render.desc = desc;
+		NS::SharedPtr<MTL::RenderPassDescriptor> delayed_desc = NS::TransferPtr(MTL::RenderPassDescriptor::alloc()->init());
+		if (subpass.view_count > 1) {
+			delayed_desc->setRenderTargetArrayLength(subpass.view_count);
+		}
+		delayed_desc->setRasterizationRateMap(fb.rasterization_rate_map);
+		delayed_desc->setRenderTargetWidth(desc->renderTargetWidth());
+		delayed_desc->setRenderTargetHeight(desc->renderTargetHeight());
+		render.desc = delayed_desc;
 	} else {
-		render.encoder = NS::RetainPtr(command_buffer()->renderCommandEncoder(desc.get()));
+		render.encoder = NS::RetainPtr(command_buffer()->renderCommandEncoder(desc));
 		render.clear_arg_buffer_cache();
 		render.encoder_raster = MDRenderPipeline::RasterState();
 		render.invalidate_encoder_bindings();

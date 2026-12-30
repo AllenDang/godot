@@ -992,7 +992,7 @@ void TextureStorage::texture_free(RID p_texture) {
 	ERR_FAIL_COND(t->is_render_target);
 
 	if (t->used_by_3d_material) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	t->cleanup();
 
@@ -1694,7 +1694,7 @@ void TextureStorage::_texture_2d_update(RID p_texture, const Ref<Image> &p_image
 	Ref<Image> validated = _validate_texture_format(p_image, f);
 
 	if (tex->used_by_3d_material) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	RD::get_singleton()->texture_update(tex->rd_texture, p_layer, validated->get_data());
 }
@@ -1751,7 +1751,7 @@ void TextureStorage::texture_3d_update(RID p_texture, const Vector<Ref<Image>> &
 	}
 
 	if (tex->used_by_3d_material) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	RD::get_singleton()->texture_update(tex->rd_texture, 0, all_data);
 }
@@ -1769,7 +1769,7 @@ void TextureStorage::texture_proxy_update(RID p_texture, RID p_proxy_to) {
 	ERR_FAIL_COND(proxy_to->is_proxy);
 	const bool used_by_3d_material = tex->used_by_3d_material;
 	if (used_by_3d_material && tex->proxy_to != p_proxy_to) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 
 	if (tex->proxy_to.is_valid()) {
@@ -1850,7 +1850,7 @@ void TextureStorage::texture_drawable_blit_rect(const TypedArray<RID> &p_texture
 			}
 			srgb_mask += tex->drawable_type == RSE::TEXTURE_DRAWABLE_FORMAT_RGBA8_SRGB ? srgbMaskArray[i] : 0;
 			if (tex->used_by_3d_material) {
-				RendererUtilities::bump_shadow_mutation_epoch();
+				RendererUtilities::bump_static_shadow_mutation_epoch();
 			}
 			tar_textures[i] = tex->cached_rd_slices[p_to_mipmap];
 		}
@@ -2081,7 +2081,7 @@ void TextureStorage::texture_drawable_generate_mipmaps(RID p_texture) {
 	ERR_FAIL_NULL(tex);
 	ERR_FAIL_COND_MSG(_native_immutable_busy(tex), "Texture native inputs are immutable while retained.");
 	if (tex->used_by_3d_material) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	CopyEffects *copy_effects = CopyEffects::get_singleton();
 	ERR_FAIL_NULL(copy_effects);
@@ -2141,7 +2141,7 @@ void TextureStorage::texture_replace(RID p_texture, RID p_by_texture) {
 
 	const bool used_by_3d_material = tex->used_by_3d_material;
 	if (used_by_3d_material || by_tex->used_by_3d_material) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	const bool was_material_texture = tex->was_material_texture;
 	*tex = *by_tex;

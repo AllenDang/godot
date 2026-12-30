@@ -2213,13 +2213,16 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 			} break;
 			case RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH:
 			case RecordedCommand::TYPE_BUFFER_UPDATE_BATCH: {
-				if (driver_coalesce_compute_transfers && !r_compute_pass_open) {
-					driver->command_begin_compute_pass(r_command_buffer);
-					r_compute_pass_open = true;
-				}
 				const RecordedBufferBatchCommand *batch_command = reinterpret_cast<const RecordedBufferBatchCommand *>(command);
 				const RecordedBufferBatchCopy *batch_copies = batch_command->copies();
 				const uint32_t count = batch_command->copies_count;
+				// Only spin up a brand-new compute pass when there are enough scattered copies to
+				// amortize compute encoder creation; small isolated updates between render passes
+				// stay on hardware DMA blit unless a compute pass is already open.
+				if (driver_coalesce_compute_transfers && !r_compute_pass_open && count >= 16u) {
+					driver->command_begin_compute_pass(r_command_buffer);
+					r_compute_pass_open = true;
+				}
 				driver->command_copy_buffer_batch(r_command_buffer, VectorView(batch_copies, count));
 				if (command->type == RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH && count > 0) {
 					workarounds_state.cb_has_buffer_readback = true;

@@ -571,6 +571,10 @@ public:
 		virtual void set_code(const String &p_Code) override;
 		virtual bool is_animated() const override;
 		virtual bool casts_shadows() const override;
+		virtual bool affects_shadow_depth() const override {
+			return casts_shadows() && !uses_shared_shadow_material() &&
+					(uses_vertex || uses_discard || uses_alpha_clip || uses_depth_prepass_alpha || writes_depth);
+		}
 		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const override;
 		bool instance192_shader_supported() const;
 		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const override;

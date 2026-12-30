@@ -1499,6 +1499,10 @@ void RenderAngeUnified::GeometryInstanceAngeUnified::set_transform(const Transfo
 	// Bounds participate in LOD selection even with an unchanged transform.
 	if (transform != p_transform || transformed_aabb != p_transformed_aabb) {
 		shadow_revision++;
+		if (dir_static_cascade_mask != 0) {
+			dir_static_cascade_mask = 0;
+			RendererUtilities::bump_static_shadow_mutation_epoch();
+		}
 	}
 	// Culling can refresh bounds without changing the world transform.
 	if (frame != prev_transform_change_frame && transform != p_transform) {
@@ -1537,6 +1541,10 @@ void RenderAngeUnified::GeometryInstanceAngeUnified::set_lightmap_capture(const 
 void RenderAngeUnified::geometry_instance_free(RenderGeometryInstance *p_geometry_instance) {
 	GeometryInstanceAngeUnified *ginstance = static_cast<GeometryInstanceAngeUnified *>(p_geometry_instance);
 	ERR_FAIL_NULL(ginstance);
+	if (ginstance->dir_static_cascade_mask != 0) {
+		ginstance->dir_static_cascade_mask = 0;
+		RendererUtilities::bump_static_shadow_mutation_epoch();
+	}
 	if (ginstance->lightmap_sh != nullptr) {
 		geometry_instance_lightmap_sh.free(ginstance->lightmap_sh);
 	}
@@ -1659,6 +1667,10 @@ bool RenderAngeUnified::GeometryInstanceAngeUnified::may_contribute_to_voxel() c
 
 void RenderAngeUnified::GeometryInstanceAngeUnified::_mark_dirty() {
 	shadow_revision++;
+	if (dir_static_cascade_mask != 0) {
+		dir_static_cascade_mask = 0;
+		RendererUtilities::bump_static_shadow_mutation_epoch();
+	}
 	if (dirty_list_element.in_list()) {
 		return;
 	}
@@ -1883,6 +1895,11 @@ void RenderAngeUnified::_geometry_instance_update(RenderGeometryInstance *p_geom
 	GeometryInstanceAngeUnified *ginstance = static_cast<GeometryInstanceAngeUnified *>(p_geometry_instance);
 
 	ginstance->voxel_revision = ++voxel_revision;
+	ginstance->shadow_revision++;
+	if (ginstance->dir_static_cascade_mask != 0) {
+		ginstance->dir_static_cascade_mask = 0;
+		RendererUtilities::bump_static_shadow_mutation_epoch();
+	}
 	if (ginstance->data->dirty_dependencies) {
 		ginstance->data->dependency_tracker.update_begin();
 	}

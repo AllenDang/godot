@@ -372,7 +372,7 @@ void MeshStorage::mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count
 	ERR_FAIL_COND(mesh->surface_count > 0); //surfaces already exist
 
 	if (mesh->blend_shape_count != uint32_t(p_blend_shape_count)) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	mesh->blend_shape_count = p_blend_shape_count;
 	_mesh_revision_advance(mesh);
@@ -386,7 +386,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 	ERR_FAIL_COND(mesh->surface_count == RSE::MAX_MESH_SURFACES);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
-	RendererUtilities::bump_shadow_mutation_epoch();
+	RendererUtilities::bump_static_shadow_mutation_epoch();
 	RendererUtilities::bump_mesh_mutation_epoch();
 
 #ifdef DEBUG_ENABLED
@@ -1890,7 +1890,7 @@ void MeshStorage::mesh_set_blend_shape_mode(RID p_mesh, RSE::BlendShapeMode p_mo
 	ERR_FAIL_INDEX((int)p_mode, 2);
 
 	if (mesh->blend_shape_mode != p_mode) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	mesh->blend_shape_mode = p_mode;
 	_mesh_revision_advance(mesh);
@@ -1946,7 +1946,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
 	mesh->surfaces[p_surface]->position_revision++;
 	RendererUtilities::bump_gi_scene_mutation_epoch();
-	RendererUtilities::bump_shadow_mutation_epoch();
+	RendererUtilities::bump_static_shadow_mutation_epoch();
 	RendererUtilities::bump_mesh_mutation_epoch();
 }
 
@@ -1970,7 +1970,7 @@ void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->attribute_buffer, p_offset, data_size, r);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
-	RendererUtilities::bump_shadow_mutation_epoch();
+	RendererUtilities::bump_static_shadow_mutation_epoch();
 	RendererUtilities::bump_mesh_mutation_epoch();
 }
 
@@ -1994,7 +1994,7 @@ void MeshStorage::mesh_surface_update_skin_region(RID p_mesh, int p_surface, int
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->skin_buffer, p_offset, data_size, r);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
-	RendererUtilities::bump_shadow_mutation_epoch();
+	RendererUtilities::bump_static_shadow_mutation_epoch();
 	RendererUtilities::bump_mesh_mutation_epoch();
 }
 
@@ -2016,7 +2016,7 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
 
-	RendererUtilities::bump_shadow_mutation_epoch();
+	RendererUtilities::bump_static_shadow_mutation_epoch();
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->index_buffer, p_offset, data_size, r);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
 }
@@ -2061,7 +2061,7 @@ void MeshStorage::mesh_surface_set_material(RID p_mesh, int p_surface, RID p_mat
 	ERR_FAIL_COND_MSG(mesh->surfaces[p_surface]->immutable_holds, "Immutable native surface holds must return before an in-place mutation.");
 	if (mesh->surfaces[p_surface]->material != p_material) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 		RendererUtilities::bump_mesh_mutation_epoch();
 	}
 	mesh->surfaces[p_surface]->material = p_material;
@@ -2140,7 +2140,7 @@ void MeshStorage::mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb) {
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_COND_MSG(mesh->selection_holds, "Mesh selection must return before mutation.");
 	if (mesh->custom_aabb != p_aabb) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	mesh->custom_aabb = p_aabb;
 	_mesh_revision_advance(mesh);
@@ -2308,7 +2308,7 @@ void MeshStorage::mesh_set_shadow_mesh(RID p_mesh, RID p_shadow_mesh) {
 		shadow_mesh->shadow_owners.erase(mesh);
 	}
 	if (mesh->shadow_mesh != p_shadow_mesh) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	mesh->shadow_mesh = p_shadow_mesh;
 	_mesh_revision_advance(mesh);
@@ -2337,7 +2337,7 @@ void MeshStorage::mesh_clear(RID p_mesh) {
 	}
 	if (mesh->surface_count > 0) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 		RendererUtilities::bump_mesh_mutation_epoch();
 	}
 	if (mesh->surfaces) {
@@ -2367,7 +2367,7 @@ void MeshStorage::mesh_surface_remove(RID p_mesh, int p_surface) {
 		_mesh_instance_remove_surface(mi, p_surface);
 	}
 
-	RendererUtilities::bump_shadow_mutation_epoch();
+	RendererUtilities::bump_static_shadow_mutation_epoch();
 	_mesh_surface_clear(mesh, p_surface);
 
 	if ((uint32_t)p_surface < mesh->surface_count - 1) {
@@ -3053,7 +3053,12 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	multimesh->data_version++;
 	if (p_transform_format == RSE::MULTIMESH_TRANSFORM_3D || multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
-		RendererUtilities::bump_shadow_mutation_epoch();
+		if (multimesh->shadow_static_cached) {
+			multimesh->shadow_static_cached = false;
+			RendererUtilities::bump_static_shadow_mutation_epoch();
+		} else {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 
 	if (multimesh->buffer.is_valid()) {
@@ -3291,7 +3296,12 @@ void MeshStorage::_multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
 		return;
 	}
 	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		if (multimesh->shadow_static_cached) {
+			multimesh->shadow_static_cached = false;
+			RendererUtilities::bump_static_shadow_mutation_epoch();
+		} else {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 	multimesh->data_version++;
 	if (Mesh *old_mesh = mesh_owner.get_or_null(multimesh->mesh)) {
@@ -3554,7 +3564,12 @@ void MeshStorage::_multimesh_instance_set_transform(RID p_multimesh, int p_index
 	ERR_FAIL_COND(!_multimesh_make_local(multimesh));
 	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
-		RendererUtilities::bump_shadow_mutation_epoch();
+		if (multimesh->shadow_static_cached) {
+			multimesh->shadow_static_cached = false;
+			RendererUtilities::bump_static_shadow_mutation_epoch();
+		} else {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 	multimesh->data_version++;
 
@@ -3639,7 +3654,12 @@ void MeshStorage::_multimesh_instance_set_color(RID p_multimesh, int p_index, co
 	_multimesh_mark_dirty(multimesh, p_index, false);
 	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
-		RendererUtilities::bump_shadow_mutation_epoch();
+		if (multimesh->shadow_static_cached) {
+			multimesh->shadow_static_cached = false;
+			RendererUtilities::bump_static_shadow_mutation_epoch();
+		} else {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 }
 
@@ -3666,7 +3686,12 @@ void MeshStorage::_multimesh_instance_set_custom_data(RID p_multimesh, int p_ind
 
 	_multimesh_mark_dirty(multimesh, p_index, false);
 	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		if (multimesh->shadow_static_cached) {
+			multimesh->shadow_static_cached = false;
+			RendererUtilities::bump_static_shadow_mutation_epoch();
+		} else {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 }
 
@@ -3797,7 +3822,12 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	multimesh->data_version++;
 	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
-		RendererUtilities::bump_shadow_mutation_epoch();
+		if (multimesh->shadow_static_cached) {
+			multimesh->shadow_static_cached = false;
+			RendererUtilities::bump_static_shadow_mutation_epoch();
+		} else {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 
 	bool used_motion_vectors = multimesh->motion_vectors_enabled;
@@ -3933,7 +3963,12 @@ void MeshStorage::_multimesh_set_visible_instances(RID p_multimesh, int p_visibl
 	}
 
 	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		if (multimesh->shadow_static_cached) {
+			multimesh->shadow_static_cached = false;
+			RendererUtilities::bump_static_shadow_mutation_epoch();
+		} else {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 	multimesh->visible_instances = p_visible;
 
@@ -3969,7 +4004,12 @@ void MeshStorage::_multimesh_set_custom_aabb(RID p_multimesh, const AABB &p_aabb
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL(multimesh);
 	if (multimesh->custom_aabb != p_aabb) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		if (multimesh->shadow_static_cached) {
+			multimesh->shadow_static_cached = false;
+			RendererUtilities::bump_static_shadow_mutation_epoch();
+		} else {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 	multimesh->data_version++;
 	multimesh->custom_aabb = p_aabb;

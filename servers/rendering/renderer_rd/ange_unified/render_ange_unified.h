@@ -728,6 +728,8 @@ private:
 	ObjectID cached_flora_shadow_obj;
 	StringName cached_flora_shadow_method;
 	int cached_flora_shadow_argc = -1;
+	RID dir_overlay_dirty_atlas;
+	Rect2i dir_overlay_dirty_rect[RendererRD::LightStorage::MAX_DIRECTIONAL_STATIC_CASCADES];
 
 	void _build_base_render_pass_uset_key(RenderPassUsetKey &r_key, RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture = false);
 	RID _resolve_cached_render_pass_uset(const RenderPassUsetKey &p_key, uint32_t p_bucket, const RendererRD::MaterialStorage::Samplers &p_samplers);
@@ -1286,6 +1288,15 @@ protected:
 		uint32_t trail_steps = 1;
 
 		uint64_t shadow_revision = 0;
+		mutable uint64_t dir_shadow_hash_cache = 0;
+		mutable uint64_t dir_shadow_hash_rev = UINT64_MAX;
+		mutable uint64_t dir_shadow_hash_epochs = 0;
+		mutable uint64_t dir_shadow_hash_meta = 0;
+		mutable Vector3 dir_shadow_hash_lod_origin;
+		mutable float dir_shadow_hash_lod_mult = -1.0f;
+		mutable float dir_shadow_hash_lod_thresh = -1.0f;
+		mutable uint8_t dir_shadow_hash_flags = 0; // bit 0: valid, bit 1: static_eligible, bit 2: has_lod, bit 3: has_param_ver, bit 4: uses_vertex_shadow
+		mutable uint8_t dir_static_cascade_mask = 0; // bit i: rendered into directional_shadow.static_depth cascade i
 		uint64_t prev_transform_change_frame = UINT_MAX;
 		bool prev_transform_dirty = false;
 		Transform3D prev_transform;
@@ -1320,6 +1331,13 @@ protected:
 		virtual void _mark_dirty() override;
 		virtual bool may_contribute_to_rsm() const override;
 		virtual bool may_contribute_to_voxel() const override;
+		virtual bool on_static_shadow_invalidated() override {
+			if (dir_static_cascade_mask != 0) {
+				dir_static_cascade_mask = 0;
+				return true;
+			}
+			return false;
+		}
 
 		virtual void set_transform(const Transform3D &p_transform, const AABB &p_aabb, const AABB &p_transformed_aabb) override;
 		virtual void set_use_lightmap(RID p_lightmap_instance, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice_index) override;
