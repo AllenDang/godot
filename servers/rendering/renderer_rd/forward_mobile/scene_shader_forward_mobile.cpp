@@ -923,7 +923,7 @@ Error SceneShaderForwardMobile::ShaderData::get_native_shader_if_ready(ShaderVer
 	}
 	Error err = ERR_UNAVAILABLE;
 	SceneShaderForwardMobile *s = nullptr;
-	uint32_t shader_index = 0;
+	int variant_idx = -1;
 	{
 		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
 		s = SceneShaderForwardMobile::singleton;
@@ -931,14 +931,25 @@ Error SceneShaderForwardMobile::ShaderData::get_native_shader_if_ready(ShaderVer
 			return ERR_UNAVAILABLE;
 		}
 		const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
-		shader_index = p_shader_version + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
+		const uint32_t shader_index = p_shader_version + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
 		if (p_instance192) {
-			shader_index += INSTANCE192_VARIANT_OFFSET;
+			if (int64_t(shader_index) >= s->instance192_shader_variants.size()) {
+				return ERR_UNAVAILABLE;
+			}
+			variant_idx = s->instance192_shader_variants[shader_index];
 		} else if (p_indexed144) {
-			shader_index += INDEXED144_VARIANT_OFFSET;
+			if (int64_t(shader_index) >= s->indexed144_shader_variants.size()) {
+				return ERR_UNAVAILABLE;
+			}
+			variant_idx = s->indexed144_shader_variants[shader_index];
+		} else {
+			variant_idx = int(shader_index);
+		}
+		if (variant_idx < 0) {
+			return ERR_UNAVAILABLE;
 		}
 	}
-	err = s->shader.version_get_native_shader_if_ready(version, shader_index, r_shader, r_input_mask);
+	err = s->shader.version_get_native_shader_if_ready(version, variant_idx, r_shader, r_input_mask);
 	if (err == OK && r_shader.is_valid()) {
 		if (RD *rd = RD::get_singleton()) {
 			(void)rd->shader_prewarm_rid_async(r_shader);
@@ -1003,6 +1014,25 @@ RID SceneShaderForwardMobile::ShaderData::warm_native_recipe_shader_variant() co
 	return RID();
 }
 
+bool SceneShaderForwardMobile::is_external_shader_version_supported(ShaderVersion p_version) {
+	switch (p_version) {
+		case SHADER_VERSION_COLOR_PASS:
+		case SHADER_VERSION_LIGHTMAP_COLOR_PASS:
+		case SHADER_VERSION_COLOR_FOG_MASK:
+		case SHADER_VERSION_LIGHTMAP_FOG_MASK:
+		case SHADER_VERSION_SHADOW_PASS:
+		case SHADER_VERSION_SHADOW_PASS_DP:
+		case SHADER_VERSION_MOTION_VECTORS:
+		case SHADER_VERSION_REACTIVE:
+		case SHADER_VERSION_REACTIVE_LIGHTMAP:
+		case SHADER_VERSION_SEPARATE_TRANSLUCENCY:
+		case SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP:
+			return true;
+		default:
+			return false;
+	}
+}
+
 void SceneShaderForwardMobile::ShaderData::kick_shader_variant(ShaderVersion p_shader_version, bool p_ubershader, bool p_indexed144, bool p_instance192) const {
 	ERR_FAIL_COND(p_shader_version < 0 || p_shader_version >= SHADER_VERSION_MAX);
 	ERR_FAIL_COND(p_indexed144 && p_instance192);
@@ -1048,15 +1078,19 @@ RID SceneShaderForwardMobile::ShaderData::get_shader_variant(ShaderVersion p_sha
 			const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
 			uint32_t shader_index = p_shader_version + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
 			if (p_instance192) {
-				ERR_FAIL_COND_V(int64_t(shader_index) >= s->instance192_shader_groups.size(), RID());
+				ERR_FAIL_COND_V(int64_t(shader_index) >= s->instance192_shader_variants.size(), RID());
+				const int idx = s->instance192_shader_variants[shader_index];
 				group_to_enable = s->instance192_shader_groups[shader_index];
-				variant_to_get = INSTANCE192_VARIANT_OFFSET + shader_index;
+				ERR_FAIL_COND_V(idx < 0 || group_to_enable < 0, RID());
+				variant_to_get = uint32_t(idx);
+			} else if (p_indexed144) {
+				ERR_FAIL_COND_V(int64_t(shader_index) >= s->indexed144_shader_variants.size(), RID());
+				const int idx = s->indexed144_shader_variants[shader_index];
+				group_to_enable = s->indexed144_shader_groups[shader_index];
+				ERR_FAIL_COND_V(idx < 0 || group_to_enable < 0, RID());
+				variant_to_get = uint32_t(idx);
 			} else {
-				if (p_indexed144) {
-					ERR_FAIL_COND_V(int64_t(shader_index) >= s->indexed144_shader_groups.size(), RID());
-					group_to_enable = s->indexed144_shader_groups[shader_index];
-					shader_index += INDEXED144_VARIANT_OFFSET;
-				} else if (int64_t(shader_index) < s->ordinary_shader_groups.size()) {
+				if (int64_t(shader_index) < s->ordinary_shader_groups.size()) {
 					group_to_enable = s->ordinary_shader_groups[shader_index];
 				}
 				variant_to_get = shader_index;
@@ -1261,22 +1295,60 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 		immutable_shadow_sampler.uniform_type = RenderingDeviceCommons::UNIFORM_TYPE_SAMPLER;
 		immutable_samplers.push_back(immutable_shadow_sampler);
 		const uint32_t ordinary_variant_count = shader_versions.size();
-		DEV_ASSERT(ordinary_variant_count == INDEXED144_VARIANT_OFFSET);
+		DEV_ASSERT(ordinary_variant_count == uint32_t(SHADER_VERSION_MAX) * 4u);
+		indexed144_shader_variants.resize(ordinary_variant_count);
+		indexed144_shader_groups.resize(ordinary_variant_count);
+		instance192_shader_variants.resize(ordinary_variant_count);
+		instance192_shader_groups.resize(ordinary_variant_count);
 		for (uint32_t i = 0; i < ordinary_variant_count; ++i) {
-			const ShaderRD::VariantDefine ordinary = shader_versions[i];
-			const int indexed_group = next_lazy_group++;
-			indexed144_shader_groups.push_back(indexed_group);
-			shader_versions.push_back(ShaderRD::VariantDefine(indexed_group, String::utf8(ordinary.text.get_data()) + "\n#define USE_INDEXED144_VERTEX_INPUT\n", false));
+			indexed144_shader_variants.write[i] = -1;
+			indexed144_shader_groups.write[i] = -1;
+			instance192_shader_variants.write[i] = -1;
+			instance192_shader_groups.write[i] = -1;
+		}
+		// Compact lazy variant groups ONLY for external-particle-relevant versions,
+		// skipping impossible MULTIVIEW x INDEXED144/INSTANCE192 and DEPTH_PASS_WITH_MATERIAL entries.
+		static const ShaderVersion kExternalVersions[] = {
+			SHADER_VERSION_COLOR_PASS,
+			SHADER_VERSION_LIGHTMAP_COLOR_PASS,
+			SHADER_VERSION_COLOR_FOG_MASK,
+			SHADER_VERSION_LIGHTMAP_FOG_MASK,
+			SHADER_VERSION_SHADOW_PASS,
+			SHADER_VERSION_SHADOW_PASS_DP,
+			SHADER_VERSION_MOTION_VECTORS,
+			SHADER_VERSION_REACTIVE,
+			SHADER_VERSION_REACTIVE_LIGHTMAP,
+			SHADER_VERSION_SEPARATE_TRANSLUCENCY,
+			SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP,
+		};
+		for (uint32_t fp16 = 0; fp16 < 2; ++fp16) {
+			for (uint32_t ubershader = 0; ubershader < 2; ++ubershader) {
+				const uint32_t base_offset = fp16 * SHADER_VERSION_MAX * 2 + ubershader * SHADER_VERSION_MAX;
+				for (ShaderVersion sv : kExternalVersions) {
+					const uint32_t ord_idx = base_offset + uint32_t(sv);
+					const ShaderRD::VariantDefine ordinary = shader_versions[ord_idx];
+					const int indexed_group = next_lazy_group++;
+					indexed144_shader_groups.write[ord_idx] = indexed_group;
+					indexed144_shader_variants.write[ord_idx] = shader_versions.size();
+					shader_versions.push_back(ShaderRD::VariantDefine(indexed_group, String::utf8(ordinary.text.get_data()) + "\n#define USE_INDEXED144_VERTEX_INPUT\n", false));
+				}
+			}
 		}
 
-		DEV_ASSERT(uint32_t(shader_versions.size()) == INSTANCE192_VARIANT_OFFSET);
 		// Register both non-ubershader and ubershader variants for ExternalOutput INSTANCE_192,
-		// each in its own 1-variant on-demand group (matching ordinary/indexed144 layout).
-		for (uint32_t i = 0; i < ordinary_variant_count; ++i) {
-			const ShaderRD::VariantDefine ordinary = shader_versions[i];
-			const int instance_group = next_lazy_group++;
-			instance192_shader_groups.push_back(instance_group);
-			shader_versions.push_back(ShaderRD::VariantDefine(instance_group, String::utf8(ordinary.text.get_data()) + "\n#define USE_INSTANCE192_OUTPUT\n", false));
+		// each in its own 1-variant on-demand group (matching SceneShaderAngeUnified layout).
+		for (uint32_t fp16 = 0; fp16 < 2; ++fp16) {
+			for (uint32_t ubershader = 0; ubershader < 2; ++ubershader) {
+				const uint32_t base_offset = fp16 * SHADER_VERSION_MAX * 2 + ubershader * SHADER_VERSION_MAX;
+				for (ShaderVersion sv : kExternalVersions) {
+					const uint32_t ord_idx = base_offset + uint32_t(sv);
+					const ShaderRD::VariantDefine ordinary = shader_versions[ord_idx];
+					const int instance_group = next_lazy_group++;
+					instance192_shader_groups.write[ord_idx] = instance_group;
+					instance192_shader_variants.write[ord_idx] = shader_versions.size();
+					shader_versions.push_back(ShaderRD::VariantDefine(instance_group, String::utf8(ordinary.text.get_data()) + "\n#define USE_INSTANCE192_OUTPUT\n", false));
+				}
+			}
 		}
 
 		// Native material qualification requires static set 1 (use_dynamic_buffers = false),

@@ -486,10 +486,11 @@ public:
 	SceneForwardMobileShaderRD shader;
 	static constexpr uint32_t EXTERNAL_COLOR_FLAG_UBERSHADER = 1u;
 	static constexpr uint32_t EXTERNAL_COLOR_FLAG_HALF_RES_ADD_ZERO_ALPHA = 2u;
-	static constexpr uint32_t INDEXED144_VARIANT_OFFSET = SHADER_VERSION_MAX * 4;
-	static constexpr uint32_t INSTANCE192_VARIANT_OFFSET = INDEXED144_VARIANT_OFFSET * 2;
+	static bool is_external_shader_version_supported(ShaderVersion p_version);
 	Vector<int> ordinary_shader_groups;
+	Vector<int> indexed144_shader_variants;
 	Vector<int> indexed144_shader_groups;
+	Vector<int> instance192_shader_variants;
 	Vector<int> instance192_shader_groups;
 	int native_recipe_shader_groups[2] = { -1, -1 };
 	int native_recipe_shader_variants[2] = { -1, -1 };

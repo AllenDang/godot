@@ -64,10 +64,12 @@ TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
 #include "core/os/os.h"
 #include "core/version.h"
 #include "drivers/metal/rendering_context_driver_metal.h"
+#include "drivers/metal/rendering_device_driver_metal.h"
 
 extern String metal_compute_pipeline_cache_fingerprint(const String &p_device_name, uint32_t p_api_major, uint32_t p_api_minor);
 extern bool metal_test_failed_pso_negative_cache_and_library_errors(String &r_error);
 #endif
+#include "core/extension/gdextension_production_request.h"
 
 class TestShaderCompilePolicyAccess {
 public:
@@ -716,6 +718,27 @@ TEST_CASE("[ForwardMobile] external_color_version_supported covers reactive and 
 	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_MOTION_VECTORS, true));
 	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_REACTIVE_MULTIVIEW, true));
 	CHECK_FALSE(ShaderData::external_color_version_supported(ShaderVersion::SHADER_VERSION_SEPARATE_TRANSLUCENCY_MULTIVIEW, true));
+
+	// Compacted external variant table skips impossible MULTIVIEW and DEPTH_PASS_WITH_MATERIAL entries.
+	using SceneShader = RendererSceneRenderImplementation::SceneShaderForwardMobile;
+	uint32_t supported_count = 0u;
+	for (uint32_t sv = 0; sv < uint32_t(ShaderVersion::SHADER_VERSION_MAX); ++sv) {
+		if (SceneShader::is_external_shader_version_supported(static_cast<ShaderVersion>(sv))) {
+			++supported_count;
+		}
+	}
+	CHECK_EQ(supported_count, 11u);
+	CHECK_FALSE(SceneShader::is_external_shader_version_supported(ShaderVersion::SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL));
+	CHECK_FALSE(SceneShader::is_external_shader_version_supported(ShaderVersion::SHADER_VERSION_COLOR_PASS_MULTIVIEW));
+	CHECK_FALSE(SceneShader::is_external_shader_version_supported(ShaderVersion::SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW));
+	CHECK_FALSE(SceneShader::is_external_shader_version_supported(ShaderVersion::SHADER_VERSION_SHADOW_PASS_MULTIVIEW));
+	CHECK_FALSE(SceneShader::is_external_shader_version_supported(ShaderVersion::SHADER_VERSION_MOTION_VECTORS_MULTIVIEW));
+	CHECK_FALSE(SceneShader::is_external_shader_version_supported(ShaderVersion::SHADER_VERSION_COLOR_FOG_MASK_MULTIVIEW));
+	CHECK_FALSE(SceneShader::is_external_shader_version_supported(ShaderVersion::SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW));
+	CHECK_FALSE(SceneShader::is_external_shader_version_supported(ShaderVersion::SHADER_VERSION_REACTIVE_MULTIVIEW));
+	CHECK_FALSE(SceneShader::is_external_shader_version_supported(ShaderVersion::SHADER_VERSION_REACTIVE_LIGHTMAP_MULTIVIEW));
+	CHECK_FALSE(SceneShader::is_external_shader_version_supported(ShaderVersion::SHADER_VERSION_SEPARATE_TRANSLUCENCY_MULTIVIEW));
+	CHECK_FALSE(SceneShader::is_external_shader_version_supported(ShaderVersion::SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP_MULTIVIEW));
 }
 
 TEST_CASE("[RenderingDevice][AngeUnified] Directional shadow scroll planner matches shadow_mtx UV and partitions rect") {
@@ -977,7 +1000,181 @@ TEST_CASE("[ShaderRD][ParticlesExternalGuard] Lazy MODE_VALIDATE* compile comple
 		memdelete(ctx);
 	}
 }
+
+TEST_CASE("[Wave8][MetalCache] Compute archive reopen policy, 4-layer overflow selection, and non-destructive rotation") {
+	using Mode = RenderingDeviceDriverMetal::PipelineCacheMode;
+
+	// 1. Reopen policy: RELEASE_AFTER_WARMUP permanent release MUST block even p_enable_disk == true.
+	CHECK_FALSE(RenderingDeviceDriverMetal::compute_archive_should_reopen(Mode::DISABLED, false, false, 0, 100, 60, true));
+	CHECK_FALSE(RenderingDeviceDriverMetal::compute_archive_should_reopen(Mode::RELEASE_AFTER_WARMUP, true, false, 0, 1000, 60, true));
+	CHECK_FALSE(RenderingDeviceDriverMetal::compute_archive_should_reopen(Mode::RELEASE_AFTER_WARMUP, true, false, 0, 1000, 60, false));
+
+	// Transient RAM release (pipeline_cache_release_ram()) must NOT poison future world switches:
+	// block passive probes and pre-cooldown reopens, allow explicit disk reopen after cooldown.
+	CHECK_FALSE(RenderingDeviceDriverMetal::compute_archive_should_reopen(Mode::RELEASE_AFTER_WARMUP, false, true, 10, 100, 60, false));
+	CHECK_FALSE(RenderingDeviceDriverMetal::compute_archive_should_reopen(Mode::RELEASE_AFTER_WARMUP, false, true, 10, 50, 60, true));
+	CHECK(RenderingDeviceDriverMetal::compute_archive_should_reopen(Mode::RELEASE_AFTER_WARMUP, false, true, 10, 70, 60, true));
+	CHECK(RenderingDeviceDriverMetal::compute_archive_should_reopen(Mode::PERSIST, false, true, 100, 160, 60, true));
+	CHECK_FALSE(RenderingDeviceDriverMetal::compute_archive_should_reopen(Mode::PERSIST, false, true, 100, 120, 60, true));
+	// Wrap-safe unsigned cooldown check across UINT32_MAX frame rollover.
+	CHECK_FALSE(RenderingDeviceDriverMetal::compute_archive_should_reopen(Mode::PERSIST, false, true, UINT32_MAX - 10u, 10u, 60, true));
+	CHECK(RenderingDeviceDriverMetal::compute_archive_should_reopen(Mode::PERSIST, false, true, UINT32_MAX - 10u, 60u, 60, true));
+
+	// 2. 4-layer write slot selection avoids silent layer-3 overwrite, preserves base layer 0, and never picks shipped AOT.
+	bool overflow = false;
+	const bool no_shipped[4] = { false, false, false, false };
+	const bool partial_exists[4] = { true, true, false, true };
+	const uint64_t partial_mtimes[4] = { 10, 20, 0, 30 };
+	CHECK_EQ(RenderingDeviceDriverMetal::select_archive_write_layer_index(partial_exists, partial_mtimes, no_shipped, 4, overflow), 2u);
+	CHECK_FALSE(overflow);
+
+	const bool full_exists[4] = { true, true, true, true };
+	const uint64_t full_mtimes[4] = { 1, 500, 100, 900 };
+	CHECK_EQ(RenderingDeviceDriverMetal::select_archive_write_layer_index(full_exists, full_mtimes, no_shipped, 4, overflow), 2u);
+	CHECK(overflow);
+
+	const bool some_shipped[4] = { true, true, false, false };
+	CHECK_EQ(RenderingDeviceDriverMetal::select_archive_write_layer_index(full_exists, full_mtimes, some_shipped, 4, overflow), 2u);
+	CHECK(overflow);
+
+	const bool oldest_shipped[4] = { true, true, true, false };
+	CHECK_EQ(RenderingDeviceDriverMetal::select_archive_write_layer_index(full_exists, full_mtimes, oldest_shipped, 4, overflow), 3u);
+	CHECK(overflow);
+
+	const bool all_shipped[4] = { true, true, true, true };
+	CHECK_EQ(RenderingDeviceDriverMetal::select_archive_write_layer_index(full_exists, full_mtimes, all_shipped, 4, overflow), 4u);
+	CHECK(overflow);
+
+	// 3. Non-destructive rotation preserves valid PSOs in .gen1 and keeps .gen1 when primary is oversized.
+	const String root = TestUtils::get_temp_path("wave8_metal_cache_rotation_test");
+	DirAccess::make_dir_recursive_absolute(root);
+	const String cache_path = root.path_join("compute_pipelines.test.cache");
+	const String gen1_path = cache_path + ".gen1";
+	if (FileAccess::exists(cache_path)) {
+		DirAccess::remove_absolute(cache_path);
+	}
+	if (FileAccess::exists(gen1_path)) {
+		DirAccess::remove_absolute(gen1_path);
+	}
+
+	PackedByteArray valid_data;
+	valid_data.resize(128);
+	memset(valid_data.ptrw(), 0x5A, 128);
+	{
+		Ref<FileAccess> f = FileAccess::open(cache_path, FileAccess::WRITE);
+		REQUIRE(f.is_valid());
+		f->store_buffer(valid_data);
+	}
+	CHECK(RenderingDeviceDriverMetal::rotate_cache_generation_file_non_destructive(cache_path, 4096));
+	CHECK_FALSE(FileAccess::exists(cache_path));
+	REQUIRE(FileAccess::exists(gen1_path));
+	CHECK_EQ(FileAccess::get_size(gen1_path), 128);
+
+	// Now write an oversized primary file: rotation must drop the oversized primary while keeping valid .gen1!
+	PackedByteArray huge_data;
+	huge_data.resize(8192);
+	memset(huge_data.ptrw(), 0xEE, 8192);
+	{
+		Ref<FileAccess> f = FileAccess::open(cache_path, FileAccess::WRITE);
+		REQUIRE(f.is_valid());
+		f->store_buffer(huge_data);
+	}
+	CHECK(RenderingDeviceDriverMetal::rotate_cache_generation_file_non_destructive(cache_path, 4096));
+	CHECK_FALSE(FileAccess::exists(cache_path));
+	REQUIRE(FileAccess::exists(gen1_path));
+	CHECK_EQ(FileAccess::get_size(gen1_path), 128);
+
+	// Empty 0-byte primary file must also be treated as invalid and preserve valid .gen1.
+	{
+		Ref<FileAccess> f = FileAccess::open(cache_path, FileAccess::WRITE);
+		REQUIRE(f.is_valid());
+	}
+	CHECK(RenderingDeviceDriverMetal::rotate_cache_generation_file_non_destructive(cache_path, 4096));
+	CHECK_FALSE(FileAccess::exists(cache_path));
+	REQUIRE(FileAccess::exists(gen1_path));
+	CHECK_EQ(FileAccess::get_size(gen1_path), 128);
+
+	DirAccess::remove_absolute(gen1_path);
+	DirAccess::remove_absolute(root);
+}
 #endif
+
+TEST_CASE("[Wave8][WaveDAG] Subrange PersistentSetKey distinction, normalization, and barrier elision") {
+	using GDExtensionDeviceExit::normalize_persistent_set_range;
+	using GDExtensionDeviceExit::PersistentSetKey;
+	using GDExtensionDeviceExit::PersistentSetKeyHasher;
+	using GDExtensionDeviceExit::wave_ranges_overlap;
+
+	uint64_t off = 99;
+	uint64_t sz = 99;
+	CHECK(normalize_persistent_set_range(0, 0, 4096, off, sz));
+	CHECK_EQ(off, 0u);
+	CHECK_EQ(sz, 0u);
+	CHECK(normalize_persistent_set_range(0, 4096, 4096, off, sz));
+	CHECK_EQ(off, 0u);
+	CHECK_EQ(sz, 0u);
+	CHECK(normalize_persistent_set_range(0, UINT64_MAX, 4096, off, sz));
+	CHECK_EQ(off, 0u);
+	CHECK_EQ(sz, 0u);
+	CHECK(normalize_persistent_set_range(256, 512, 4096, off, sz));
+	CHECK_EQ(off, 256u);
+	CHECK_EQ(sz, 512u);
+
+	// Reject invalid non-zero offset with unknown/WHOLE_SIZE and overflow ranges.
+	CHECK_FALSE(normalize_persistent_set_range(256, 0, 4096, off, sz));
+	CHECK_FALSE(normalize_persistent_set_range(256, UINT64_MAX, 4096, off, sz));
+	CHECK_FALSE(normalize_persistent_set_range(4096, 4, 4096, off, sz));
+	CHECK_FALSE(normalize_persistent_set_range(UINT64_MAX, 4, 4096, off, sz));
+	CHECK_FALSE(normalize_persistent_set_range(UINT64_MAX - 1ull, 8, 0, off, sz));
+
+	// Distinct subranges on the same buffer MUST NOT collide in PersistentSetKey.
+	PersistentSetKey k_a;
+	k_a.shader_rid = 10;
+	k_a.shader_serial = 20;
+	k_a.shader_set = 0;
+	auto *ba = k_a.prepare_bindings(1);
+	ba[0] = { 0, 100, 200, 0, 256 };
+
+	PersistentSetKey k_b;
+	k_b.shader_rid = 10;
+	k_b.shader_serial = 20;
+	k_b.shader_set = 0;
+	auto *bb = k_b.prepare_bindings(1);
+	bb[0] = { 0, 100, 200, 256, 256 };
+
+	PersistentSetKey k_full;
+	k_full.shader_rid = 10;
+	k_full.shader_serial = 20;
+	k_full.shader_set = 0;
+	auto *bf = k_full.prepare_bindings(1);
+	bf[0] = { 0, 100, 200, 0, 0 };
+
+	CHECK_FALSE(k_a == k_b);
+	CHECK_FALSE(k_a == k_full);
+	CHECK_NE(PersistentSetKeyHasher::hash(k_a), PersistentSetKeyHasher::hash(k_b));
+	CHECK_NE(PersistentSetKeyHasher::hash(k_a), PersistentSetKeyHasher::hash(k_full));
+
+	// Overlap & VK_WHOLE_SIZE conservative fallback checks.
+	CHECK_FALSE(wave_ranges_overlap(0, 256, 256, 256));
+	CHECK(wave_ranges_overlap(0, 256, 255, 256));
+	CHECK(wave_ranges_overlap(0, 0, 256, 256));
+	CHECK(wave_ranges_overlap(0, UINT64_MAX, 256, 256));
+	CHECK(wave_ranges_overlap(256, 256, 512, UINT64_MAX));
+	CHECK(wave_ranges_overlap(UINT64_MAX - 1ull, 8, 0, 16));
+
+	// 24 disjoint subrange dispatches on a shared slab buffer collapse to level 0 (0 false barriers).
+	uint32_t max_disjoint_level = 0;
+	for (uint32_t i = 0; i < 24; ++i) {
+		uint32_t lvl = 0;
+		for (uint32_t j = 0; j < i; ++j) {
+			if (wave_ranges_overlap(uint64_t(i) * 256u, 256u, uint64_t(j) * 256u, 256u)) {
+				lvl = MAX(lvl, 1u);
+			}
+		}
+		max_disjoint_level = MAX(max_disjoint_level, lvl);
+	}
+	CHECK_EQ(max_disjoint_level, 0u);
+}
 
 } // namespace TestShaderRDAndCacheHardening
 

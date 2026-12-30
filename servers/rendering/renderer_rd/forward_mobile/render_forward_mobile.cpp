@@ -4540,6 +4540,11 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 		bool shader_ready = true;
 		if (indexed144 || (instance192 && selected.shader->instance192_shader_supported())) {
 			const auto version = selected.base_key.version;
+			if (!SceneShaderForwardMobile::is_external_shader_version_supported(version)) {
+				shader_ready = false;
+				prepared_external_pre_draw_items.push_back({ i, selected, request, shader_ready });
+				continue;
+			}
 			RID native_shader;
 			uint64_t input_mask = 0;
 			Error ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
@@ -5204,12 +5209,20 @@ void RenderForwardMobile::_geometry_instance_add_surface_with_material(GeometryI
 
 	if (p_material->shader_data->uses_screen_texture) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE;
-		global_surface_data.screen_texture_used = true;
+		// Do not permanently latch global screen/depth flags from external particle surfaces:
+		// dormant/zero-live or non-soft-depth external emitters would otherwise force
+		// use_separate_post_pass permanently. Live external reads are queried per frame in
+		// _fill_render_list() via particles_external_query_owner_framebuffer_reads().
+		if (!p_external) {
+			global_surface_data.screen_texture_used = true;
+		}
 	}
 
 	if (p_material->shader_data->uses_depth_texture) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE;
-		global_surface_data.depth_texture_used = true;
+		if (!p_external) {
+			global_surface_data.depth_texture_used = true;
+		}
 	}
 
 	if (p_material->shader_data->uses_normal_texture) {

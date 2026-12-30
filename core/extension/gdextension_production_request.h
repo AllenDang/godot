@@ -1489,12 +1489,46 @@ class ProductionRequest {
 	RID scene_target_viewport;
 	// No numeric field or DTO populates original scope/window/K03 authority.
 };
+// Normalize a binding byte range against its backing buffer size.
+// Returns false if the range overflows or has an invalid non-zero offset with unknown/whole size.
+// Full-buffer and unknown-size (0 / UINT64_MAX) ranges normalize to (0, 0) conservatively.
+static _FORCE_INLINE_ bool normalize_persistent_set_range(uint64_t p_offset, uint64_t p_bytes, uint64_t p_buffer_size, uint64_t &r_offset, uint64_t &r_size) {
+	if (p_offset == 0ull && (p_bytes == 0ull || p_bytes == UINT64_MAX || (p_buffer_size > 0ull && p_bytes == p_buffer_size))) {
+		r_offset = 0ull;
+		r_size = 0ull;
+		return true;
+	}
+	if (p_bytes == 0ull || p_bytes == UINT64_MAX) {
+		return false;
+	}
+	if (p_bytes > UINT64_MAX - p_offset) {
+		return false;
+	}
+	if (p_buffer_size > 0ull && (p_offset > p_buffer_size || p_bytes > p_buffer_size - p_offset)) {
+		return false;
+	}
+	r_offset = p_offset;
+	r_size = p_bytes;
+	return true;
+}
+
+static _FORCE_INLINE_ bool wave_ranges_overlap(uint64_t p_off_a, uint64_t p_size_a, uint64_t p_off_b, uint64_t p_size_b) {
+	if (p_size_a == 0ull || p_size_b == 0ull || p_size_a == UINT64_MAX || p_size_b == UINT64_MAX ||
+			p_size_a > UINT64_MAX - p_off_a || p_size_b > UINT64_MAX - p_off_b) {
+		return true;
+	}
+	return p_off_a < (p_off_b + p_size_b) && p_off_b < (p_off_a + p_size_a);
+}
+
 struct PersistentSetBindingKey {
 	uint32_t binding = 0;
 	uint64_t rid = 0;
 	uint64_t backing_serial = 0;
+	uint64_t offset = 0;
+	uint64_t size = 0; // 0 == whole buffer (conservative).
 	bool operator==(const PersistentSetBindingKey &p_other) const {
-		return binding == p_other.binding && rid == p_other.rid && backing_serial == p_other.backing_serial;
+		return binding == p_other.binding && rid == p_other.rid && backing_serial == p_other.backing_serial &&
+				offset == p_other.offset && size == p_other.size;
 	}
 };
 
@@ -1511,8 +1545,11 @@ struct PersistentSetKey {
 	static _FORCE_INLINE_ uint64_t hash_begin(uint64_t p_shader_rid, uint64_t p_shader_serial, uint32_t p_shader_set, uint32_t p_binding_count) {
 		return p_shader_rid ^ (p_shader_serial * 0x9e3779b97f4a7c15ull) ^ (uint64_t(p_shader_set) << 32) ^ uint64_t(p_binding_count);
 	}
-	static _FORCE_INLINE_ uint64_t hash_mix_binding(uint64_t p_h, uint32_t p_binding, uint64_t p_rid, uint64_t p_backing_serial) {
-		const uint64_t k = p_rid ^ (p_backing_serial * 0xbf58476d1ce4e5b9ull) ^ (uint64_t(p_binding) * 0x94d049bb133111ebull);
+	static _FORCE_INLINE_ uint64_t hash_mix_binding(uint64_t p_h, uint32_t p_binding, uint64_t p_rid, uint64_t p_backing_serial, uint64_t p_offset = 0ull, uint64_t p_size = 0ull) {
+		uint64_t k = p_rid ^ (p_backing_serial * 0xbf58476d1ce4e5b9ull) ^ (uint64_t(p_binding) * 0x94d049bb133111ebull);
+		if (unlikely(p_offset != 0ull || p_size != 0ull)) {
+			k ^= (p_offset * 0xd6e8feb86659fd93ull) ^ (p_size * 0xa0761d6478bd642full);
+		}
 		return p_h ^ (k + 0x9e3779b97f4a7c15ull + (p_h << 6) + (p_h >> 2));
 	}
 	static _FORCE_INLINE_ uint64_t hash_finish(uint64_t p_h) {
@@ -1529,7 +1566,7 @@ struct PersistentSetKey {
 		const uint32_t n = binding_count;
 		const PersistentSetBindingKey *b = data();
 		for (uint32_t i = 0; i < n; ++i) {
-			h = hash_mix_binding(h, b[i].binding, b[i].rid, b[i].backing_serial);
+			h = hash_mix_binding(h, b[i].binding, b[i].rid, b[i].backing_serial, b[i].offset, b[i].size);
 		}
 		cached_hash64 = hash_finish(h);
 		return cached_hash64;
