@@ -163,7 +163,7 @@ bool RenderingDeviceGraph::contains_record(const RecordHandle &p_handle) const {
 	const uint64_t location = (uint64_t(p_handle.index) << 32) | p_handle.offset;
 	if ((p_handle.kind != 2 && p_handle.kind != 3) ||
 			(p_handle.kind == 2 && !_has_compute_record_offset(location)) ||
-			(p_handle.kind == 3 && !draw_record_offsets.has(location))) {
+			(p_handle.kind == 3 && !_has_draw_record_offset(location))) {
 		return false;
 	}
 	const uint8_t *data = nullptr;
@@ -524,6 +524,23 @@ bool RenderingDeviceGraph::_has_compute_record_offset(uint64_t p_location) const
 	}
 	const uint64_t *ptr = compute_record_offsets.ptr();
 	if (likely(compute_record_offsets_sorted)) {
+		return std::binary_search(ptr, ptr + n, p_location);
+	}
+	for (uint32_t i = 0; i < n; ++i) {
+		if (ptr[i] == p_location) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool RenderingDeviceGraph::_has_draw_record_offset(uint64_t p_location) const {
+	const uint32_t n = draw_record_offsets.size();
+	if (n == 0) {
+		return false;
+	}
+	const uint64_t *ptr = draw_record_offsets.ptr();
+	if (likely(draw_record_offsets_sorted)) {
 		return std::binary_search(ptr, ptr + n, p_location);
 	}
 	for (uint32_t i = 0; i < n; ++i) {
@@ -3027,6 +3044,7 @@ void RenderingDeviceGraph::begin(bool p_primary_command_buffer_begun) {
 	compute_record_offsets.clear();
 	compute_record_offsets_sorted = true;
 	draw_record_offsets.clear();
+	draw_record_offsets_sorted = true;
 	compute_list_command_indices.clear();
 	draw_list_command_indices.clear();
 	command_buffer_begun.clear();
@@ -3878,7 +3896,7 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_begin(RDD
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_bind_index_buffer(RDD::BufferID p_buffer, RDD::IndexBufferFormat p_format, uint32_t p_offset) {
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 	DrawListBindIndexBufferInstruction *instruction = reinterpret_cast<DrawListBindIndexBufferInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListBindIndexBufferInstruction)));
 	instruction->type = DrawListInstruction::TYPE_BIND_INDEX_BUFFER;
 	instruction->buffer = p_buffer;
@@ -3893,7 +3911,7 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_bind_inde
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_bind_pipeline(RDD::PipelineID p_pipeline, BitField<RDD::PipelineStageBits> p_pipeline_stage_bits) {
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 	DrawListBindPipelineInstruction *instruction = reinterpret_cast<DrawListBindPipelineInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListBindPipelineInstruction)));
 	instruction->type = DrawListInstruction::TYPE_BIND_PIPELINE;
 	instruction->pipeline = p_pipeline;
@@ -3908,7 +3926,7 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_bind_unif
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_bind_uniform_sets(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_sets, uint32_t p_first_index, uint32_t p_set_count, bool p_has_dynamic_buffers) {
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 	DEV_ASSERT(p_uniform_sets.size() >= p_set_count);
 
 	uint32_t instruction_size = sizeof(DrawListBindUniformSetsInstruction) + sizeof(RDD::UniformSetID) * p_set_count;
@@ -3928,7 +3946,7 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_bind_unif
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_bind_vertex_buffers(Span<RDD::BufferID> p_vertex_buffers, Span<uint64_t> p_vertex_buffer_offsets, bool p_has_dynamic_buffers) {
 	DEV_ASSERT(p_vertex_buffers.size() == p_vertex_buffer_offsets.size());
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 
 	uint32_t instruction_size = sizeof(DrawListBindVertexBuffersInstruction) + sizeof(RDD::BufferID) * p_vertex_buffers.size() + sizeof(uint64_t) * p_vertex_buffer_offsets.size();
 	DrawListBindVertexBuffersInstruction *instruction = reinterpret_cast<DrawListBindVertexBuffersInstruction *>(_allocate_draw_list_instruction(instruction_size));
@@ -3969,7 +3987,7 @@ void RenderingDeviceGraph::add_draw_list_clear_attachments(VectorView<RDD::Attac
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_draw(uint32_t p_vertex_count, uint32_t p_instance_count) {
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 	DrawListDrawInstruction *instruction = reinterpret_cast<DrawListDrawInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListDrawInstruction)));
 	instruction->type = DrawListInstruction::TYPE_DRAW;
 	instruction->vertex_count = p_vertex_count;
@@ -3979,7 +3997,7 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_draw(uint
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_draw_indexed(uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index) {
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 	DrawListDrawIndexedInstruction *instruction = reinterpret_cast<DrawListDrawIndexedInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListDrawIndexedInstruction)));
 	instruction->type = DrawListInstruction::TYPE_DRAW_INDEXED;
 	instruction->index_count = p_index_count;
@@ -3990,7 +4008,7 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_draw_inde
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_draw_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 	DrawListDrawIndirectInstruction *instruction = reinterpret_cast<DrawListDrawIndirectInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListDrawIndirectInstruction)));
 	instruction->type = DrawListInstruction::TYPE_DRAW_INDIRECT;
 	instruction->buffer = p_buffer;
@@ -4003,7 +4021,7 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_draw_indi
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_draw_indexed_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 	DrawListDrawIndexedIndirectInstruction *instruction = reinterpret_cast<DrawListDrawIndexedIndirectInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListDrawIndexedIndirectInstruction)));
 	instruction->type = DrawListInstruction::TYPE_DRAW_INDEXED_INDIRECT;
 	instruction->buffer = p_buffer;
@@ -4047,7 +4065,7 @@ void RenderingDeviceGraph::add_draw_list_set_line_width(float p_width) {
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_set_push_constant(RDD::ShaderID p_shader, const void *p_data, uint32_t p_data_size) {
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 	uint32_t instruction_size = sizeof(DrawListSetPushConstantInstruction) + p_data_size;
 	DrawListSetPushConstantInstruction *instruction = reinterpret_cast<DrawListSetPushConstantInstruction *>(_allocate_draw_list_instruction(instruction_size));
 	instruction->type = DrawListInstruction::TYPE_SET_PUSH_CONSTANT;
@@ -4059,7 +4077,7 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_set_push_
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_set_scissor(Rect2i p_rect) {
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 	DrawListSetScissorInstruction *instruction = reinterpret_cast<DrawListSetScissorInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListSetScissorInstruction)));
 	instruction->type = DrawListInstruction::TYPE_SET_SCISSOR;
 	instruction->rect = p_rect;
@@ -4068,7 +4086,7 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_set_sciss
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_set_viewport(Rect2i p_rect) {
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 	DrawListSetViewportInstruction *instruction = reinterpret_cast<DrawListSetViewportInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListSetViewportInstruction)));
 	instruction->type = DrawListInstruction::TYPE_SET_VIEWPORT;
 	instruction->rect = p_rect;
@@ -4077,7 +4095,7 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_set_viewp
 
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_draw_list_uniform_set_prepare_for_use(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index) {
 	const uint32_t instruction_offset = GRAPH_ALIGN(draw_instruction_list.data.size());
-	draw_record_offsets.insert((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
+	_insert_draw_record_offset((uint64_t(draw_instruction_list.index) << 32) | instruction_offset);
 	DrawListUniformSetPrepareForUseInstruction *instruction = reinterpret_cast<DrawListUniformSetPrepareForUseInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListUniformSetPrepareForUseInstruction)));
 	instruction->type = DrawListInstruction::TYPE_UNIFORM_SET_PREPARE_FOR_USE;
 	instruction->shader = p_shader;

@@ -1095,7 +1095,8 @@ private:
 	// Exact append boundaries, not opcode-shaped words inside instruction payloads.
 	LocalVector<uint64_t> compute_record_offsets;
 	bool compute_record_offsets_sorted = true;
-	HashSet<uint64_t> draw_record_offsets;
+	LocalVector<uint64_t> draw_record_offsets;
+	bool draw_record_offsets_sorted = true;
 	_FORCE_INLINE_ void _insert_compute_record_offset(uint64_t p_location) {
 		if (unlikely(!compute_record_offsets.is_empty() && compute_record_offsets[compute_record_offsets.size() - 1] >= p_location)) {
 			compute_record_offsets_sorted = false;
@@ -1103,6 +1104,13 @@ private:
 		compute_record_offsets.push_back(p_location);
 	}
 	bool _has_compute_record_offset(uint64_t p_location) const;
+	_FORCE_INLINE_ void _insert_draw_record_offset(uint64_t p_location) {
+		if (unlikely(!draw_record_offsets.is_empty() && draw_record_offsets[draw_record_offsets.size() - 1] >= p_location)) {
+			draw_record_offsets_sorted = false;
+		}
+		draw_record_offsets.push_back(p_location);
+	}
+	bool _has_draw_record_offset(uint64_t p_location) const;
 	// O(1) maps from closed list_index -> command_index (UINT32_MAX if not closed, BUG-196A).
 	LocalVector<uint32_t> compute_list_command_indices;
 	LocalVector<uint32_t> draw_list_command_indices;
