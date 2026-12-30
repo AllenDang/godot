@@ -32,6 +32,96 @@
 
 #include "core/templates/local_vector.h"
 
+#include <atomic>
+
+namespace {
+// Packed state: bits [31:0] = defer depth, bit [32] = purge pending.
+// Keeping both in one atomic word eliminates lost-purge races between
+// record_if_active() and defer_exit() decrementing depth to 0.
+constexpr uint64_t kScudoDepthMask = 0xFFFFFFFFull;
+constexpr uint64_t kScudoPendingBit = 1ull << 32;
+std::atomic<uint64_t> g_scudo_purge_state{ 0ull };
+std::atomic<RenderingDeviceDriver::ScudoPurgeFn> g_scudo_purge_cb{ nullptr };
+} // namespace
+
+void RenderingDeviceDriver::scudo_purge_register_callback(ScudoPurgeFn p_fn) {
+	if (p_fn == nullptr) {
+		return;
+	}
+	ScudoPurgeFn expected = nullptr;
+	g_scudo_purge_cb.compare_exchange_strong(expected, p_fn, std::memory_order_acq_rel);
+}
+
+#ifdef TESTS_ENABLED
+RenderingDeviceDriver::ScudoPurgeFn RenderingDeviceDriver::scudo_purge_swap_callback_for_test(ScudoPurgeFn p_fn) {
+	return g_scudo_purge_cb.exchange(p_fn, std::memory_order_acq_rel);
+}
+#endif
+
+void RenderingDeviceDriver::scudo_purge_defer_enter() {
+	uint64_t cur = g_scudo_purge_state.load(std::memory_order_relaxed);
+	while (true) {
+		const uint64_t depth = cur & kScudoDepthMask;
+		ERR_FAIL_COND_MSG(depth == kScudoDepthMask, "Scudo purge defer depth overflow.");
+		const uint64_t next = (cur & kScudoPendingBit) | (depth + 1ull);
+		if (g_scudo_purge_state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+			return;
+		}
+	}
+}
+
+void RenderingDeviceDriver::scudo_purge_defer_exit() {
+	bool should_flush = false;
+	uint64_t cur = g_scudo_purge_state.load(std::memory_order_relaxed);
+	while (true) {
+		const uint64_t depth = cur & kScudoDepthMask;
+		ERR_FAIL_COND_MSG(depth == 0ull, "Scudo purge defer depth underflow.");
+		const uint64_t next_depth = depth - 1ull;
+		if (next_depth == 0ull) {
+			should_flush = (cur & kScudoPendingBit) != 0ull;
+			if (g_scudo_purge_state.compare_exchange_weak(cur, 0ull, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+				break;
+			}
+		} else {
+			should_flush = false;
+			const uint64_t next = (cur & kScudoPendingBit) | next_depth;
+			if (g_scudo_purge_state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+				break;
+			}
+		}
+	}
+	if (should_flush) {
+		if (ScudoPurgeFn cb = g_scudo_purge_cb.load(std::memory_order_acquire)) {
+			cb();
+		}
+	}
+}
+
+bool RenderingDeviceDriver::scudo_purge_defer_record_if_active() {
+	uint64_t cur = g_scudo_purge_state.load(std::memory_order_relaxed);
+	while (true) {
+		if ((cur & kScudoDepthMask) == 0ull) {
+			return false;
+		}
+		const uint64_t next = cur | kScudoPendingBit;
+		if (cur == next) {
+			return true;
+		}
+		if (g_scudo_purge_state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+			return true;
+		}
+	}
+}
+
+void RenderingDeviceDriver::compute_pipelines_create_batch(VectorView<ShaderID> p_shaders, PipelineID *r_pipelines) {
+	if (!r_pipelines) {
+		return;
+	}
+	for (uint32_t i = 0; i < p_shaders.size(); ++i) {
+		r_pipelines[i] = compute_pipeline_create(p_shaders[i], VectorView<PipelineSpecializationConstant>());
+	}
+}
+
 thread_local RenderingDeviceDriver::QueueCallReport *RenderingDeviceDriver::active_queue_call_report = nullptr;
 thread_local RenderingDeviceDriver::NativeSourceAdmission *RenderingDeviceDriver::active_native_source_admission = nullptr;
 

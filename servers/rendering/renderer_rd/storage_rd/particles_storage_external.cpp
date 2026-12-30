@@ -3174,7 +3174,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 		}
 
 		const bool need_validate = fast_refresh_item_needs_validate(false, push.capacity, proof.options[2]);
-		const uint32_t mode_count = push.capacity ? 3u : 2u;
+		const uint32_t mode_count = need_validate ? 3u : 2u;
 		const Guard::Mode modes[3] = { init_mode, need_validate ? validate_mode : finalize_mode, finalize_mode };
 
 		bool cache_hit = (slot.fast_refresh_source_count_rid[bank] == p_input->source_count_rid) && p_input->source_count_rid != 0;
@@ -3235,7 +3235,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 				// S-09: Create replacement uniform sets before retiring old ones, and defer-free
 				// the old sets to avoid same-frame UAF across slab rotation.
 				RID created_sets[ExternalOutputOwner::GUARD_MODE_CAPACITY];
-				const Guard::Mode active_modes[3] = { init_mode, push.capacity ? validate_mode : finalize_mode, finalize_mode };
+				const Guard::Mode active_modes[3] = { init_mode, need_validate ? validate_mode : finalize_mode, finalize_mode };
 				for (uint32_t i = 0; i < mode_count; ++i) {
 					const Guard::Mode mode = active_modes[i];
 					const RID shader = external_guard->get_shader(mode);
@@ -3376,7 +3376,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 		}
 
 		const bool need_validate = fast_refresh_item_needs_validate(false, push.capacity, proof.options[2]);
-		const uint32_t mode_count = push.capacity ? 3u : 2u;
+		const uint32_t mode_count = need_validate ? 3u : 2u;
 		const Guard::Mode modes[3] = { init_mode, need_validate ? validate_mode : finalize_mode, finalize_mode };
 
 		bool cache_hit = (slot.fast_refresh_source_count_rid[bank] == p_input->source_count_rid) && p_input->source_count_rid != 0;
@@ -3461,7 +3461,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 			if (!cache_hit) {
 				// S-09: Create replacement uniform sets before retiring old ones, and defer-free old sets.
 				RID created_sets[ExternalOutputOwner::GUARD_MODE_CAPACITY];
-				const Guard::Mode active_modes[3] = { init_mode, push.capacity ? validate_mode : finalize_mode, finalize_mode };
+				const Guard::Mode active_modes[3] = { init_mode, need_validate ? validate_mode : finalize_mode, finalize_mode };
 				for (uint32_t i = 0; i < mode_count; ++i) {
 					const Guard::Mode mode = active_modes[i];
 					const RID shader = external_guard_indexed144->get_shader(mode);
@@ -4130,7 +4130,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					Guard::Mode active_modes[4];
 					uint32_t active_mode_count = 0;
 					active_modes[active_mode_count++] = init_mode;
-					if (push.capacity > 0) {
+					if (need_validate) {
 						active_modes[active_mode_count++] = validate_mode;
 					}
 					active_modes[active_mode_count++] = finalize_mode;
@@ -4395,7 +4395,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					Guard::Mode active_modes[4];
 					uint32_t active_mode_count = 0;
 					active_modes[active_mode_count++] = init_mode;
-					if (push.capacity > 0) {
+					if (need_validate) {
 						active_modes[active_mode_count++] = validate_mode;
 					}
 					active_modes[active_mode_count++] = finalize_mode;
@@ -5346,7 +5346,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 					Guard::Mode active_modes[4];
 					uint32_t active_mode_count = 0;
 					active_modes[active_mode_count++] = init_mode;
-					if (push.capacity > 0) {
+					if (need_validate) {
 						active_modes[active_mode_count++] = validate_mode;
 					}
 					active_modes[active_mode_count++] = finalize_mode;
@@ -5659,7 +5659,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 					Guard::Mode active_modes[4];
 					uint32_t active_mode_count = 0;
 					active_modes[active_mode_count++] = init_mode;
-					if (push.capacity > 0) {
+					if (need_validate) {
 						active_modes[active_mode_count++] = validate_mode;
 					}
 					active_modes[active_mode_count++] = finalize_mode;

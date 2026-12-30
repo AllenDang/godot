@@ -2120,10 +2120,16 @@ private:
 			RID texture;
 		};
 
+		struct TrackerRange {
+			uint64_t offset = 0;
+			uint64_t size = 0; // 0 == whole resource (conservative).
+		};
+
 		LocalVector<RID> writable_resources; // Actual reflected writable bindings, never caller permission.
 		LocalVector<AttachableTexture> attachable_textures; // Used for validation.
 		Vector<RDG::ResourceTracker *> draw_trackers;
 		Vector<RDG::ResourceUsage> draw_trackers_usage;
+		Vector<TrackerRange> draw_trackers_ranges;
 		int64_t fast_cl_frame = -1;
 		int32_t fast_cl_index = -1;
 		HashMap<RID, RDG::ResourceUsage> untracked_usage;
@@ -2791,6 +2797,7 @@ public:
 	bool render_pipeline_is_valid(RID p_pipeline);
 
 	RID compute_pipeline_create(RID p_shader, const Vector<PipelineSpecializationConstant> &p_specialization_constants = Vector<PipelineSpecializationConstant>());
+	Error compute_pipelines_create_batch(VectorView<RID> p_shaders, Vector<RID> &r_pipelines);
 	bool compute_pipeline_is_valid(RID p_pipeline);
 
 	struct PipelineShader {

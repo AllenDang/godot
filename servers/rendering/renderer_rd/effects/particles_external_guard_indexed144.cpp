@@ -51,14 +51,15 @@ Error ParticlesExternalGuardIndexed144::_require_main_render_thread() const {
 Vector<ShaderRD::VariantDefine> ParticlesExternalGuardIndexed144::build_variant_defines() {
 	Vector<ShaderRD::VariantDefine> defines;
 	defines.resize(MODE_COUNT);
-	// Group 0: Non-fused variants (4): INIT, VALIDATE, FINALIZE, VALIDATE_NO_MOTION.
-	// Group 1: Fused MODE_INIT_FINALIZE variant (1).
+	// Group 0 (startup warmup): INIT, FINALIZE (2 variants).
+	// Group 1 (startup warmup): Fused MODE_INIT_FINALIZE (1 variant).
+	// Groups 2..3 (lazy on-demand): 2 MODE_VALIDATE* layouts compiled ONLY when validation is actually requested.
 	// All groups start disabled (default_enabled = false) so cold startup does zero compilation.
 	defines.write[INIT] = ShaderRD::VariantDefine(0, "\n#define MODE_INIT\n", false);
-	defines.write[VALIDATE] = ShaderRD::VariantDefine(0, "\n#define MODE_VALIDATE\n", false);
 	defines.write[FINALIZE] = ShaderRD::VariantDefine(0, "\n#define MODE_FINALIZE\n", false);
-	defines.write[VALIDATE_NO_MOTION] = ShaderRD::VariantDefine(0, "\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n", false);
-	defines.write[INIT_FINALIZE] = ShaderRD::VariantDefine(1, "\n#define MODE_INIT_FINALIZE\n", false);
+	defines.write[INIT_FINALIZE] = ShaderRD::VariantDefine(FUSED_GROUP_INDEX, "\n#define MODE_INIT_FINALIZE\n", false);
+	defines.write[VALIDATE] = ShaderRD::VariantDefine(group_for_mode(VALIDATE), "\n#define MODE_VALIDATE\n", false);
+	defines.write[VALIDATE_NO_MOTION] = ShaderRD::VariantDefine(group_for_mode(VALIDATE_NO_MOTION), "\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n", false);
 	return defines;
 }
 
@@ -174,6 +175,10 @@ void ParticlesExternalGuardIndexed144::get_async_progress(uint32_t &r_completed_
 Error ParticlesExternalGuardIndexed144::_clear_pipeline_prefix() {
 	ready = false;
 	completed_group_mask = 0;
+	{
+		MutexLock lock(lazy_validate_mutex);
+		lazy_validate_failed_mask = 0u;
+	}
 	{
 		MutexLock lock(async_state_mutex);
 		active_group = -1;
@@ -323,10 +328,10 @@ Error ParticlesExternalGuardIndexed144::_create_group_pipelines_sync(int p_group
 	if (!rd || !shader || shader_version.is_null() || !shader->version_is_valid(shader_version)) {
 		return ERR_UNAVAILABLE;
 	}
+	RenderingDeviceDriver::ScopedScudoPurgeDefer scudo_defer;
 	const LocalVector<int> &group_variants = shader->get_group_to_variants(p_group);
-	AsyncPipelineJob job;
-	job.rd = rd;
-	job.cancel_flag = &cancel_requested;
+	LocalVector<int> mode_indices;
+	LocalVector<RID> shader_rids;
 	for (uint32_t i = 0; i < group_variants.size(); ++i) {
 		const int mode_idx = group_variants[i];
 		if (!shader->is_variant_enabled(mode_idx)) {
@@ -337,53 +342,80 @@ Error ParticlesExternalGuardIndexed144::_create_group_pipelines_sync(int p_group
 		if (variant.is_null()) {
 			return ERR_CANT_CREATE;
 		}
-		job.shader_variants.push_back({ mode_idx, variant });
+		mode_indices.push_back(mode_idx);
+		shader_rids.push_back(variant);
 	}
-	const uint32_t variant_count = job.shader_variants.size();
+	const uint32_t variant_count = shader_rids.size();
 	if (variant_count == 0u) {
 		completed_group_mask |= (1u << p_group);
 		_update_progress_atomics();
 		return OK;
 	}
-	job.created_pipelines.resize(variant_count);
-	for (uint32_t i = 0; i < variant_count; ++i) {
-		job.created_pipelines[i] = { job.shader_variants[i].first, RID() };
-	}
-	job.remaining.store(variant_count, std::memory_order_release);
-	if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton(); wtp && variant_count > 1u) {
-		const int worker_count = int(MIN(4u, variant_count));
-		const WorkerThreadPool::GroupID gid = wtp->add_native_group_task(&_pipeline_create_group_elem, &job, int(variant_count), worker_count, true, "ExternalGuard144PipelineCreateSync");
-		wtp->wait_for_group_task_completion(gid);
-	} else {
-		for (uint32_t i = 0; i < variant_count; ++i) {
-			_pipeline_create_group_elem(&job, i);
-		}
-	}
-	Error err = static_cast<Error>(job.error.load(std::memory_order_acquire));
-	if (err == OK) {
-		for (uint32_t i = 0; i < variant_count; ++i) {
-			const RID pipe = job.created_pipelines[i].second;
-			if (pipe.is_null() || !rd->compute_pipeline_is_valid(pipe)) {
-				err = ERR_CANT_CREATE;
-				break;
-			}
-		}
-	}
-	if (err != OK) {
-		for (uint32_t i = 0; i < variant_count; ++i) {
-			const RID pipe = job.created_pipelines[i].second;
-			if (pipe.is_valid() && rd->compute_pipeline_is_valid(pipe)) {
-				rd->free_rid(pipe);
-			}
-		}
-		return err;
+	Vector<RID> created_pipes;
+	const Error err = rd->compute_pipelines_create_batch(VectorView<RID>(shader_rids.ptr(), variant_count), created_pipes);
+	if (err != OK || uint32_t(created_pipes.size()) != variant_count) {
+		return err != OK ? err : ERR_CANT_CREATE;
 	}
 	for (uint32_t i = 0; i < variant_count; ++i) {
-		pipelines[job.created_pipelines[i].first] = job.created_pipelines[i].second;
+		const RID pipe = created_pipes[i];
+		if (pipe.is_null() || !rd->compute_pipeline_is_valid(pipe)) {
+			for (uint32_t j = 0; j < variant_count; ++j) {
+				if (created_pipes[j].is_valid() && rd->compute_pipeline_is_valid(created_pipes[j])) {
+					rd->free_rid(created_pipes[j]);
+				}
+			}
+			return ERR_CANT_CREATE;
+		}
+	}
+	for (uint32_t i = 0; i < variant_count; ++i) {
+		pipelines[mode_indices[i]] = created_pipes[i];
 	}
 	completed_group_mask |= (1u << p_group);
 	_update_progress_atomics();
 	return OK;
+}
+
+bool ParticlesExternalGuardIndexed144::_ensure_validate_mode_compiled(Mode p_mode) const {
+	if (!ready || !is_validate_mode(p_mode) || !shader || shader_version.is_null()) {
+		return false;
+	}
+	RD *rd = RD::get_singleton();
+	if (!rd || _require_main_render_thread() != OK) {
+		return false;
+	}
+	MutexLock lock(lazy_validate_mutex);
+	if (pipelines[p_mode].is_valid()) {
+		return true;
+	}
+	const uint32_t bit = 1u << uint32_t(p_mode);
+	if ((lazy_validate_failed_mask & bit) != 0u) {
+		return false;
+	}
+	const int grp = group_for_mode(p_mode);
+	if (grp < int(GROUP_COUNT)) {
+		lazy_validate_failed_mask |= bit;
+		return false;
+	}
+	RenderingDeviceDriver::ScopedScudoPurgeDefer scudo_defer;
+	if (!shader->version_compile_group_sync_optional(shader_version, grp)) {
+		lazy_validate_failed_mask |= bit;
+		return false;
+	}
+	const RID variant = shader->version_get_shader(shader_version, p_mode);
+	if (variant.is_null()) {
+		lazy_validate_failed_mask |= bit;
+		return false;
+	}
+	const RID pipe = rd->compute_pipeline_create(variant);
+	if (pipe.is_null() || !rd->compute_pipeline_is_valid(pipe)) {
+		if (pipe.is_valid()) {
+			rd->free_rid(pipe);
+		}
+		lazy_validate_failed_mask |= bit;
+		return false;
+	}
+	pipelines[p_mode] = pipe;
+	return true;
 }
 
 Error ParticlesExternalGuardIndexed144::_adopt_or_sync_active_group(bool p_blocking) {
@@ -573,6 +605,7 @@ Error ParticlesExternalGuardIndexed144::_prepare_pipelines_impl() {
 		return term;
 	}
 	cancel_requested.store(false, std::memory_order_release);
+	RenderingDeviceDriver::ScopedScudoPurgeDefer scudo_defer;
 
 	if (active_phase != GroupPhase::NONE) {
 		const Error active_err = _adopt_or_sync_active_group(true);
@@ -669,12 +702,35 @@ RID ParticlesExternalGuardIndexed144::get_pipeline(Mode p_mode) const {
 	if (!ready || p_mode < INIT || p_mode >= MODE_COUNT || _require_main_render_thread() != OK) {
 		return RID();
 	}
+	if (is_validate_mode(p_mode)) {
+		{
+			MutexLock lock(lazy_validate_mutex);
+			if (pipelines[p_mode].is_valid()) {
+				return pipelines[p_mode];
+			}
+		}
+		if (!_ensure_validate_mode_compiled(p_mode)) {
+			return RID();
+		}
+		MutexLock lock(lazy_validate_mutex);
+		return pipelines[p_mode];
+	}
 	return pipelines[p_mode];
 }
 
 RID ParticlesExternalGuardIndexed144::get_shader(Mode p_mode) {
 	if (!ready || p_mode < INIT || p_mode >= MODE_COUNT || _require_main_render_thread() != OK) {
 		return RID();
+	}
+	if (is_validate_mode(p_mode)) {
+		bool need_compile = false;
+		{
+			MutexLock lock(lazy_validate_mutex);
+			need_compile = pipelines[p_mode].is_null();
+		}
+		if (need_compile && !_ensure_validate_mode_compiled(p_mode)) {
+			return RID();
+		}
 	}
 	if (is_fused_mode(p_mode) && pipelines[p_mode].is_null()) {
 		return RID();

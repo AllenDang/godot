@@ -7140,6 +7140,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 	LocalVector<UniformSet::AttachableTexture> attachable_textures;
 	Vector<RDG::ResourceTracker *> draw_trackers;
 	Vector<RDG::ResourceUsage> draw_trackers_usage;
+	Vector<UniformSet::TrackerRange> draw_trackers_ranges;
 	HashMap<RID, RDG::ResourceUsage> untracked_usage;
 	Vector<UniformSet::SharedTexture> shared_textures_to_update;
 	LocalVector<RID> pending_clear_textures;
@@ -7159,6 +7160,15 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 				"All the shader bindings for the given set must be covered by the uniforms provided. Binding (" + itos(set_uniform.binding) + "), set (" + itos(p_shader_set) + ") was not provided.");
 
 		const Uniform &uniform = uniforms[uniform_idx];
+		auto source_range_for = [&](RID p_buffer_id) -> UniformSet::TrackerRange {
+			if (p_sources != nullptr && (uint32_t)uniform_idx < p_sources->size()) {
+				const ProductionOutputUniformSource &src = (*p_sources)[uniform_idx];
+				if (src.buffer == p_buffer_id && src.byte_size > 0u) {
+					return { src.byte_offset, src.byte_size };
+				}
+			}
+			return {};
+		};
 
 		ERR_FAIL_INDEX_V(uniform.uniform_type, RD::UNIFORM_TYPE_MAX, RID());
 		ERR_FAIL_COND_V_MSG(uniform.uniform_type != set_uniform.type, RID(), "Shader '" + shader->name + "' Mismatch uniform type for binding (" + itos(set_uniform.binding) + "), set (" + itos(p_shader_set) + "). Expected '" + SHADER_UNIFORM_NAMES[set_uniform.type] + "', supplied: '" + SHADER_UNIFORM_NAMES[uniform.uniform_type] + "'.");
@@ -7229,6 +7239,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 					if (tracker != nullptr) {
 						draw_trackers.push_back(tracker);
 						draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_TEXTURE_SAMPLE);
+						draw_trackers_ranges.push_back({});
 					} else {
 						untracked_usage[texture_id] = RDG::RESOURCE_USAGE_TEXTURE_SAMPLE;
 					}
@@ -7284,6 +7295,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 					if (tracker != nullptr) {
 						draw_trackers.push_back(tracker);
 						draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_TEXTURE_SAMPLE);
+						draw_trackers_ranges.push_back({});
 					} else {
 						untracked_usage[texture_id] = RDG::RESOURCE_USAGE_TEXTURE_SAMPLE;
 					}
@@ -7339,6 +7351,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 						} else {
 							draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_STORAGE_IMAGE_READ);
 						}
+						draw_trackers_ranges.push_back({});
 					}
 
 					DEV_ASSERT(!texture->owner.is_valid() || texture_owner.get_or_null(texture->owner));
@@ -7379,6 +7392,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 						} else {
 							draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_TEXTURE_BUFFER_READ);
 						}
+						draw_trackers_ranges.push_back(source_range_for(buffer_id));
 					} else {
 						untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_TEXTURE_BUFFER_READ;
 					}
@@ -7412,6 +7426,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 					if (buffer->draw_tracker != nullptr) {
 						draw_trackers.push_back(buffer->draw_tracker);
 						draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_TEXTURE_BUFFER_READ);
+						draw_trackers_ranges.push_back(source_range_for(buffer_id));
 					} else {
 						untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_TEXTURE_BUFFER_READ;
 					}
@@ -7444,6 +7459,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 				if (buffer->draw_tracker != nullptr) {
 					draw_trackers.push_back(buffer->draw_tracker);
 					draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_UNIFORM_BUFFER_READ);
+					draw_trackers_ranges.push_back(source_range_for(buffer_id));
 				} else {
 					untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_UNIFORM_BUFFER_READ;
 				}
@@ -7498,6 +7514,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 					} else {
 						draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
 					}
+					draw_trackers_ranges.push_back(source_range_for(buffer_id));
 				} else {
 					untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ;
 				}
@@ -7557,6 +7574,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 					draw_trackers.push_back(accel->draw_tracker);
 					// Acceleration structure is never going to be writable from raytracing shaders
 					draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+					draw_trackers_ranges.push_back({});
 				}
 
 				driver_uniform.ids.push_back(accel->driver_id);
@@ -7620,6 +7638,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 	uniform_set.attachable_textures = attachable_textures;
 	uniform_set.draw_trackers = draw_trackers;
 	uniform_set.draw_trackers_usage = draw_trackers_usage;
+	uniform_set.draw_trackers_ranges = draw_trackers_ranges;
 	uniform_set.untracked_usage = untracked_usage;
 	uniform_set.shared_textures_to_update = shared_textures_to_update;
 	uniform_set.pending_clear_textures = pending_clear_textures;
@@ -8202,6 +8221,123 @@ RID RenderingDevice::_qualification_pipeline_create(RID p_shader, const Vector<P
 
 bool RenderingDevice::compute_pipeline_is_valid(RID p_pipeline) {
 	return compute_pipeline_owner.owns(p_pipeline);
+}
+
+Error RenderingDevice::compute_pipelines_create_batch(VectorView<RID> p_shaders, Vector<RID> &r_pipelines) {
+	const uint32_t count = p_shaders.size();
+	r_pipelines.resize(count);
+	for (uint32_t i = 0; i < count; ++i) {
+		r_pipelines.write[i] = RID();
+	}
+	if (count == 0u) {
+		return OK;
+	}
+	if (count == 1u) {
+		const RID pipe = compute_pipeline_create(p_shaders[0]);
+		if (pipe.is_null()) {
+			return ERR_CANT_CREATE;
+		}
+		r_pipelines.write[0] = pipe;
+		return OK;
+	}
+
+	LocalVector<Shader *> shaders;
+	LocalVector<RDD::ShaderID> driver_shaders;
+	shaders.resize(count);
+	driver_shaders.resize(count);
+	{
+		_THREAD_SAFE_METHOD_
+		for (uint32_t i = 0; i < count; ++i) {
+			const RID shader_rid = p_shaders[i];
+			ERR_FAIL_COND_V(native_immutable_resource_is_retiring(shader_rid), ERR_UNAVAILABLE);
+			Shader *shader = shader_owner.get_or_null(shader_rid);
+			ERR_FAIL_NULL_V(shader, ERR_INVALID_PARAMETER);
+			ERR_FAIL_COND_V(shader->qualification_return != nullptr, ERR_UNAUTHORIZED);
+			ERR_FAIL_COND_V_MSG(shader->pipeline_type != PIPELINE_TYPE_COMPUTE, ERR_INVALID_PARAMETER,
+					"Non-compute shaders can't be used in compute pipelines");
+			shaders[i] = shader;
+			driver_shaders[i] = shader->driver_id;
+		}
+	}
+
+	LocalVector<RDD::PipelineID> driver_pipelines;
+	driver_pipelines.resize(count);
+	driver->compute_pipelines_create_batch(VectorView<RDD::ShaderID>(driver_shaders.ptr(), count), driver_pipelines.ptr());
+
+	bool all_ok = true;
+	for (uint32_t i = 0; i < count; ++i) {
+		if (!driver_pipelines[i]) {
+			all_ok = false;
+			break;
+		}
+	}
+	if (!all_ok) {
+		if (pipeline_cache_enabled) {
+			const uint64_t driver_dirty = driver->pipeline_cache_take_dirty_count();
+			if (driver_dirty > 0) {
+				{
+					MutexLock cache_dirty_lock(_thread_safe_);
+					pipeline_cache_dirty_pipelines += driver_dirty;
+#ifdef ANDROID_ENABLED
+					_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
+					pipeline_cache_ram_released = false;
+#endif
+				}
+				update_pipeline_cache();
+			}
+		}
+		for (uint32_t i = 0; i < count; ++i) {
+			if (driver_pipelines[i]) {
+				driver->pipeline_free(driver_pipelines[i]);
+			}
+		}
+		return ERR_CANT_CREATE;
+	}
+
+	if (pipeline_cache_enabled) {
+		const uint64_t driver_dirty = driver->pipeline_cache_take_dirty_count();
+		const uint64_t added_dirty = driver->pipeline_cache_tracks_dirty_compiles() ? driver_dirty : (uint64_t(count) + driver_dirty);
+		if (added_dirty > 0) {
+			{
+				MutexLock cache_dirty_lock(_thread_safe_);
+				pipeline_cache_dirty_pipelines += added_dirty;
+#ifdef ANDROID_ENABLED
+				_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+#if defined(ANDROID_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
+				pipeline_cache_ram_released = false;
+#endif
+			}
+			update_pipeline_cache();
+		}
+	}
+
+	for (uint32_t i = 0; i < count; ++i) {
+		Shader *shader = shaders[i];
+		ComputePipeline pipeline;
+		pipeline.driver_id = driver_pipelines[i];
+		pipeline.shader = p_shaders[i];
+		pipeline.shader_driver_id = shader->driver_id;
+		pipeline.shader_layout_hash = shader->layout_hash;
+		pipeline.set_formats = shader->set_formats;
+		pipeline.push_constant_size = shader->push_constant_size;
+		pipeline.local_group_size[0] = shader->compute_local_size[0];
+		pipeline.local_group_size[1] = shader->compute_local_size[1];
+		pipeline.local_group_size[2] = shader->compute_local_size[2];
+
+		RID id = compute_pipeline_owner.make_rid(pipeline);
+		{
+			_THREAD_SAFE_METHOD_
+#ifdef DEV_ENABLED
+			set_resource_name(id, "RID:" + itos(id.get_id()));
+#endif
+			_add_dependency(id, p_shaders[i]);
+		}
+		r_pipelines.write[i] = id;
+	}
+	return OK;
 }
 
 Error RenderingDevice::_raytracing_pipeline_create_sbt_buffer(RDD::RaytracingPipelineID p_raytracing_pipeline, uint32_t p_raygen_shader_count, uint32_t p_miss_shader_count, Buffer &r_sbt_buffer) {
@@ -13421,6 +13557,7 @@ bool RenderingDevice::_uniform_set_make_mutable(UniformSet *p_uniform_set, RID p
 		// Uniform set has seen the resource but hasn't added its tracker yet.
 		p_uniform_set->draw_trackers.push_back(p_resource_tracker);
 		p_uniform_set->draw_trackers_usage.push_back(E->value);
+		p_uniform_set->draw_trackers_ranges.push_back({});
 		p_uniform_set->untracked_usage.remove(E);
 		return true;
 	}

@@ -36,6 +36,7 @@ TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
 
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/os/thread.h"
 #include "servers/rendering/renderer_rd/ange_unified/ange_directional_shadow_cache.h"
 #include "servers/rendering/renderer_rd/deferred_shader_warmup.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
@@ -47,6 +48,7 @@ TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
 
 #include <zlib.h>
 
+#include <atomic>
 #include <cstring>
 
 #if defined(__APPLE__)
@@ -61,10 +63,21 @@ TEST_FORCE_LINK(test_shader_rd_and_cache_hardening)
 #ifdef METAL_ENABLED
 #include "core/os/os.h"
 #include "core/version.h"
+#include "drivers/metal/rendering_context_driver_metal.h"
 
 extern String metal_compute_pipeline_cache_fingerprint(const String &p_device_name, uint32_t p_api_major, uint32_t p_api_minor);
 extern bool metal_test_failed_pso_negative_cache_and_library_errors(String &r_error);
 #endif
+
+class TestShaderCompilePolicyAccess {
+public:
+	static void lock_rd_thread_safe(RenderingDevice *p_rd) {
+		p_rd->_thread_safe_.lock();
+	}
+	static void unlock_rd_thread_safe(RenderingDevice *p_rd) {
+		p_rd->_thread_safe_.unlock();
+	}
+};
 
 #ifdef VULKAN_ENABLED
 extern uint32_t vulkan_resolve_max_descriptor_sets_per_pool(uint32_t p_configured, bool p_is_mobile);
@@ -545,57 +558,75 @@ TEST_CASE("[DeferredShaderWarmup] 5-frame startup defer, high-priority bypass, s
 	}
 }
 
-TEST_CASE("[ParticlesExternalGuard] Grouped VariantDefine coverage for Guard (9 modes / 2 groups) and Indexed144 (5 modes / 2 groups)") {
+TEST_CASE("[ParticlesExternalGuard] Grouped VariantDefine coverage for Guard (9 modes / 2 warmup + 6 lazy) and Indexed144 (5 modes / 2 warmup + 2 lazy)") {
 	using RendererRD::ParticlesExternalGuard;
 	using RendererRD::ParticlesExternalGuardIndexed144;
 
-	// ParticlesExternalGuard: 9 modes split cleanly across 2 disabled-by-default groups.
+	// ParticlesExternalGuard: 3 startup warmup variants (groups 0..1) + 6 lazy VALIDATE* variants (groups 2..7).
 	{
 		const Vector<ShaderRD::VariantDefine> defines = ParticlesExternalGuard::build_variant_defines();
 		REQUIRE_EQ(defines.size(), int(ParticlesExternalGuard::MODE_COUNT));
 		uint32_t group_counts[ParticlesExternalGuard::GROUP_COUNT] = {};
+		uint32_t lazy_validate_count = 0u;
 		for (int i = 0; i < defines.size(); ++i) {
 			const ShaderRD::VariantDefine &vd = defines[i];
+			const ParticlesExternalGuard::Mode mode = ParticlesExternalGuard::Mode(i);
 			CHECK_FALSE(vd.default_enabled);
 			CHECK(vd.text.length() > 0);
-			REQUIRE(vd.group >= 0);
-			REQUIRE(vd.group < int(ParticlesExternalGuard::GROUP_COUNT));
-			++group_counts[vd.group];
-			const bool is_fused = ParticlesExternalGuard::is_fused_mode(ParticlesExternalGuard::Mode(i));
-			if (is_fused) {
-				CHECK_EQ(vd.group, int(ParticlesExternalGuard::FUSED_GROUP_INDEX));
+			CHECK_EQ(vd.group, ParticlesExternalGuard::group_for_mode(mode));
+			if (ParticlesExternalGuard::is_validate_mode(mode)) {
+				CHECK(vd.group >= int(ParticlesExternalGuard::GROUP_COUNT));
+				++lazy_validate_count;
 			} else {
-				CHECK_NE(vd.group, int(ParticlesExternalGuard::FUSED_GROUP_INDEX));
+				REQUIRE(vd.group >= 0);
+				REQUIRE(vd.group < int(ParticlesExternalGuard::GROUP_COUNT));
+				++group_counts[vd.group];
+				const bool is_fused = ParticlesExternalGuard::is_fused_mode(mode);
+				if (is_fused) {
+					CHECK_EQ(vd.group, int(ParticlesExternalGuard::FUSED_GROUP_INDEX));
+				} else {
+					CHECK_NE(vd.group, int(ParticlesExternalGuard::FUSED_GROUP_INDEX));
+				}
 			}
 		}
-		CHECK_EQ(group_counts[0], 8u);
+		CHECK_EQ(group_counts[0], 2u);
 		CHECK_EQ(group_counts[1], 1u);
-		CHECK_EQ(group_counts[0] + group_counts[1], uint32_t(ParticlesExternalGuard::MODE_COUNT));
+		CHECK_EQ(lazy_validate_count, 6u);
+		CHECK_EQ(group_counts[0] + group_counts[1] + lazy_validate_count, uint32_t(ParticlesExternalGuard::MODE_COUNT));
 		CHECK_EQ(sizeof(ParticlesExternalGuard::PushConstant), 32u);
 	}
 
-	// ParticlesExternalGuardIndexed144: 5 modes split cleanly across 2 disabled-by-default groups.
+	// ParticlesExternalGuardIndexed144: 3 startup warmup variants (groups 0..1) + 2 lazy VALIDATE* variants (groups 2..3).
 	{
 		const Vector<ShaderRD::VariantDefine> defines = ParticlesExternalGuardIndexed144::build_variant_defines();
 		REQUIRE_EQ(defines.size(), int(ParticlesExternalGuardIndexed144::MODE_COUNT));
 		uint32_t group_counts[ParticlesExternalGuardIndexed144::GROUP_COUNT] = {};
+		uint32_t lazy_validate_count = 0u;
 		for (int i = 0; i < defines.size(); ++i) {
 			const ShaderRD::VariantDefine &vd = defines[i];
+			const ParticlesExternalGuardIndexed144::Mode mode = ParticlesExternalGuardIndexed144::Mode(i);
 			CHECK_FALSE(vd.default_enabled);
 			CHECK(vd.text.length() > 0);
-			REQUIRE(vd.group >= 0);
-			REQUIRE(vd.group < int(ParticlesExternalGuardIndexed144::GROUP_COUNT));
-			++group_counts[vd.group];
-			const bool is_fused = ParticlesExternalGuardIndexed144::is_fused_mode(ParticlesExternalGuardIndexed144::Mode(i));
-			if (is_fused) {
-				CHECK_EQ(vd.group, int(ParticlesExternalGuardIndexed144::FUSED_GROUP_INDEX));
+			CHECK_EQ(vd.group, ParticlesExternalGuardIndexed144::group_for_mode(mode));
+			if (ParticlesExternalGuardIndexed144::is_validate_mode(mode)) {
+				CHECK(vd.group >= int(ParticlesExternalGuardIndexed144::GROUP_COUNT));
+				++lazy_validate_count;
 			} else {
-				CHECK_NE(vd.group, int(ParticlesExternalGuardIndexed144::FUSED_GROUP_INDEX));
+				REQUIRE(vd.group >= 0);
+				REQUIRE(vd.group < int(ParticlesExternalGuardIndexed144::GROUP_COUNT));
+				++group_counts[vd.group];
+				const bool is_fused = ParticlesExternalGuardIndexed144::is_fused_mode(mode);
+				if (is_fused) {
+					CHECK_EQ(vd.group, int(ParticlesExternalGuardIndexed144::FUSED_GROUP_INDEX));
+				} else {
+					CHECK_NE(vd.group, int(ParticlesExternalGuardIndexed144::FUSED_GROUP_INDEX));
+				}
 			}
 		}
-		CHECK_EQ(group_counts[0], 4u);
+		CHECK_EQ(group_counts[0], 2u);
 		CHECK_EQ(group_counts[1], 1u);
-		CHECK_EQ(group_counts[0] + group_counts[1], uint32_t(ParticlesExternalGuardIndexed144::MODE_COUNT));
+		CHECK_EQ(lazy_validate_count, 2u);
+		CHECK_EQ(group_counts[0] + group_counts[1] + lazy_validate_count, uint32_t(ParticlesExternalGuardIndexed144::MODE_COUNT));
 		CHECK_EQ(sizeof(ParticlesExternalGuardIndexed144::PushConstant), 32u);
 	}
 }
@@ -791,6 +822,162 @@ TEST_CASE("[RenderingDevice][AngeUnified] Directional shadow scroll planner matc
 		}
 	}
 }
+
+TEST_CASE("[RenderingDeviceDriver] ScopedScudoPurgeDefer coalesces nested mid-drain purges into one flush on exit") {
+	static int s_purge_calls = 0;
+	auto cb = []() { ++s_purge_calls; };
+	s_purge_calls = 0;
+	struct ScudoCbRestoreGuard {
+		RenderingDeviceDriver::ScudoPurgeFn prev = nullptr;
+		explicit ScudoCbRestoreGuard(RenderingDeviceDriver::ScudoPurgeFn p_prev) :
+				prev(p_prev) {}
+		~ScudoCbRestoreGuard() {
+			(void)RenderingDeviceDriver::scudo_purge_swap_callback_for_test(prev);
+		}
+	};
+	ScudoCbRestoreGuard restore_guard(RenderingDeviceDriver::scudo_purge_swap_callback_for_test(cb));
+
+	// Outside any defer scope, record returns false.
+	CHECK_FALSE(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
+	CHECK_EQ(s_purge_calls, 0);
+
+	// Empty scope does not purge.
+	{
+		RenderingDeviceDriver::ScopedScudoPurgeDefer outer;
+		(void)outer;
+	}
+	CHECK_EQ(s_purge_calls, 0);
+
+	// Nested scope records multiple pending requests and flushes once on outermost exit.
+	{
+		RenderingDeviceDriver::ScopedScudoPurgeDefer outer;
+		CHECK(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
+		{
+			RenderingDeviceDriver::ScopedScudoPurgeDefer inner;
+			CHECK(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
+			CHECK(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
+			CHECK_EQ(s_purge_calls, 0);
+		}
+		// Inner exit must not flush yet.
+		CHECK_EQ(s_purge_calls, 0);
+	}
+	CHECK_EQ(s_purge_calls, 1);
+
+	// Outside again -> pending was cleared.
+	CHECK_FALSE(RenderingDeviceDriver::scudo_purge_defer_record_if_active());
+	CHECK_EQ(s_purge_calls, 1);
+
+	// Concurrent stress test: overlapping defer scopes + record_if_active must never lose a pending purge.
+	s_purge_calls = 0;
+	for (int iter = 0; iter < 200; ++iter) {
+		std::atomic<bool> start{ false };
+		std::atomic<int> recorded_active{ 0 };
+		Thread t1;
+		Thread t2;
+		struct Ctx {
+			std::atomic<bool> *start;
+			std::atomic<int> *recorded_active;
+		} ctx{ &start, &recorded_active };
+		t1.start([](void *p_ud) {
+			Ctx *c = static_cast<Ctx *>(p_ud);
+			while (!c->start->load(std::memory_order_acquire)) {
+			}
+			RenderingDeviceDriver::ScopedScudoPurgeDefer d;
+			if (RenderingDeviceDriver::scudo_purge_defer_record_if_active()) {
+				c->recorded_active->fetch_add(1, std::memory_order_relaxed);
+			}
+		},
+				&ctx);
+		t2.start([](void *p_ud) {
+			Ctx *c = static_cast<Ctx *>(p_ud);
+			while (!c->start->load(std::memory_order_acquire)) {
+			}
+			if (RenderingDeviceDriver::scudo_purge_defer_record_if_active()) {
+				c->recorded_active->fetch_add(1, std::memory_order_relaxed);
+			}
+		},
+				&ctx);
+		start.store(true, std::memory_order_release);
+		t1.wait_to_finish();
+		t2.wait_to_finish();
+		CHECK(recorded_active.load(std::memory_order_relaxed) >= 1);
+	}
+	CHECK_EQ(s_purge_calls, 200);
+}
+
+#ifdef METAL_ENABLED
+TEST_CASE("[ShaderRD][ParticlesExternalGuard] Lazy MODE_VALIDATE* compile completes without deadlocking while RD::_thread_safe_ is held") {
+	using RendererRD::ParticlesExternalGuard;
+	using RendererRD::ParticlesExternalGuardIndexed144;
+
+	RenderingContextDriverMetal *ctx = nullptr;
+	RenderingDevice *owned_rd = nullptr;
+	RenderingDevice *target_rd = RenderingDevice::get_singleton();
+	if (target_rd == nullptr) {
+		ctx = memnew(RenderingContextDriverMetal);
+		const Error ctx_err = ctx->initialize();
+		if (ctx_err != OK) {
+			memdelete(ctx);
+			FAIL("RenderingContextDriverMetal::initialize() failed");
+		}
+		owned_rd = memnew(RenderingDevice);
+		const Error rd_err = owned_rd->initialize(ctx, DisplayServerEnums::INVALID_WINDOW_ID);
+		if (rd_err != OK) {
+			memdelete(owned_rd);
+			memdelete(ctx);
+			FAIL("RenderingDevice::initialize() failed");
+		}
+		target_rd = owned_rd;
+	}
+	REQUIRE(target_rd != nullptr);
+
+	ParticlesExternalGuard guard;
+	ParticlesExternalGuardIndexed144 guard_144;
+	const Error g_err = guard.prepare_pipelines_standalone_rd();
+	const Error g144_err = guard_144.prepare_pipelines_standalone_rd();
+	if (g_err != OK || g144_err != OK) {
+		const String dev_name = target_rd->get_device_name();
+		if (dev_name.to_lower().contains("paravirtual") || !dev_name.contains("Apple M")) {
+			MESSAGE("Skipping Metal external guard compile test on non-Tier2/virtual GPU: ", dev_name);
+		} else {
+			CHECK_EQ(g_err, OK);
+			CHECK_EQ(g144_err, OK);
+		}
+	} else {
+		// Hold RD::_thread_safe_ on the calling render thread (matching
+		// production_finalize_output() holding it across get_pipeline(VALIDATE*)).
+		// Previously, version_start_group_compile + version_finish_group_compile
+		// hopped to WorkerThreadPool and deadlocked permanently on _THREAD_SAFE_METHOD_.
+		TestShaderCompilePolicyAccess::lock_rd_thread_safe(target_rd);
+		const RID guard_validate_shader = guard.get_shader(ParticlesExternalGuard::VALIDATE);
+		const RID guard_validate_pipe = guard.get_pipeline(ParticlesExternalGuard::VALIDATE);
+		const RID guard144_validate_shader = guard_144.get_shader(ParticlesExternalGuardIndexed144::VALIDATE);
+		const RID guard144_validate_pipe = guard_144.get_pipeline(ParticlesExternalGuardIndexed144::VALIDATE);
+		TestShaderCompilePolicyAccess::unlock_rd_thread_safe(target_rd);
+
+		CHECK(guard_validate_shader.is_valid());
+		CHECK(guard_validate_pipe.is_valid());
+		CHECK(guard144_validate_shader.is_valid());
+		CHECK(guard144_validate_pipe.is_valid());
+
+		// Calling again hits the cached path cleanly.
+		CHECK_EQ(guard.get_pipeline(ParticlesExternalGuard::VALIDATE), guard_validate_pipe);
+		CHECK_EQ(guard_144.get_pipeline(ParticlesExternalGuardIndexed144::VALIDATE), guard144_validate_pipe);
+	}
+
+	if (g_err == OK) {
+		CHECK_EQ(guard.release_pipelines_standalone_rd(), OK);
+	}
+	if (g144_err == OK) {
+		CHECK_EQ(guard_144.release_pipelines_standalone_rd(), OK);
+	}
+	if (owned_rd != nullptr) {
+		owned_rd->finalize();
+		memdelete(owned_rd);
+		memdelete(ctx);
+	}
+}
+#endif
 
 } // namespace TestShaderRDAndCacheHardening
 

@@ -74,6 +74,24 @@ public:
 	static constexpr bool is_fused_mode(Mode p_mode) {
 		return p_mode >= INIT_FINALIZE && p_mode < MODE_COUNT;
 	}
+	static constexpr bool is_validate_mode(Mode p_mode) {
+		return p_mode == VALIDATE || p_mode == VALIDATE_NO_MOTION;
+	}
+	static constexpr int group_for_mode(Mode p_mode) {
+		switch (p_mode) {
+			case INIT:
+			case FINALIZE:
+				return 0;
+			case INIT_FINALIZE:
+				return int(FUSED_GROUP_INDEX);
+			case VALIDATE:
+				return 2;
+			case VALIDATE_NO_MOTION:
+				return 3;
+			default:
+				return -1;
+		}
+	}
 
 	enum Binding {
 		CURRENT_VERTICES = 0,
@@ -182,7 +200,9 @@ private:
 
 	ParticlesExternalGuardIndexed144ShaderRD *shader = nullptr;
 	RID shader_version;
-	RID pipelines[MODE_COUNT];
+	mutable RID pipelines[MODE_COUNT];
+	mutable uint32_t lazy_validate_failed_mask = 0u;
+	mutable Mutex lazy_validate_mutex;
 	bool initialized = false;
 	bool supports_fused = false;
 	bool ready = false;
@@ -208,6 +228,7 @@ private:
 	bool _kick_pipeline_create_for_active_group();
 	Error _adopt_or_sync_active_group(bool p_blocking);
 	Error _create_group_pipelines_sync(int p_group);
+	bool _ensure_validate_mode_compiled(Mode p_mode) const;
 	void _update_progress_atomics();
 	void _mark_terminal_error(Error p_err);
 	Error _prepare_pipelines_impl();
