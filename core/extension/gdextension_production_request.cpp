@@ -4575,7 +4575,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_copy(GDExtensionProduction
 	if (!range(cell.bytes_offset, declaration.byte_size, request->attachment->quote.capacity.readback_bytes) || cell.bytes_offset < request->readback_offset || !range(cell.bytes_offset - request->readback_offset, declaration.byte_size, request->capacity.readback_bytes) || !destination) {
 		return result(ERR_INVALID_DATA, 16);
 	}
-	if (!separate(destination, size_t(declaration.byte_size), request->attachment->arena, size_t(request->attachment->quote.allocation_bytes)) || !separate(written, sizeof(*written), request->attachment->arena, size_t(request->attachment->quote.allocation_bytes))) {
+	// Use the actual mapped arena extent (readback_bytes is the final sub-allocation);
+	// when natives_lazy is enabled, quote.allocation_bytes exceeds the mapped region and
+	// would falsely flag unrelated heap buffers placed right after the arena as overlapping.
+	const size_t arena_bytes = size_t((request->attachment->readback_bytes + request->attachment->quote.capacity.readback_bytes) - static_cast<const uint8_t *>(request->attachment->arena));
+	if (!separate(destination, size_t(declaration.byte_size), request->attachment->arena, arena_bytes) || !separate(written, sizeof(*written), request->attachment->arena, arena_bytes)) {
 		return result(ERR_INVALID_PARAMETER, 2);
 	}
 	std::memcpy(destination, request->attachment->readback_bytes + cell.bytes_offset, size_t(declaration.byte_size));
@@ -4644,7 +4648,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_copy_readbacks_batch_v1(
 
 	const size_t items_bytes = size_t(count) * sizeof(AngeProductionCopyReadbackItemV1);
 	const void *arena = request->attachment->arena;
-	const size_t arena_bytes = size_t(request->attachment->quote.allocation_bytes);
+	// Use the actual mapped arena extent rather than quote.allocation_bytes (which includes
+	// unmapped lazy ProductionNativeCell bytes and causes false overlap rejections on iOS).
+	const size_t arena_bytes = size_t((request->attachment->readback_bytes + request->attachment->quote.capacity.readback_bytes) - static_cast<const uint8_t *>(arena));
 	if (!separate(r_result, sizeof(*r_result), arena, arena_bytes) ||
 			(count > 0u && !separate(items, items_bytes, arena, arena_bytes))) {
 		r_result->status = result(ERR_INVALID_PARAMETER, 2);
