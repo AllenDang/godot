@@ -1441,7 +1441,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 						} else if constexpr (p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT || p_pass_mode == PASS_MODE_SEPARATE_TRANSLUCENCY) {
 							if (ni->use_projector != inst->use_projector || ni->use_soft_shadow != inst->use_soft_shadow ||
 									(ni->decals_count > 0) != base_has_decals ||
-									SceneShaderAngeUnified::shader_count_for(p_params->allow_reflection_probes ? ni->reflection_probe_count : 0) != pipeline_specialization.reflection_probes) {
+									uint32_t(SceneShaderAngeUnified::shader_count_for(p_params->allow_reflection_probes ? ni->reflection_probe_count : 0)) != pipeline_specialization.reflection_probes) {
 								break;
 							}
 						}
