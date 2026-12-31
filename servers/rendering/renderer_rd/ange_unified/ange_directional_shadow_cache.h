@@ -67,7 +67,8 @@ struct AngeDirectionalShadowScroll {
 		const Vector3 delta_world = p_cur_xform.origin - p_prev_xform.origin;
 		const Vector3 delta_light = p_prev_xform.basis.xform_inv(delta_world);
 		// Depth values in the ortho shadow map are invariant iff light-space Z did not shift.
-		if (Math::abs(delta_light.z) > 1e-4f) {
+		// Real z_quantum steps are >= 4.0m; allow 1mm tolerance for 32-bit float dot-product rounding at large world coords.
+		if (Math::abs(delta_light.z) > 1e-3f) {
 			return out;
 		}
 		// Directional shadow passes rasterize with scene_data.flip_y = false (matching shadow_mtx),

@@ -703,6 +703,17 @@ public:
 	};
 	static constexpr uint32_t MAX_LIVE_GENERATIONS = 1024;
 	static bool is_production_metadata_entry();
+	_FORCE_INLINE_ static bool is_production_metadata_entry_inline() {
+		if (unlikely(ProductionCleanupExtent::denies_new_work())) {
+			return true;
+		}
+		for (auto *frame = RegistrationContext::current; frame; frame = frame->previous) {
+			if (unlikely(frame->level_phase == LevelPhase::PRODUCTION_METADATA)) {
+				return true;
+			}
+		}
+		return false;
+	}
 	static bool production_metadata_engine_call_allowed(const StringName &, const StringName &);
 
 private:

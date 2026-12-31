@@ -285,7 +285,7 @@ void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p
 		RendererUtilities::bump_rsm_mutation_epoch();
 	}
 	if (light->type == RSE::LIGHT_DIRECTIONAL && (p_param == RSE::LIGHT_PARAM_RANGE || p_param == RSE::LIGHT_PARAM_SIZE || shadow_param)) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 
 	switch (p_param) {
@@ -322,7 +322,7 @@ void LightStorage::light_set_shadow(RID p_light, bool p_enabled) {
 	}
 	RendererUtilities::bump_gi_lighting_mutation_epoch();
 	if (light->type == RSE::LIGHT_DIRECTIONAL) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	light->shadow = p_enabled;
 
@@ -374,7 +374,7 @@ void LightStorage::light_set_cull_mask(RID p_light, uint32_t p_mask) {
 	}
 	RendererUtilities::bump_gi_lighting_mutation_epoch();
 	if (light->type == RSE::LIGHT_DIRECTIONAL) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	light->cull_mask = p_mask;
 
@@ -400,7 +400,7 @@ void LightStorage::light_set_reverse_cull_face_mode(RID p_light, bool p_enabled)
 	}
 
 	if (light->type == RSE::LIGHT_DIRECTIONAL && light->reverse_cull != p_enabled) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	light->reverse_cull = p_enabled;
 
@@ -416,7 +416,7 @@ void LightStorage::light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_m
 	}
 
 	if (light->type == RSE::LIGHT_DIRECTIONAL && light->shadow_caster_mask != p_caster_mask) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	light->shadow_caster_mask = p_caster_mask;
 
@@ -491,7 +491,7 @@ void LightStorage::light_directional_set_shadow_mode(RID p_light, RSE::LightDire
 	}
 
 	if (light->type == RSE::LIGHT_DIRECTIONAL && light->directional_shadow_mode != p_mode) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	light->directional_shadow_mode = p_mode;
 	light->version++;
@@ -506,7 +506,7 @@ void LightStorage::light_directional_set_blend_splits(RID p_light, bool p_enable
 	}
 
 	if (light->type == RSE::LIGHT_DIRECTIONAL && light->directional_blend_splits != p_enable) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	light->directional_blend_splits = p_enable;
 	light->version++;
@@ -528,7 +528,7 @@ void LightStorage::light_directional_set_sky_mode(RID p_light, RSE::LightDirecti
 		light->directional_sky_mode = p_mode;
 		RendererUtilities::bump_gi_lighting_mutation_epoch();
 		if (light->type == RSE::LIGHT_DIRECTIONAL) {
-			RendererUtilities::bump_shadow_mutation_epoch();
+			RendererUtilities::bump_static_shadow_mutation_epoch();
 		}
 	}
 }
@@ -727,7 +727,7 @@ void LightStorage::light_instance_set_transform(RID p_light_instance, const Tran
 		light_instance->transform = p_transform;
 		// RendererSceneCull already invalidates GI for visible light transforms.
 		if (light_instance->light_type == RSE::LIGHT_DIRECTIONAL) {
-			RendererUtilities::bump_shadow_mutation_epoch();
+			RendererUtilities::bump_static_shadow_mutation_epoch();
 		}
 	}
 }
@@ -3323,7 +3323,7 @@ void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits)
 		return;
 	}
 
-	RendererUtilities::bump_shadow_mutation_epoch();
+	RendererUtilities::bump_static_shadow_mutation_epoch();
 	directional_shadow.size = p_size;
 	directional_shadow.use_16_bits = p_16_bits;
 

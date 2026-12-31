@@ -1126,7 +1126,7 @@ void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, con
 			prev.water_budget_frame_ms != next.water_budget_frame_ms || prev.water_budget_target_ms != next.water_budget_target_ms ||
 			prev.world_refresh_frames != next.world_refresh_frames || prev.cascade_distribution != next.cascade_distribution) {
 		if (prev.directional_shadows != next.directional_shadows || prev.cascade_distribution != next.cascade_distribution || prev.far_leaf_cutout != next.far_leaf_cutout) {
-			RendererUtilities::bump_shadow_mutation_epoch();
+			RendererUtilities::bump_static_shadow_mutation_epoch();
 		}
 		env->unified_lighting = next;
 		RendererUtilities::bump_gi_scene_mutation_epoch();

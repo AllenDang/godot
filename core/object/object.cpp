@@ -1009,10 +1009,12 @@ Variant Object::callv(const StringName &p_method, const Array &p_args) {
 }
 
 Variant Object::callp(const StringName &p_method, const Variant **p_args, int p_argcount, Callable::CallError &r_error) {
-	const StringName metadata_class = p_method == "unreference" && is_ref_counted() ? StringName("RefCounted") : get_class_name();
-	if (!GDExtensionDeviceExit::Registry::production_metadata_engine_call_allowed(metadata_class, p_method)) {
-		r_error.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
-		return Variant();
+	if (unlikely(GDExtensionDeviceExit::Registry::is_production_metadata_entry_inline())) {
+		const StringName metadata_class = p_method == "unreference" && is_ref_counted() ? StringName("RefCounted") : get_class_name();
+		if (!GDExtensionDeviceExit::Registry::production_metadata_engine_call_allowed(metadata_class, p_method)) {
+			r_error.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
+			return Variant();
+		}
 	}
 	r_error.error = Callable::CallError::CALL_OK;
 

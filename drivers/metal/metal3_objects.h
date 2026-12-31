@@ -412,6 +412,10 @@ public:
 		Rect2i render_area;
 		bool is_rendering_entire_area = false;
 		NS::SharedPtr<MTL::RenderPassDescriptor> desc;
+		NS::SharedPtr<MTL::RenderPassDescriptor> reusable_rpd;
+		uint32_t reusable_rpd_color_mask = 0;
+		bool reusable_rpd_has_depth = false;
+		bool reusable_rpd_has_stencil = false;
 		NS::SharedPtr<MTL::RenderCommandEncoder> encoder;
 		MTL::Buffer *index_buffer = nullptr; // Buffer is owned by RDD.
 		MTL::IndexType index_type = MTL::IndexTypeUInt16;

@@ -1402,6 +1402,7 @@ public:
 	NS::SharedPtr<MTL::DepthStencilState> depth_stencil;
 
 	MDRenderShader *shader = nullptr;
+	bool has_fragment = true;
 
 	MDRenderPipeline() :
 			MDPipeline(MDPipelineType::Render) {}

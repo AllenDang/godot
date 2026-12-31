@@ -966,7 +966,7 @@ void RendererSceneCull::scenario_set_environment(RID p_scenario, RID p_environme
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
 	ERR_FAIL_NULL(scenario);
 	if (scenario->environment != p_environment) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	scenario->environment = p_environment;
 }
@@ -987,7 +987,7 @@ void RendererSceneCull::scenario_set_fallback_environment(RID p_scenario, RID p_
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
 	ERR_FAIL_NULL(scenario);
 	if (scenario->fallback_environment != p_environment) {
-		RendererUtilities::bump_shadow_mutation_epoch();
+		RendererUtilities::bump_static_shadow_mutation_epoch();
 	}
 	scenario->fallback_environment = p_environment;
 }
@@ -1161,7 +1161,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 	if (scenario != nullptr && instance->base != p_base) {
 		invalidate_instance_gi(instance, InstanceGIChange::SURFACE);
 		if (instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF) {
-			RendererUtilities::bump_shadow_mutation_epoch();
+			instance->invalidate_shadow_caster();
 		}
 	}
 
@@ -2028,7 +2028,16 @@ void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instanc
 		if (instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY || p_shadow_casting_setting == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
 			invalidate_voxel_region(instance);
 		}
-		RendererUtilities::bump_shadow_mutation_epoch();
+		if (instance->base_type != RSE::INSTANCE_PARTICLES && instance->skeleton.is_null() && instance->mesh_instance.is_null()) {
+			const InstanceGeometryData *geom = ((1u << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) ? static_cast<const InstanceGeometryData *>(instance->base_data) : nullptr;
+			if (!geom || !geom->geometry_instance || geom->geometry_instance->on_static_shadow_invalidated()) {
+				RendererUtilities::bump_static_shadow_mutation_epoch();
+			} else {
+				RendererUtilities::bump_shadow_mutation_epoch();
+			}
+		} else {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 	instance->cast_shadows = p_shadow_casting_setting;
 
@@ -3079,6 +3088,9 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		real_t radius = 0;
 		real_t soft_shadow_expand = 0;
+		real_t fixed_half_span = 0;
+		real_t fixed_mid_x = 0;
+		real_t fixed_mid_y = 0;
 		Vector3 center;
 
 		{
@@ -3089,12 +3101,28 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			}
 			center /= 8.0;
 
-			//center=x_vec*(x_max-x_min)*0.5 + y_vec*(y_max-y_min)*0.5 + z_vec*(z_max-z_min)*0.5;
-
-			for (int j = 0; j < 8; j++) {
-				real_t d = center.distance_to(endpoints[j]);
-				if (d > radius) {
-					radius = d;
+			// Compute bounding-sphere radius in local camera space (rigid camera transform preserves
+			// Euclidean distance identically) to avoid world-origin float rounding jitter that
+			// breaks bit-exact directional shadow projection equality during camera motion.
+			Vector3 local_endpoints[8];
+			if (camera_matrix.get_endpoints(Transform3D(), local_endpoints)) {
+				Vector3 local_center;
+				for (int j = 0; j < 8; j++) {
+					local_center += local_endpoints[j];
+				}
+				local_center /= 8.0;
+				for (int j = 0; j < 8; j++) {
+					real_t d = local_center.distance_to(local_endpoints[j]);
+					if (d > radius) {
+						radius = d;
+					}
+				}
+			} else {
+				for (int j = 0; j < 8; j++) {
+					real_t d = center.distance_to(endpoints[j]);
+					if (d > radius) {
+						radius = d;
+					}
 				}
 			}
 
@@ -3106,7 +3134,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 				float soft_shadow_angle = RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SIZE);
 
 				if (soft_shadow_angle > 0.0) {
-					float z_range = (z_vec.dot(center) + radius + pancake_size) - z_min_cam;
+					float z_range = 2.0f * float(radius) + float(pancake_size);
 					soft_shadow_expand = Math::tan(Math::deg_to_rad(soft_shadow_angle)) * z_range;
 
 					x_max += soft_shadow_expand;
@@ -3134,11 +3162,14 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 				fit_axis(x_min, x_max, tile_extent.x, x_min_cam, x_max_cam);
 				fit_axis(y_min, y_max, tile_extent.y, y_min_cam, y_max_cam);
 			} else {
-				const real_t unit = (radius + soft_shadow_expand) * 4.0 / texture_size;
-				x_max_cam = Math::snapped(x_vec.dot(center) + radius + soft_shadow_expand, unit);
-				x_min_cam = Math::snapped(x_vec.dot(center) - radius - soft_shadow_expand, unit);
-				y_max_cam = Math::snapped(y_vec.dot(center) + radius + soft_shadow_expand, unit);
-				y_min_cam = Math::snapped(y_vec.dot(center) - radius - soft_shadow_expand, unit);
+				fixed_half_span = radius + soft_shadow_expand;
+				const real_t unit = fixed_half_span * 4.0 / texture_size;
+				fixed_mid_x = Math::snapped(x_vec.dot(center), unit);
+				fixed_mid_y = Math::snapped(y_vec.dot(center), unit);
+				x_max_cam = fixed_mid_x + fixed_half_span;
+				x_min_cam = fixed_mid_x - fixed_half_span;
+				y_max_cam = fixed_mid_y + fixed_half_span;
+				y_min_cam = fixed_mid_y - fixed_half_span;
 			}
 		}
 
@@ -3154,16 +3185,24 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		//now that we know all ranges, we can proceed to make the light frustum planes, for culling octree
 
+		// When using fixed texel-snapped ortho cascades (!use_distribution), cull against the exact
+		// snapped ortho XY planes so sub-texel camera movement keeps the octree caster set invariant.
+		const real_t cull_x_max = use_distribution ? MAX(x_max, x_max_cam) : x_max_cam;
+		const real_t cull_x_min = use_distribution ? MIN(x_min, x_min_cam) : x_min_cam;
+		const real_t cull_y_max = use_distribution ? MAX(y_max, y_max_cam) : y_max_cam;
+		const real_t cull_y_min = use_distribution ? MIN(y_min, y_min_cam) : y_min_cam;
+		const real_t cull_z_min = use_distribution ? MIN(z_min, z_min_cam) : z_min_cam;
+
 		Plane light_frustum_planes[6] = {
 			//right/left
-			Plane(x_vec, MAX(x_max, x_max_cam)),
-			Plane(-x_vec, -MIN(x_min, x_min_cam)),
+			Plane(x_vec, cull_x_max),
+			Plane(-x_vec, -cull_x_min),
 			//top/bottom
-			Plane(y_vec, MAX(y_max, y_max_cam)),
-			Plane(-y_vec, -MIN(y_min, y_min_cam)),
+			Plane(y_vec, cull_y_max),
+			Plane(-y_vec, -cull_y_min),
 			//near/far
 			Plane(z_vec, z_max + 1e6),
-			Plane(-z_vec, -MIN(z_min, z_min_cam)),
+			Plane(-z_vec, -cull_z_min),
 		};
 		for (int p = 0; p < 6; p++) {
 			const real_t pd = light_frustum_planes[p].d;
@@ -3178,16 +3217,18 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		{
 			Projection ortho_camera;
-			real_t half_x = (x_max_cam - x_min_cam) * 0.5;
-			real_t half_y = (y_max_cam - y_min_cam) * 0.5;
+			real_t half_x = use_distribution ? (x_max_cam - x_min_cam) * 0.5 : fixed_half_span;
+			real_t half_y = use_distribution ? (y_max_cam - y_min_cam) * 0.5 : fixed_half_span;
+			real_t origin_x = use_distribution ? (x_min_cam + half_x) : fixed_mid_x;
+			real_t origin_y = use_distribution ? (y_min_cam + half_y) : fixed_mid_y;
 
 			ortho_camera.set_orthogonal(-half_x, half_x, -half_y, half_y, 0, (z_max - z_min_cam));
 
-			Vector2 uv_scale(1.0 / (x_max_cam - x_min_cam), 1.0 / (y_max_cam - y_min_cam));
+			Vector2 uv_scale(1.0 / (2.0 * half_x), 1.0 / (2.0 * half_y));
 
 			Transform3D ortho_transform;
 			ortho_transform.basis = transform.basis;
-			ortho_transform.origin = x_vec * (x_min_cam + half_x) + y_vec * (y_min_cam + half_y) + z_vec * z_max;
+			ortho_transform.origin = x_vec * origin_x + y_vec * origin_y + z_vec * z_max;
 
 			cull_shadow.cascades[i].frustum = Frustum(light_frustum_planes, 6);
 			cull_shadow.cascades[i].projection = ortho_camera;

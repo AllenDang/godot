@@ -363,6 +363,7 @@ protected:
 		NS::SharedPtr<MTL::DepthStencilState> depth_stencil;
 		SampleCount sample_count = SampleCount1;
 		MDRenderPipeline::RasterState raster_state;
+		bool has_fragment = true;
 		uint64_t last_used_tick = 0;
 	};
 
@@ -601,6 +602,11 @@ protected:
 	virtual void add_residency_set_to_main_queue(MTL::ResidencySet *p_set) = 0;
 	virtual void remove_residency_set_to_main_queue(MTL::ResidencySet *p_set) = 0;
 	NS::SharedPtr<MTL::ResidencySet> main_residency_set;
+	Mutex main_residency_mutex;
+	LocalVector<MTL::Heap *> synced_residency_heaps;
+	std::atomic<uint64_t> synced_residency_heap_gen{ 0 };
+	bool _sync_main_residency_set_slow();
+	void _release_main_residency_set();
 	GODOT_CLANG_WARNING_POP
 
 	SyncMode sync_mode = Barriers;
@@ -630,6 +636,15 @@ public:
 	Error native_call_release(uint64_t p_native_serial) override;
 	void encode_imported_resources(MTL::RenderCommandEncoder *p_enc);
 	void encode_imported_resources(MTL::ComputeCommandEncoder *p_enc);
+	_FORCE_INLINE_ bool sync_main_residency_set() {
+		if (!main_residency_set) {
+			return false;
+		}
+		if (likely(allocator != nullptr && allocator->get_heap_generation() == synced_residency_heap_gen.load(std::memory_order_acquire))) {
+			return true;
+		}
+		return _sync_main_residency_set_slow();
+	}
 	MTL::ComputePipelineState *get_scatter_copy_pipeline();
 	MTL::ComputePipelineState *get_scatter_clear_small_pipeline();
 	MTL::ComputePipelineState *get_scatter_clear_bulk_pipeline();
@@ -954,6 +969,7 @@ public:
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override final;
 	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) override final;
 	virtual bool supports_compute_batch_transfers() const override final;
+	virtual bool supports_compute_transfer_any_buffer() const override final { return supports_compute_batch_transfers(); }
 	virtual bool command_wave_status_gather(
 			CommandBufferID p_cmd_buffer,
 			BufferID p_dst_status_buffer,

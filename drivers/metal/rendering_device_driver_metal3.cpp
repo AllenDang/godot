@@ -79,6 +79,7 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 	for (MDCommandBuffer *cb : command_buffers) {
 		memdelete(cb);
 	}
+	_release_main_residency_set();
 	queue_order_event.reset();
 }
 
@@ -119,15 +120,47 @@ Error RenderingDeviceDriverMetal::initialize(uint32_t p_device_index, uint32_t p
 	Error err = _initialize(p_device_index, p_frame_count);
 	ERR_FAIL_COND_V(err, err);
 
+	// On iOS 18+ / macOS 15+ (Apple6+), attach a queue-level MTLResidencySet so
+	// every allocator heap & imported resource stays resident across all encoders
+	// without per-encoder useHeaps() IOGPUResourceList hashing.
+	if (sync_mode == Barriers && device_properties != nullptr && device_properties->features.supports_residency_sets &&
+			(OS::get_singleton() == nullptr || OS::get_singleton()->get_environment("GODOT_MTL_DISABLE_RESIDENCY_SETS") != "1")) {
+		if (__builtin_available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+			NS::SharedPtr<MTL::ResidencySetDescriptor> rdesc = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
+			rdesc->setLabel(MTLSTR("Godot Metal3 Main Residency Set"));
+			rdesc->setInitialCapacity(64);
+			NS::Error *rerr = nullptr;
+			MTL::ResidencySet *rset = device->newResidencySet(rdesc.get(), &rerr);
+			if (rset != nullptr) {
+				main_residency_set = NS::TransferPtr(rset);
+				main_residency_set->commit();
+				add_residency_set_to_main_queue(main_residency_set.get());
+				sync_main_residency_set();
+			} else if (rerr != nullptr) {
+				WARN_PRINT(vformat("Metal 3: Failed to create MTLResidencySet (%s); falling back to per-encoder useHeaps().", rerr->localizedDescription()->utf8String()));
+			}
+		}
+	}
+
 	return OK;
 }
 
 #pragma mark - Residency
 
 void RenderingDeviceDriverMetal::add_residency_set_to_main_queue(MTL::ResidencySet *p_set) {
+	if (__builtin_available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+		if (device_queue && p_set) {
+			device_queue->addResidencySet(p_set);
+		}
+	}
 }
 
 void RenderingDeviceDriverMetal::remove_residency_set_to_main_queue(MTL::ResidencySet *p_set) {
+	if (__builtin_available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+		if (device_queue && p_set) {
+			device_queue->removeResidencySet(p_set);
+		}
+	}
 }
 
 #pragma mark - Fences

@@ -40,8 +40,34 @@
 
 using namespace RendererSceneRenderImplementation;
 
+static bool _strip_non_shadow_pass_blocks(const String &p_src, String &r_out) {
+	const String guard = "if (!IN_SHADOW_PASS)\n";
+	int start = 0;
+	for (int pos = p_src.find(guard); pos >= 0; pos = p_src.find(guard, start)) {
+		r_out += p_src.substr(start, pos - start);
+		start = pos + guard.length();
+		while (start < p_src.length() && p_src[start] == '\t') {
+			++start;
+		}
+		if (start == p_src.length() || p_src[start] != '{') {
+			return false;
+		}
+		int depth = 1;
+		++start;
+		while (start < p_src.length() && depth != 0) {
+			depth += (p_src[start] == '{') - (p_src[start] == '}');
+			++start;
+		}
+		if (depth != 0) {
+			return false;
+		}
+	}
+	r_out += p_src.substr(start);
+	return true;
+}
+
 bool SceneShaderAngeUnified::ShaderData::collect_static_shadow_inputs(const ShaderCompiler::GeneratedCode &p_code) {
-	if (uses_shared_shadow_material() || uses_camera_dependent_vertex() || uses_vertex_time || uses_point_size ||
+	if (uses_shared_shadow_material() || uses_camera_dependent_vertex() || shadow_pass_uses_time || uses_point_size ||
 			uses_particle_trails || uses_screen_texture || uses_depth_texture || uses_normal_texture || single_layer_water ||
 			uses_water_linear_depth || uses_custom_light || uses_shadow_to_opacity || stencil_enabled || writes_depth ||
 			uses_alpha_clip || uses_alpha_antialiasing || uses_depth_prepass_alpha || wireframe || p_code.uses_global_textures) {
@@ -56,31 +82,11 @@ bool SceneShaderAngeUnified::ShaderData::collect_static_shadow_inputs(const Shad
 	// Whole-material flags include the color pass. Inspect the compiler's comment-free
 	// output, keeping every helper and both sides of any unrecognized condition.
 	// Only an exact braced negative shadow test is dead in SHADOW_PASS.
-	const String guard = "if (!IN_SHADOW_PASS)\n";
 	String body = p_code.stage_globals[ShaderCompiler::STAGE_VERTEX] + p_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT];
 	for (const auto &stage : p_code.code) {
-		const String &src = stage.value;
-		int start = 0;
-		for (int pos = src.find(guard); pos >= 0; pos = src.find(guard, start)) {
-			body += src.substr(start, pos - start);
-			start = pos + guard.length();
-			while (start < src.length() && src[start] == '\t') {
-				++start;
-			}
-			if (start == src.length() || src[start] != '{') {
-				return false;
-			}
-			int depth = 1;
-			++start;
-			while (start < src.length() && depth != 0) {
-				depth += (src[start] == '{') - (src[start] == '}');
-				++start;
-			}
-			if (depth != 0) {
-				return false;
-			}
+		if (!_strip_non_shadow_pass_blocks(stage.value, body)) {
+			return false;
 		}
-		body += src.substr(start);
 	}
 	// These are the spatial builtin expansions registered in init(), including
 	// TIME and EXPOSURE (scene_data_block), camera, screen and engine samplers.
@@ -166,6 +172,8 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_sss = false;
 	uses_transmittance = false;
 	uses_time = false;
+	uses_instance_id = false;
+	shadow_pass_uses_time = false;
 	uses_vertex_view_or_projection = false;
 	uses_override_position = false;
 	uses_z_clip_scale = false;
@@ -254,6 +262,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.usage_flag_pointers["MAIN_CAM_INV_VIEW_MATRIX"] = &external_input;
 	actions.usage_flag_pointers["EXPOSURE"] = &external_input;
 	actions.usage_flag_pointers["TIME"] = &uses_time;
+	actions.usage_flag_pointers["INSTANCE_ID"] = &uses_instance_id;
 	actions.usage_flag_pointers["ROUGHNESS"] = &uses_roughness;
 	actions.usage_flag_pointers["NORMAL"] = &uses_normal;
 	actions.usage_flag_pointers["NORMAL_MAP"] = &uses_normal_map;
@@ -429,6 +438,33 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	}
 
 	uses_blend_alpha = blend_mode_uses_blend_alpha(BlendMode(blend_mode));
+	{
+		// Exact lossless shadow-pass TIME check: animated varyings or vertex transforms
+		// that live strictly inside `if (!IN_SHADOW_PASS) { ... }` are dead in shadow pass.
+		const bool shadow_frag = uses_discard || uses_alpha_clip || uses_alpha_antialiasing || uses_depth_prepass_alpha || writes_depth;
+		const bool shadow_vert = uses_vertex || uses_camera_dependent_vertex() || uses_point_size || uses_particle_trails;
+		const bool check_vert = uses_vertex_time && (shadow_vert || shadow_frag);
+		const bool check_frag = uses_fragment_time && shadow_frag;
+		if (!check_vert && !check_frag) {
+			shadow_pass_uses_time = false;
+		} else {
+			String live_shadow_code;
+			bool strip_ok = true;
+			if (check_vert) {
+				live_shadow_code += gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX];
+				if (gen_code.code.has("vertex")) {
+					strip_ok &= _strip_non_shadow_pass_blocks(gen_code.code["vertex"], live_shadow_code);
+				}
+			}
+			if (strip_ok && check_frag) {
+				live_shadow_code += gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT];
+				if (gen_code.code.has("fragment")) {
+					strip_ok &= _strip_non_shadow_pass_blocks(gen_code.code["fragment"], live_shadow_code);
+				}
+			}
+			shadow_pass_uses_time = !strip_ok || live_shadow_code.contains("scene_time");
+		}
+	}
 	static_shadow = collect_static_shadow_inputs(gen_code);
 	if (version.is_valid()) {
 		native_features_need_inverse = uses_inverse_model_matrix || uses_alpha_hash;
@@ -1835,7 +1871,7 @@ void SceneShaderAngeUnified::init(const String p_defines, bool p_disable_ubersha
 		actions.default_filter = ShaderLanguage::FILTER_LINEAR_MIPMAP;
 		actions.default_repeat = ShaderLanguage::REPEAT_ENABLE;
 		actions.global_buffer_array_variable = "global_shader_uniforms.data";
-		actions.instance_uniform_index_variable = "instances.data[draw_call.instance_index].instance_uniforms_ofs";
+		actions.instance_uniform_index_variable = "instances.data[instance_index_interp].instance_uniforms_ofs";
 
 		actions.apply_luminance_multiplier = true;
 		actions.check_multiview_samplers = true;

@@ -567,6 +567,13 @@ public:
 
 		void invalidate_shadow_caster() const {
 			if (cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF && ((1u << base_type) & RSE::INSTANCE_GEOMETRY_MASK)) {
+				if (base_type != RSE::INSTANCE_PARTICLES && skeleton.is_null() && mesh_instance.is_null()) {
+					const InstanceGeometryData *geom = static_cast<const InstanceGeometryData *>(base_data);
+					if (!geom || !geom->geometry_instance || geom->geometry_instance->on_static_shadow_invalidated()) {
+						RendererUtilities::bump_static_shadow_mutation_epoch();
+						return;
+					}
+				}
 				RendererUtilities::bump_shadow_mutation_epoch();
 			}
 		}

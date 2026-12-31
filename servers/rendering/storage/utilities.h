@@ -210,6 +210,19 @@ public:
 		shadow_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
 	}
 
+	// Static directional shadow cache epoch: bumped only by mutations that can
+	// alter cached static shadow depth (directional light / shader / texture /
+	// mesh / environment / cached static caster mutations), never by animated
+	// skeletons, blend-shape mesh instances, particles, or dynamic transforms.
+	static inline std::atomic<uint64_t> static_shadow_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_static_shadow_mutation_epoch() {
+		return static_shadow_mutation_epoch.load(std::memory_order_relaxed);
+	}
+	_FORCE_INLINE_ static void bump_static_shadow_mutation_epoch() {
+		static_shadow_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+		shadow_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
+
 	static inline std::atomic<uint64_t> rsm_mutation_epoch{ 1u };
 	_FORCE_INLINE_ static uint64_t get_rsm_mutation_epoch() {
 		return rsm_mutation_epoch.load(std::memory_order_relaxed);

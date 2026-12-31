@@ -1895,7 +1895,8 @@ void gdextension_dictionary_set_typed(GDExtensionTypePtr p_self, GDExtensionVari
 
 static void gdextension_object_method_bind_call(GDExtensionMethodBindPtr p_method_bind, GDExtensionObjectPtr p_instance, const GDExtensionConstVariantPtr *p_args, GDExtensionInt p_arg_count, GDExtensionUninitializedVariantPtr r_return, GDExtensionCallError *r_error) {
 	const MethodBind *mb = reinterpret_cast<const MethodBind *>(p_method_bind);
-	if (!GDExtensionDeviceExit::Registry::production_metadata_engine_call_allowed(mb->get_instance_class(), mb->get_name())) {
+	if (unlikely(GDExtensionDeviceExit::Registry::is_production_metadata_entry_inline()) &&
+			!GDExtensionDeviceExit::Registry::production_metadata_engine_call_allowed(mb->get_instance_class(), mb->get_name())) {
 		memnew_placement(r_return, Variant);
 		if (r_error) {
 			*r_error = { GDEXTENSION_CALL_ERROR_INVALID_METHOD, 0, 0 };
@@ -1918,7 +1919,8 @@ static void gdextension_object_method_bind_call(GDExtensionMethodBindPtr p_metho
 
 static void gdextension_object_method_bind_ptrcall(GDExtensionMethodBindPtr p_method_bind, GDExtensionObjectPtr p_instance, const GDExtensionConstTypePtr *p_args, GDExtensionTypePtr p_ret) {
 	const MethodBind *mb = reinterpret_cast<const MethodBind *>(p_method_bind);
-	if (!GDExtensionDeviceExit::Registry::production_metadata_engine_call_allowed(mb->get_instance_class(), mb->get_name())) {
+	if (unlikely(GDExtensionDeviceExit::Registry::is_production_metadata_entry_inline()) &&
+			!GDExtensionDeviceExit::Registry::production_metadata_engine_call_allowed(mb->get_instance_class(), mb->get_name())) {
 		// ptrcall has no Error channel. Return a valid empty native value and
 		// the original Core binding diagnostic, without entering the method.
 		if (mb->has_return() && p_ret) {

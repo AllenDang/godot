@@ -1755,7 +1755,7 @@ Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_
 		}
 		RDG::RecordHandle handle;
 		bool use_compute_bda_update = driver->supports_compute_batch_transfers() &&
-				p_buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT);
+				(driver->supports_compute_transfer_any_buffer() || p_buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT));
 		if (use_compute_bda_update) {
 			uint64_t total_copy_bytes = 0u;
 			for (uint32_t i = 0; i < command_buffer_copies_vector.size(); ++i) {

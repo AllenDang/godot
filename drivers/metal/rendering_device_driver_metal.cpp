@@ -924,6 +924,7 @@ RDD::AliasingPoolID RenderingDeviceDriverMetal::aliasing_pool_create(uint64_t p_
 		return AliasingPoolID();
 	}
 	if (main_residency_set) {
+		MutexLock lock(main_residency_mutex);
 		main_residency_set->addAllocation(heap);
 		main_residency_set->commit();
 	}
@@ -940,6 +941,7 @@ void RenderingDeviceDriverMetal::aliasing_pool_free(AliasingPoolID p_pool) {
 	}
 	if (pool_info->heap) {
 		if (main_residency_set) {
+			MutexLock lock(main_residency_mutex);
 			main_residency_set->removeAllocation(pool_info->heap);
 			main_residency_set->commit();
 		}
@@ -1013,6 +1015,7 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create_from_extension(uint64_
 	}
 
 	if (main_residency_set) {
+		MutexLock lock(main_residency_mutex);
 		main_residency_set->addAllocation(tex_info->texture.get());
 		main_residency_set->commit();
 	}
@@ -1134,6 +1137,7 @@ void RenderingDeviceDriverMetal::texture_free(TextureID p_texture) {
 		imported_textures_count.store(imported_textures.size(), std::memory_order_release);
 
 		if (main_residency_set) {
+			MutexLock lock(main_residency_mutex);
 			main_residency_set->removeAllocation(tex_info->texture.get());
 			main_residency_set->commit();
 		}
@@ -7844,6 +7848,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			pipeline->depth_stencil = cached->depth_stencil;
 			pipeline->sample_count = cached->sample_count;
 			pipeline->raster_state = cached->raster_state;
+			pipeline->has_fragment = cached->has_fragment;
 			pipeline->shader = shader;
 			render_pso_cache_hits.fetch_add(1, std::memory_order_relaxed);
 			total_render_pso_cache_hits.fetch_add(1, std::memory_order_relaxed);
@@ -8315,6 +8320,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
 	}
 	pipeline->shader = shader;
+	pipeline->has_fragment = (desc->fragmentFunction() != nullptr);
 
 	if (error != nullptr || !pipeline->state) {
 		if (!archive_fail_on_miss) {
@@ -8363,6 +8369,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		entry.depth_stencil = pipeline->depth_stencil;
 		entry.sample_count = pipeline->sample_count;
 		entry.raster_state = pipeline->raster_state;
+		entry.has_fragment = pipeline->has_fragment;
 		entry.last_used_tick = ++render_pso_cache_lru_clock;
 		failed_render_pso_keys.erase(cache_key);
 		render_pso_cache.insert(std::move(cache_key), std::move(entry));
@@ -9872,6 +9879,86 @@ void RenderingDeviceDriverMetal::encode_imported_resources(MTL::ComputeCommandEn
 	if (!imported_textures.is_empty()) {
 		p_enc->useResources((const MTL::Resource *const *)imported_textures.ptr(), imported_textures.size(), MTL::ResourceUsageRead);
 	}
+}
+
+bool RenderingDeviceDriverMetal::_sync_main_residency_set_slow() {
+	if (!main_residency_set || allocator == nullptr) {
+		return false;
+	}
+	if (__builtin_available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+		MutexLock lock(main_residency_mutex);
+		if (!main_residency_set) {
+			return false;
+		}
+		const uint64_t current_gen = allocator->get_heap_generation();
+		if (current_gen == synced_residency_heap_gen.load(std::memory_order_relaxed)) {
+			return true;
+		}
+		LocalVector<MTL::Heap *> curr_heaps;
+		const uint64_t fetched_gen = allocator->get_heaps(curr_heaps);
+		bool changed = false;
+
+		// Remove evicted heaps first (keeping retained ref valid through removeAllocation).
+		for (uint32_t i = 0; i < synced_residency_heaps.size(); ++i) {
+			MTL::Heap *old_h = synced_residency_heaps[i];
+			bool still_present = false;
+			for (uint32_t j = 0; j < curr_heaps.size(); ++j) {
+				if (curr_heaps[j] == old_h) {
+					still_present = true;
+					break;
+				}
+			}
+			if (!still_present) {
+				main_residency_set->removeAllocation(old_h);
+				old_h->release();
+				changed = true;
+			}
+		}
+
+		// Add newly created heaps and retain our tracking refs.
+		LocalVector<MTL::Heap *> next_tracked;
+		next_tracked.reserve(curr_heaps.size());
+		for (uint32_t j = 0; j < curr_heaps.size(); ++j) {
+			MTL::Heap *h = curr_heaps[j];
+			bool existed = false;
+			for (uint32_t i = 0; i < synced_residency_heaps.size(); ++i) {
+				if (synced_residency_heaps[i] == h) {
+					existed = true;
+					break;
+				}
+			}
+			if (!existed) {
+				h->retain();
+				main_residency_set->addAllocation(h);
+				changed = true;
+			}
+			next_tracked.push_back(h);
+		}
+		synced_residency_heaps = std::move(next_tracked);
+		if (changed) {
+			main_residency_set->commit();
+		}
+		synced_residency_heap_gen.store(fetched_gen, std::memory_order_release);
+		return true;
+	}
+	return false;
+}
+
+void RenderingDeviceDriverMetal::_release_main_residency_set() {
+	MutexLock lock(main_residency_mutex);
+	if (main_residency_set) {
+		if (__builtin_available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+			remove_residency_set_to_main_queue(main_residency_set.get());
+		}
+		main_residency_set.reset();
+	}
+	for (uint32_t i = 0; i < synced_residency_heaps.size(); ++i) {
+		if (synced_residency_heaps[i] != nullptr) {
+			synced_residency_heaps[i]->release();
+		}
+	}
+	synced_residency_heaps.clear();
+	synced_residency_heap_gen.store(0, std::memory_order_release);
 }
 
 void RenderingDeviceDriverMetal::_ensure_scatter_transfer_pipelines_initialized() {
