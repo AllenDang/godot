@@ -2906,7 +2906,7 @@ void main() {
 						index -= type == 0u ? 0u : type == 1u ? omni_count
 															  : omni_count + spot_count;
 						uvec2 indices = type == 0u ? instances.data[instance_index].omni_lights : type == 1u ? instances.data[instance_index].spot_lights
-																													   : instances.data[instance_index].area_lights;
+																											 : instances.data[instance_index].area_lights;
 						light_index = (indices[index >> 2u] >> ((index & 3u) * 8u)) & 255u;
 						if (light_index == 255u) {
 							continue;
