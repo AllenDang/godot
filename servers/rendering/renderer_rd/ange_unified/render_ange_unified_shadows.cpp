@@ -849,7 +849,6 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			}
 			uint32_t copy_count = 0;
 			uint32_t full_copy_count = 0;
-			uint32_t partial_copy_count = 0;
 			auto *mesh_storage = RendererRD::MeshStorage::get_singleton();
 
 			PackedVector3Array flora_shadow_bounds;
@@ -1203,8 +1202,6 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 						copy_count++;
 						if (info.restore_rect == info.rect) {
 							full_copy_count++;
-						} else {
-							partial_copy_count++;
 						}
 					}
 				}
