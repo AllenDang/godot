@@ -31,6 +31,7 @@
 #include "mesh_storage.h"
 
 #include "core/io/marshalls.h"
+#include "core/object/callable_mp.h"
 #ifdef TESTS_ENABLED
 #include "core/os/os.h"
 
@@ -1836,21 +1837,34 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 
 void MeshStorage::_mesh_surface_dispose(Mesh::Surface *p_surface) {
 	Mesh::Surface &s = *p_surface;
+	RD *rd = RD::get_singleton();
+	RenderingServer *rs = RenderingServer::get_singleton();
+	const bool on_render_thread = !rs || rs->is_on_render_thread();
+	auto free_rd_rid = [&](RID p_rid) {
+		if (!rd || !p_rid.is_valid()) {
+			return;
+		}
+		if (on_render_thread) {
+			rd->free_rid(p_rid);
+		} else {
+			rs->call_on_render_thread(callable_mp(rd, &RD::free_rid).bind(p_rid));
+		}
+	};
 
 	if (s.vertex_buffer.is_valid() && !s.external) {
-		RD::get_singleton()->free_rid(s.vertex_buffer); // Clears arrays as dependency automatically, including all versions.
+		free_rd_rid(s.vertex_buffer); // Clears arrays as dependency automatically, including all versions.
 	}
 	if (s.attribute_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(s.attribute_buffer);
+		free_rd_rid(s.attribute_buffer);
 	}
 	if (s.skin_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(s.skin_buffer);
+		free_rd_rid(s.skin_buffer);
 	}
 	if (s.versions) {
 		if (s.external) {
 			for (uint32_t j = 0; j < s.version_count; j++) {
 				if (s.versions[j].vertex_array.is_valid()) {
-					RD::get_singleton()->free_rid(s.versions[j].vertex_array);
+					free_rd_rid(s.versions[j].vertex_array);
 				}
 			}
 		}
@@ -1858,20 +1872,20 @@ void MeshStorage::_mesh_surface_dispose(Mesh::Surface *p_surface) {
 	}
 
 	if (s.index_buffer.is_valid() && !s.external) {
-		RD::get_singleton()->free_rid(s.index_buffer);
+		free_rd_rid(s.index_buffer);
 	}
 
 	if (s.lod_count) {
 		for (uint32_t j = 0; j < s.lod_count; j++) {
 			if (s.lods[j].index_buffer.is_valid()) {
-				RD::get_singleton()->free_rid(s.lods[j].index_buffer);
+				free_rd_rid(s.lods[j].index_buffer);
 			}
 		}
 		memdelete_arr(s.lods);
 	}
 
 	if (s.blend_shape_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(s.blend_shape_buffer);
+		free_rd_rid(s.blend_shape_buffer);
 	}
 
 	memdelete(p_surface);

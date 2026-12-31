@@ -958,19 +958,49 @@ TEST_CASE("[ShaderRD][ParticlesExternalGuard] Lazy MODE_VALIDATE* compile comple
 	ParticlesExternalGuardIndexed144 guard_144;
 	const Error g_err = guard.prepare_pipelines_standalone_rd();
 	const Error g144_err = guard_144.prepare_pipelines_standalone_rd();
-	if (g_err != OK || g144_err != OK) {
-		const String dev_name = target_rd->get_device_name();
-		if (dev_name.to_lower().contains("paravirtual") || !dev_name.contains("Apple M")) {
-			MESSAGE("Skipping Metal external guard compile test on non-Tier2/virtual GPU: ", dev_name);
-		} else {
-			CHECK_EQ(g_err, OK);
-			CHECK_EQ(g144_err, OK);
-		}
-	} else {
+	if (g_err == OK && g144_err == OK) {
 		// Hold RD::_thread_safe_ on the calling render thread (matching
 		// production_finalize_output() holding it across get_pipeline(VALIDATE*)).
-		// Previously, version_start_group_compile + version_finish_group_compile
-		// hopped to WorkerThreadPool and deadlocked permanently on _THREAD_SAFE_METHOD_.
+		// Wave 8.1 Fix A: uncompiled MODE_VALIDATE* lookups are strictly non-blocking,
+		// return RID(), and enqueue background prewarm instead of stalling or deadlocking.
+		CHECK_FALSE(guard.has_pending_validate_prewarm());
+		CHECK_FALSE(guard_144.has_pending_validate_prewarm());
+		TestShaderCompilePolicyAccess::lock_rd_thread_safe(target_rd);
+		const RID miss_guard_shader = guard.get_shader(ParticlesExternalGuard::VALIDATE);
+		const RID miss_guard_pipe = guard.get_pipeline(ParticlesExternalGuard::VALIDATE);
+		const RID miss_guard144_shader = guard_144.get_shader(ParticlesExternalGuardIndexed144::VALIDATE);
+		const RID miss_guard144_pipe = guard_144.get_pipeline(ParticlesExternalGuardIndexed144::VALIDATE);
+		TestShaderCompilePolicyAccess::unlock_rd_thread_safe(target_rd);
+
+		CHECK(miss_guard_shader.is_null());
+		CHECK(miss_guard_pipe.is_null());
+		CHECK(miss_guard144_shader.is_null());
+		CHECK(miss_guard144_pipe.is_null());
+		CHECK(guard.has_pending_validate_prewarm());
+		CHECK(guard_144.has_pending_validate_prewarm());
+		CHECK_FALSE(guard.is_validate_mode_failed(ParticlesExternalGuard::VALIDATE));
+		CHECK_FALSE(guard_144.is_validate_mode_failed(ParticlesExternalGuardIndexed144::VALIDATE));
+
+		// Requested-only async prewarm completes ONLY VALIDATE (not unrequested modes).
+		bool guard_done = false;
+		bool guard144_done = false;
+		for (int iter = 0; iter < 5000 && (!guard_done || !guard144_done); ++iter) {
+			if (!guard_done && guard.step_post_ready_validate_prewarm(false) == ParticlesExternalGuard::AsyncStepStatus::COMPLETED) {
+				guard_done = true;
+			}
+			if (!guard144_done && guard_144.step_post_ready_validate_prewarm(false) == ParticlesExternalGuardIndexed144::AsyncStepStatus::COMPLETED) {
+				guard144_done = true;
+			}
+			OS::get_singleton()->delay_usec(1000);
+		}
+		CHECK(guard_done);
+		CHECK(guard144_done);
+		CHECK_EQ(guard.get_prewarm_completed_validate_mask(), 1u << uint32_t(ParticlesExternalGuard::VALIDATE));
+		CHECK_EQ(guard_144.get_prewarm_completed_validate_mask(), 1u << uint32_t(ParticlesExternalGuardIndexed144::VALIDATE));
+		CHECK_FALSE(guard.has_pending_validate_prewarm());
+		CHECK_FALSE(guard_144.has_pending_validate_prewarm());
+
+		// Once compiled asynchronously, reads succeed cleanly even while RD::_thread_safe_ is held.
 		TestShaderCompilePolicyAccess::lock_rd_thread_safe(target_rd);
 		const RID guard_validate_shader = guard.get_shader(ParticlesExternalGuard::VALIDATE);
 		const RID guard_validate_pipe = guard.get_pipeline(ParticlesExternalGuard::VALIDATE);
@@ -986,6 +1016,14 @@ TEST_CASE("[ShaderRD][ParticlesExternalGuard] Lazy MODE_VALIDATE* compile comple
 		// Calling again hits the cached path cleanly.
 		CHECK_EQ(guard.get_pipeline(ParticlesExternalGuard::VALIDATE), guard_validate_pipe);
 		CHECK_EQ(guard_144.get_pipeline(ParticlesExternalGuardIndexed144::VALIDATE), guard144_validate_pipe);
+	} else {
+		const String dev_name = target_rd->get_device_name();
+		if (dev_name.to_lower().contains("paravirtual") || !dev_name.contains("Apple M")) {
+			MESSAGE("Skipping Metal external guard compile test on non-Tier2/virtual GPU: ", dev_name);
+		} else {
+			CHECK_EQ(g_err, OK);
+			CHECK_EQ(g144_err, OK);
+		}
 	}
 
 	if (g_err == OK) {
@@ -1096,6 +1134,221 @@ TEST_CASE("[Wave8][MetalCache] Compute archive reopen policy, 4-layer overflow s
 
 	DirAccess::remove_absolute(gen1_path);
 	DirAccess::remove_absolute(root);
+}
+
+TEST_CASE("[Wave8][ParticlesExternalGuard] Post-ready async MODE_VALIDATE* prewarm is non-blocking for startup status and deadlock-safe") {
+	using RendererRD::DeferredShaderWarmup;
+	using RendererRD::ParticlesExternalGuard;
+	using RendererRD::ParticlesExternalGuardIndexed144;
+
+	CHECK_EQ(ParticlesExternalGuard::GROUP_COUNT, 2u);
+	CHECK_EQ(ParticlesExternalGuardIndexed144::GROUP_COUNT, 2u);
+
+	// Verify optional_post_ready task does NOT block DeferredShaderWarmup::get_status() `done`,
+	// and runs strictly AFTER required tasks even when registered BEFORE them.
+	DeferredShaderWarmup warmup;
+	warmup.set_startup_defer_frames(0);
+	std::atomic<int> optional_steps{ 0 };
+	std::atomic<int> required_steps{ 0 };
+
+	DeferredShaderWarmup::TaskCallbacks opt_cb;
+	opt_cb.name = "OptPostReady";
+	opt_cb.optional_post_ready = true;
+	opt_cb.userdata = &optional_steps;
+	opt_cb.step_fn = [](void *p_ud, bool) {
+		auto *cnt = static_cast<std::atomic<int> *>(p_ud);
+		return cnt->fetch_add(1, std::memory_order_acq_rel) >= 1
+				? DeferredShaderWarmup::StepResult::DONE
+				: DeferredShaderWarmup::StepResult::IN_PROGRESS;
+	};
+	opt_cb.progress_fn = [](void *) { return DeferredShaderWarmup::Progress{ 0u, 6u, false }; };
+	warmup.register_task(opt_cb);
+
+	DeferredShaderWarmup::TaskCallbacks required_cb;
+	required_cb.name = "Req";
+	required_cb.userdata = &required_steps;
+	required_cb.step_fn = [](void *p_ud, bool) {
+		auto *cnt = static_cast<std::atomic<int> *>(p_ud);
+		return cnt->fetch_add(1, std::memory_order_acq_rel) >= 0
+				? DeferredShaderWarmup::StepResult::DONE
+				: DeferredShaderWarmup::StepResult::IN_PROGRESS;
+	};
+	required_cb.progress_fn = [](void *) { return DeferredShaderWarmup::Progress{ 1u, 1u, true }; };
+	warmup.register_task(required_cb);
+
+	bool done = false;
+	uint32_t completed = 0;
+	uint32_t total = 0;
+	bool paused = false;
+	CHECK(warmup.get_status(done, completed, total, paused));
+	CHECK(done);
+	CHECK_EQ(completed, 1u);
+	CHECK_EQ(total, 1u);
+
+	warmup.step(false);
+	CHECK_EQ(required_steps.load(std::memory_order_acquire), 1);
+	CHECK_EQ(optional_steps.load(std::memory_order_acquire), 1);
+	warmup.step(false);
+	CHECK_EQ(optional_steps.load(std::memory_order_acquire), 2);
+	warmup.shutdown_and_wait();
+
+	// Verify DeferredShaderWarmup priority ordering: optional_post_ready tasks with
+	// has_priority_work() == true run strictly BEFORE unrequested optional tasks even
+	// when registered later.
+	{
+		DeferredShaderWarmup prio_warmup;
+		prio_warmup.set_startup_defer_frames(0);
+		std::atomic<int> unrequested_steps{ 0 };
+		std::atomic<int> priority_steps{ 0 };
+
+		DeferredShaderWarmup::TaskCallbacks unreq_cb;
+		unreq_cb.name = "UnreqGuard";
+		unreq_cb.optional_post_ready = true;
+		unreq_cb.userdata = &unrequested_steps;
+		unreq_cb.has_priority_work = [](void *) { return false; };
+		unreq_cb.step_fn = [](void *p_ud, bool) {
+			static_cast<std::atomic<int> *>(p_ud)->fetch_add(1, std::memory_order_acq_rel);
+			return DeferredShaderWarmup::StepResult::IDLE;
+		};
+		prio_warmup.register_task(unreq_cb);
+
+		DeferredShaderWarmup::TaskCallbacks prio_cb;
+		prio_cb.name = "PrioGuard144";
+		prio_cb.optional_post_ready = true;
+		prio_cb.userdata = &priority_steps;
+		prio_cb.has_priority_work = [](void *p_ud) {
+			return static_cast<std::atomic<int> *>(p_ud)->load(std::memory_order_acquire) == 0;
+		};
+		prio_cb.step_fn = [](void *p_ud, bool) {
+			static_cast<std::atomic<int> *>(p_ud)->fetch_add(1, std::memory_order_acq_rel);
+			return DeferredShaderWarmup::StepResult::IDLE;
+		};
+		prio_warmup.register_task(prio_cb);
+
+		prio_warmup.step(false);
+		CHECK_EQ(priority_steps.load(std::memory_order_acquire), 1);
+		CHECK_EQ(unrequested_steps.load(std::memory_order_acquire), 0);
+
+		// Re-triggering works cleanly because IDLE never marked the entry finished.
+		priority_steps.store(0, std::memory_order_release);
+		prio_warmup.step(false);
+		CHECK_EQ(priority_steps.load(std::memory_order_acquire), 1);
+		CHECK_EQ(unrequested_steps.load(std::memory_order_acquire), 0);
+
+		// mark_high_priority_pending() is lock-free and never invokes step_fn inline, while
+		// setting high_priority_requested so the next end_frame() bypasses startup_defer_frames (5).
+		std::atomic<int> async_steps{ 0 };
+		DeferredShaderWarmup async_warmup;
+		async_warmup.set_startup_defer_frames(5u);
+		DeferredShaderWarmup::TaskCallbacks async_cb;
+		async_cb.name = "AsyncHighPrio";
+		async_cb.optional_post_ready = true;
+		async_cb.userdata = &async_steps;
+		async_cb.has_priority_work = [](void *p_ud) {
+			return static_cast<std::atomic<int> *>(p_ud)->load(std::memory_order_acquire) == 0;
+		};
+		async_cb.step_fn = [](void *p_ud, bool) {
+			static_cast<std::atomic<int> *>(p_ud)->fetch_add(1, std::memory_order_acq_rel);
+			return DeferredShaderWarmup::StepResult::IDLE;
+		};
+		async_warmup.register_task(async_cb);
+		async_warmup.mark_high_priority_pending();
+		CHECK_EQ(async_steps.load(std::memory_order_acquire), 0);
+		async_warmup.on_frame_presented();
+		CHECK_EQ(async_steps.load(std::memory_order_acquire), 1);
+		async_warmup.shutdown_and_wait();
+
+		prio_warmup.shutdown_and_wait();
+	}
+
+	// Real Metal RD test: requested-only prewarm compiles ONLY VALIDATE_NO_MOTION,
+	// allows later re-triggering for a new mode, and serves reads while RD::_thread_safe_ is held.
+	RenderingContextDriverMetal *ctx = nullptr;
+	RenderingDevice *owned_rd = nullptr;
+	RenderingDevice *target_rd = RenderingDevice::get_singleton();
+	if (target_rd == nullptr) {
+		ctx = memnew(RenderingContextDriverMetal);
+		REQUIRE_EQ(ctx->initialize(), OK);
+		owned_rd = memnew(RenderingDevice);
+		REQUIRE_EQ(owned_rd->initialize(ctx, DisplayServerEnums::INVALID_WINDOW_ID), OK);
+		target_rd = owned_rd;
+	}
+
+	ParticlesExternalGuard guard;
+	const Error g_err = guard.prepare_pipelines_standalone_rd();
+	if (g_err != OK) {
+		const String dev_name = target_rd->get_device_name();
+		if (dev_name.to_lower().contains("paravirtual") || !dev_name.contains("Apple M")) {
+			MESSAGE("Skipping Metal external guard async prewarm test on non-Tier2/virtual GPU: ", dev_name);
+		} else {
+			CHECK_EQ(g_err, OK);
+		}
+		if (owned_rd != nullptr) {
+			owned_rd->finalize();
+			memdelete(owned_rd);
+			memdelete(ctx);
+		}
+		return;
+	}
+
+	// With zero requests, step_post_ready_validate_prewarm() compiles nothing speculatively.
+	CHECK_FALSE(guard.has_pending_validate_prewarm());
+	CHECK_EQ(guard.step_post_ready_validate_prewarm(false), ParticlesExternalGuard::AsyncStepStatus::COMPLETED);
+	CHECK_EQ(guard.get_prewarm_completed_validate_mask(), 0u);
+
+	guard.request_validate_prewarm(1u << uint32_t(ParticlesExternalGuard::VALIDATE_NO_MOTION));
+	CHECK(guard.has_pending_validate_prewarm());
+
+	bool completed_prewarm = false;
+	for (int iter = 0; iter < 5000; ++iter) {
+		const ParticlesExternalGuard::AsyncStepStatus st = guard.step_post_ready_validate_prewarm(false);
+		if (st == ParticlesExternalGuard::AsyncStepStatus::COMPLETED) {
+			completed_prewarm = true;
+			break;
+		}
+		if (st == ParticlesExternalGuard::AsyncStepStatus::FAILED) {
+			break;
+		}
+		OS::get_singleton()->delay_usec(1000);
+	}
+	CHECK(completed_prewarm);
+	CHECK_EQ(guard.get_prewarm_completed_validate_mask(), 1u << uint32_t(ParticlesExternalGuard::VALIDATE_NO_MOTION));
+	CHECK_FALSE(guard.has_pending_validate_prewarm());
+
+	// Re-trigger with a newly requested bit: compiles ONLY that additional mode.
+	guard.request_validate_prewarm(1u << uint32_t(ParticlesExternalGuard::VALIDATE_AUX));
+	CHECK(guard.has_pending_validate_prewarm());
+	bool completed_retrigger = false;
+	for (int iter = 0; iter < 5000; ++iter) {
+		const ParticlesExternalGuard::AsyncStepStatus st = guard.step_post_ready_validate_prewarm(false);
+		if (st == ParticlesExternalGuard::AsyncStepStatus::COMPLETED) {
+			completed_retrigger = true;
+			break;
+		}
+		if (st == ParticlesExternalGuard::AsyncStepStatus::FAILED) {
+			break;
+		}
+		OS::get_singleton()->delay_usec(1000);
+	}
+	CHECK(completed_retrigger);
+	const uint32_t expected_mask = (1u << uint32_t(ParticlesExternalGuard::VALIDATE_NO_MOTION)) | (1u << uint32_t(ParticlesExternalGuard::VALIDATE_AUX));
+	CHECK_EQ(guard.get_prewarm_completed_validate_mask(), expected_mask);
+
+	TestShaderCompilePolicyAccess::lock_rd_thread_safe(target_rd);
+	const RID warm_pipe = guard.get_pipeline(ParticlesExternalGuard::VALIDATE_NO_MOTION);
+	const RID cold_pipe = guard.get_pipeline(ParticlesExternalGuard::VALIDATE_INSTANCE64);
+	TestShaderCompilePolicyAccess::unlock_rd_thread_safe(target_rd);
+	CHECK(warm_pipe.is_valid());
+	CHECK(cold_pipe.is_null());
+	CHECK(guard.has_pending_validate_prewarm());
+
+	guard.request_cancel_and_wait_async();
+	CHECK_EQ(guard.release_pipelines_standalone_rd(), OK);
+	if (owned_rd != nullptr) {
+		owned_rd->finalize();
+		memdelete(owned_rd);
+		memdelete(ctx);
+	}
 }
 #endif
 

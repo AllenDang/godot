@@ -71,6 +71,9 @@ public:
 		MODE_FLAG_NO_MOTION = 1u << 1,
 		MODE_FLAGS_MASK = 0x03u,
 	};
+	static constexpr uint32_t ALL_VALIDATE_MODES_MASK =
+			(1u << uint32_t(VALIDATE)) |
+			(1u << uint32_t(VALIDATE_NO_MOTION));
 	static constexpr bool is_fused_mode(Mode p_mode) {
 		return p_mode >= INIT_FINALIZE && p_mode < MODE_COUNT;
 	}
@@ -217,6 +220,19 @@ private:
 	std::atomic<uint32_t> completed_groups_atomic{ 0 };
 	std::atomic<bool> terminal_done_atomic{ false };
 	std::atomic<int> terminal_error_atomic{ int(ERR_UNCONFIGURED) };
+	// Post-ready asynchronous MODE_VALIDATE* prewarm state (never holds RD::_thread_safe_).
+	mutable Mutex validate_prewarm_mutex;
+	mutable uint32_t prewarm_requested_mask = 0u;
+	uint32_t prewarm_completed_mask = 0u;
+	int prewarm_active_group = -1;
+	int prewarm_active_mode = -1;
+	GroupPhase prewarm_active_phase = GroupPhase::NONE;
+	bool prewarm_group_starting = false;
+	WorkerThreadPool::GroupID prewarm_pipeline_group = WorkerThreadPool::INVALID_TASK_ID;
+	AsyncPipelineJob *prewarm_pipeline_job = nullptr;
+	static Mode _pick_next_validate_prewarm_mode(uint32_t p_requested_mask, uint32_t p_completed_mask, uint32_t p_failed_mask);
+	bool _kick_prewarm_pipeline_create();
+	Error _adopt_or_sync_prewarm_group(bool p_blocking);
 #ifdef TESTS_ENABLED
 	bool standalone_rd_test_owner = false;
 #endif
@@ -228,7 +244,6 @@ private:
 	bool _kick_pipeline_create_for_active_group();
 	Error _adopt_or_sync_active_group(bool p_blocking);
 	Error _create_group_pipelines_sync(int p_group);
-	bool _ensure_validate_mode_compiled(Mode p_mode) const;
 	void _update_progress_atomics();
 	void _mark_terminal_error(Error p_err);
 	Error _prepare_pipelines_impl();
@@ -244,6 +259,12 @@ public:
 
 	Error initialize_shader_shell();
 	AsyncStepStatus step_async_prepare(bool p_paused);
+	void request_validate_prewarm(uint32_t p_mode_mask) const;
+	bool has_pending_validate_prewarm() const;
+	bool is_validate_mode_failed(Mode p_mode) const;
+	AsyncStepStatus step_post_ready_validate_prewarm(bool p_paused);
+	bool is_validate_prewarm_bg_idle() const;
+	uint32_t get_prewarm_completed_validate_mask() const;
 	void request_cancel_and_wait_async();
 	bool is_bg_idle() const;
 	void get_async_progress(uint32_t &r_completed_groups, uint32_t &r_total_groups, bool &r_done) const;

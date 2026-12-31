@@ -160,6 +160,83 @@ ParticlesStorage::ParticlesStorage() {
 			}
 		};
 		external_guard_indexed144_warmup_task_id = warmup->register_task(guard144_cb);
+
+		// Post-ready async MODE_VALIDATE* prewarm tasks (optional_post_ready = true):
+		// They run strictly AFTER startup GROUP_COUNT=2 warmup finishes, never hold
+		// RD::_thread_safe_, only compile modes present in prewarm_requested_mask,
+		// remain re-triggerable when new request bits arrive later, and do NOT delay
+		// DeferredShaderWarmup::get_status() `done`.
+		DeferredShaderWarmup::TaskCallbacks guard_val_cb;
+		guard_val_cb.name = "ParticlesExternalGuardValidatePrewarm";
+		guard_val_cb.userdata = this;
+		guard_val_cb.optional_post_ready = true;
+		guard_val_cb.has_priority_work = [](void *p_userdata) -> bool {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			return self != nullptr && self->external_guard != nullptr && self->external_guard->has_pending_validate_prewarm();
+		};
+		guard_val_cb.step_fn = [](void *p_userdata, bool p_paused) -> DeferredShaderWarmup::StepResult {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			if (!self || !self->external_guard) {
+				return DeferredShaderWarmup::StepResult::DONE;
+			}
+			const ParticlesExternalGuard::AsyncStepStatus st = self->external_guard->step_post_ready_validate_prewarm(p_paused);
+			if (st == ParticlesExternalGuard::AsyncStepStatus::COMPLETED || st == ParticlesExternalGuard::AsyncStepStatus::FAILED) {
+				if (!self->external_guard->is_prepared()) {
+					return DeferredShaderWarmup::StepResult::DONE;
+				}
+				return DeferredShaderWarmup::StepResult::IDLE;
+			}
+			return st == ParticlesExternalGuard::AsyncStepStatus::IN_PROGRESS
+					? DeferredShaderWarmup::StepResult::IN_PROGRESS
+					: DeferredShaderWarmup::StepResult::IDLE;
+		};
+		guard_val_cb.is_bg_idle_fn = [](void *p_userdata) -> bool {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			return !self || !self->external_guard || self->external_guard->is_validate_prewarm_bg_idle();
+		};
+		guard_val_cb.cancel_and_wait_fn = [](void *p_userdata) {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			if (self && self->external_guard) {
+				self->external_guard->request_cancel_and_wait_async();
+			}
+		};
+		external_guard_validate_prewarm_task_id = warmup->register_task(guard_val_cb);
+
+		DeferredShaderWarmup::TaskCallbacks guard144_val_cb;
+		guard144_val_cb.name = "ParticlesExternalGuardIndexed144ValidatePrewarm";
+		guard144_val_cb.userdata = this;
+		guard144_val_cb.optional_post_ready = true;
+		guard144_val_cb.has_priority_work = [](void *p_userdata) -> bool {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			return self != nullptr && self->external_guard_indexed144 != nullptr && self->external_guard_indexed144->has_pending_validate_prewarm();
+		};
+		guard144_val_cb.step_fn = [](void *p_userdata, bool p_paused) -> DeferredShaderWarmup::StepResult {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			if (!self || !self->external_guard_indexed144) {
+				return DeferredShaderWarmup::StepResult::DONE;
+			}
+			const ParticlesExternalGuardIndexed144::AsyncStepStatus st = self->external_guard_indexed144->step_post_ready_validate_prewarm(p_paused);
+			if (st == ParticlesExternalGuardIndexed144::AsyncStepStatus::COMPLETED || st == ParticlesExternalGuardIndexed144::AsyncStepStatus::FAILED) {
+				if (!self->external_guard_indexed144->is_prepared()) {
+					return DeferredShaderWarmup::StepResult::DONE;
+				}
+				return DeferredShaderWarmup::StepResult::IDLE;
+			}
+			return st == ParticlesExternalGuardIndexed144::AsyncStepStatus::IN_PROGRESS
+					? DeferredShaderWarmup::StepResult::IN_PROGRESS
+					: DeferredShaderWarmup::StepResult::IDLE;
+		};
+		guard144_val_cb.is_bg_idle_fn = [](void *p_userdata) -> bool {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			return !self || !self->external_guard_indexed144 || self->external_guard_indexed144->is_validate_prewarm_bg_idle();
+		};
+		guard144_val_cb.cancel_and_wait_fn = [](void *p_userdata) {
+			ParticlesStorage *self = static_cast<ParticlesStorage *>(p_userdata);
+			if (self && self->external_guard_indexed144) {
+				self->external_guard_indexed144->request_cancel_and_wait_async();
+			}
+		};
+		external_guard_indexed144_validate_prewarm_task_id = warmup->register_task(guard144_val_cb);
 	}
 	mesh_light_sort_rd = memnew(ParticlesMeshLightSortRD);
 	collision_scene_rd = memnew(ParticlesCollisionSceneRD);
@@ -392,6 +469,14 @@ ParticlesStorage::~ParticlesStorage() {
 	}
 
 	if (std::shared_ptr<DeferredShaderWarmup> warmup = DeferredShaderWarmup::acquire_singleton()) {
+		if (external_guard_indexed144_validate_prewarm_task_id != 0) {
+			warmup->unregister_task(external_guard_indexed144_validate_prewarm_task_id, true);
+			external_guard_indexed144_validate_prewarm_task_id = 0;
+		}
+		if (external_guard_validate_prewarm_task_id != 0) {
+			warmup->unregister_task(external_guard_validate_prewarm_task_id, true);
+			external_guard_validate_prewarm_task_id = 0;
+		}
 		if (external_guard_indexed144_warmup_task_id != 0) {
 			warmup->unregister_task(external_guard_indexed144_warmup_task_id, true);
 			external_guard_indexed144_warmup_task_id = 0;
