@@ -4787,6 +4787,42 @@ static void _emit_bda_full_post_barrier(VkCommandBuffer p_vk_cmd_buffer) {
 			0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
+static bool _bda_disabled_by_driver_errata(const VkPhysicalDeviceProperties &p_props) {
+	static constexpr uint32_t VENDOR_ID_QUALCOMM = 0x5143u;
+	const NativeDrainDiagnostic::EnvironmentValue force_env_val("ANGE_VFX_FORCE_QUALCOMM_VK11_BDA");
+	const char *force_env = force_env_val.get();
+	if (force_env != nullptr && force_env[0] == '1' && force_env[1] == '\0') {
+		static std::atomic<bool> s_logged_force{ false };
+		if (!s_logged_force.load(std::memory_order_relaxed) &&
+				!s_logged_force.exchange(true, std::memory_order_relaxed)) {
+			print_line("[VULKAN_BDA] driver_errata_override=1 reason=env");
+		}
+		return false;
+	}
+	// Adreno 730 / AdrenoVK 0615.95 on Vulkan 1.1 (shaderInt64=0) exhibits multi-word
+	// status_ring_fault / owner=C04 corruption under the uvec4 BDA kernels even with full
+	// post-dispatch compute->ALL_COMMANDS barriers. Disabling BDA clears 4/4 faults to 0/4
+	// and lowers RSS by ~41-47 MB while keeping BDA active on Adreno 830 / Mali (Vk 1.2+).
+	const bool is_qualcomm_vk11 = (p_props.vendorID == VENDOR_ID_QUALCOMM && p_props.apiVersion < VK_API_VERSION_1_2);
+	if (is_qualcomm_vk11) {
+		static std::atomic<bool> s_logged_errata{ false };
+		if (!s_logged_errata.load(std::memory_order_relaxed) &&
+				!s_logged_errata.exchange(true, std::memory_order_relaxed)) {
+			const String msg = vformat("[VULKAN_BDA] disabled_reason=qualcomm_vk11_errata api=%d.%d vendor=0x%x device=0x%x driver=0x%x",
+					int64_t(VK_API_VERSION_MAJOR(p_props.apiVersion)),
+					int64_t(VK_API_VERSION_MINOR(p_props.apiVersion)),
+					int64_t(p_props.vendorID),
+					int64_t(p_props.deviceID),
+					int64_t(p_props.driverVersion));
+#ifdef ANDROID_ENABLED
+			__android_log_print(ANDROID_LOG_INFO, "godot", "%s", msg.utf8().get_data());
+#endif
+			print_line(msg);
+		}
+	}
+	return is_qualcomm_vk11;
+}
+
 void RenderingDeviceDriverVulkan::_probe_bda_transfer_capability() {
 	bda_transfer_capable = false;
 	// Local rendering devices never use the BDA transfer/guard/gather kernels;
@@ -4797,11 +4833,12 @@ void RenderingDeviceDriverVulkan::_probe_bda_transfer_capability() {
 	const NativeDrainDiagnostic::EnvironmentValue disable_bda_env_val("ANGE_VFX_DISABLE_VULKAN_BDA");
 	const char *disable_bda_env = disable_bda_env_val.get();
 	const bool disabled_env = (disable_bda_env != nullptr && disable_bda_env[0] == '1' && disable_bda_env[1] == '\0');
+	const bool disabled_errata = _bda_disabled_by_driver_errata(physical_device_properties);
 	const uint32_t api_ver = physical_device_properties.apiVersion;
 	const PFN_vkGetBufferDeviceAddress get_bda_fn = device_functions.GetBufferDeviceAddress;
 	const bool has_get_bda = (get_bda_fn != nullptr);
 	const bool has_bda_api = (api_ver >= VK_API_VERSION_1_2) || enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
-	bda_transfer_capable = !disabled_env && buffer_device_address_support && has_bda_api && has_get_bda;
+	bda_transfer_capable = !disabled_env && !disabled_errata && buffer_device_address_support && has_bda_api && has_get_bda;
 }
 
 bool RenderingDeviceDriverVulkan::_ensure_bda_transfer_pipelines_initialized() {
@@ -4876,8 +4913,10 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 #endif
 	};
 
+	const bool disabled_errata = _bda_disabled_by_driver_errata(physical_device_properties);
 	const bool has_bda_api = (api_ver >= VK_API_VERSION_1_2) || enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
 	if (disabled_env ||
+			disabled_errata ||
 			!buffer_device_address_support ||
 			!has_bda_api ||
 			!has_get_bda) {
