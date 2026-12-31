@@ -32,7 +32,6 @@
 
 #include "core/object/worker_thread_pool.h"
 #include "core/templates/hash_map.h"
-#include "core/templates/hash_set.h"
 #include "servers/rendering/rendering_device_commons.h"
 #include "servers/rendering/rendering_device_driver.h"
 
