@@ -4022,6 +4022,8 @@ void Registry::production_output_acquire(ProductionPhysicalContextRef context, G
 		out->status = output_status(error, "original_record_context");
 		return;
 	}
+	out->request_serial = request->serial;
+	out->action_ordinal = ordinal;
 	if (!request->frozen || ordinal >= request->action_count || request->capture_inflight || request->cancelled || request->release_started || request->control.state != ProductionControlState::EXECUTING || request->control.input.kind != ProductionControlKind::RECORD) {
 		out->status = output_status(ERR_UNAUTHORIZED, "original_output_action");
 		return;
@@ -4150,6 +4152,20 @@ void Registry::production_output_acquire(ProductionPhysicalContextRef context, G
 		if (action.output_roles[i].bytes != (owner.config.capacity ? layout.bytes[i] : 0)) {
 			out->status = output_status(ERR_INVALID_DATA, "output_role_extent");
 			return;
+		}
+	}
+	if (owner.config.capacity > 0 && owner.config.profile == RendererRD::ExternalOutputConfig::INSTANCE_192) {
+		if (auto *pre_guard = storage->get_external_guard(); pre_guard && pre_guard->is_prepared()) {
+			using Guard = RendererRD::ParticlesExternalGuard;
+			const Guard::Mode vmode = allocate_previous ? Guard::VALIDATE : Guard::VALIDATE_NO_MOTION;
+			if (pre_guard->get_pipeline(vmode).is_null()) {
+				const bool failed = pre_guard->is_validate_mode_failed(vmode);
+				out->status = failed ? output_status(ERR_UNAVAILABLE, "output_guard_pipeline_unavailable") : output_status(ERR_BUSY, "output_guard_warming");
+				out->custody = GDEXTENSION_OUTPUT_NO_CUSTODY_V1;
+				out->state = 0;
+				out->writable_count = 0;
+				return;
+			}
 		}
 	}
 	// Zero native storage has no preparation rows or manufactured buffers.
@@ -4504,6 +4520,8 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 		out->status = output_status(error, "original_record_context");
 		return;
 	}
+	out->request_serial = request->serial;
+	out->action_ordinal = ordinal;
 	if (!request->frozen || ordinal >= request->action_count || request->capture_inflight || request->cancelled || request->release_started || request->control.state != ProductionControlState::EXECUTING || request->control.input.kind != ProductionControlKind::RECORD) {
 		out->status = output_status(ERR_UNAUTHORIZED, "original_output_action");
 		return;
@@ -4673,6 +4691,39 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 	if (owner.generation_config_inline && !is_non_drawable_v2 && !owner.generation_selection_complete) {
 		out->status = output_status(ERR_UNAVAILABLE, "native_generation_selection_required");
 		return;
+	}
+	if (!is_non_drawable_v2 && owner.config.capacity > 0) {
+		if (is_instance_v2) {
+			if (auto *pre_guard = storage->get_external_guard(); pre_guard && pre_guard->is_prepared()) {
+				using Guard = RendererRD::ParticlesExternalGuard;
+				const Guard::Mode vmode = is_instance64_v2
+						? (allocate_aux ? Guard::VALIDATE_INSTANCE64_AUX : Guard::VALIDATE_INSTANCE64)
+						: (!allocate_previous
+										  ? (allocate_aux ? Guard::VALIDATE_NO_MOTION_AUX : Guard::VALIDATE_NO_MOTION)
+										  : (allocate_aux ? Guard::VALIDATE_AUX : Guard::VALIDATE));
+				if (pre_guard->get_pipeline(vmode).is_null()) {
+					const bool failed = pre_guard->is_validate_mode_failed(vmode);
+					out->status = failed ? output_status(ERR_UNAVAILABLE, "output_guard_pipeline_unavailable") : output_status(ERR_BUSY, "output_guard_warming");
+					out->custody = GDEXTENSION_OUTPUT_NO_CUSTODY_V1;
+					out->state = 0;
+					out->writable_count = 0;
+					return;
+				}
+			}
+		} else {
+			if (auto *pre_guard = storage->get_external_guard_indexed144(); pre_guard && pre_guard->is_prepared()) {
+				using Guard144 = RendererRD::ParticlesExternalGuardIndexed144;
+				const Guard144::Mode vmode = motion_required ? Guard144::VALIDATE : Guard144::VALIDATE_NO_MOTION;
+				if (pre_guard->get_pipeline(vmode).is_null()) {
+					const bool failed = pre_guard->is_validate_mode_failed(vmode);
+					out->status = failed ? output_status(ERR_UNAVAILABLE, "output_guard_pipeline_unavailable") : output_status(ERR_BUSY, "output_guard_warming");
+					out->custody = GDEXTENSION_OUTPUT_NO_CUSTODY_V1;
+					out->state = 0;
+					out->writable_count = 0;
+					return;
+				}
+			}
+		}
 	}
 
 	uint32_t surfaces = 0;
@@ -5708,6 +5759,11 @@ void Registry::production_finalize_output(ProductionPhysicalContextRef context, 
 		relock_mutex_after_call();
 	}
 	if (error != OK) {
+		if (error == ERR_BUSY && !acquire.output_guard_entered) {
+			out->status = output_status(ERR_BUSY, "output_device_busy");
+			out->custody = GDEXTENSION_OUTPUT_NO_CUSTODY_V1;
+			return;
+		}
 		out->status = output_status(error, "output_guard_factory_prefix");
 		out->custody = slot.guard_owned_group ? GDEXTENSION_OUTPUT_CUSTODY_RETAINED_PREFIX_V1 : GDEXTENSION_OUTPUT_CUSTODY_ACCEPTED_V1;
 		return;
@@ -5716,6 +5772,40 @@ void Registry::production_finalize_output(ProductionPhysicalContextRef context, 
 	if (!slot.guard_resources_ready || (!is_light64 && (!slot.guard_proof_payload || !slot.guard_proof_bytes || actual_validations != validations)) || !rd->_thread_safe_.try_lock()) {
 		out->status = output_status(ERR_BUSY, "output_guard_ready");
 		return;
+	}
+	if (!is_light64 && acquire.output_guard_dispatch_cursor < dispatches) {
+		const auto *precheck_guard = storage->get_external_guard();
+		const auto *precheck_guard_144 = storage->get_external_guard_indexed144();
+		for (uint32_t stage = acquire.output_guard_dispatch_cursor; stage < dispatches; ++stage) {
+			const uint32_t mode = is_indexed144
+					? uint32_t(stage == 0 ? guard_plan_144.initialize_mode : stage + 1 == dispatches ? guard_plan_144.finalize_mode
+																									 : guard_plan_144.validate_mode)
+					: uint32_t(stage == 0 ? guard_plan.initialize_mode : stage + 1 == dispatches ? guard_plan.finalize_mode
+																								 : guard_plan.validate_mode);
+			const RID pipeline = is_indexed144
+					? (precheck_guard_144 ? precheck_guard_144->get_pipeline(RendererRD::ParticlesExternalGuardIndexed144::Mode(mode)) : RID())
+					: (precheck_guard ? precheck_guard->get_pipeline(Guard::Mode(mode)) : RID());
+			if (pipeline.is_null()) {
+				bool warming = false;
+				if (is_indexed144) {
+					warming = precheck_guard_144 != nullptr &&
+							RendererRD::ParticlesExternalGuardIndexed144::is_validate_mode(RendererRD::ParticlesExternalGuardIndexed144::Mode(mode)) &&
+							!precheck_guard_144->is_validate_mode_failed(RendererRD::ParticlesExternalGuardIndexed144::Mode(mode));
+				} else {
+					warming = precheck_guard != nullptr &&
+							Guard::is_validate_mode(Guard::Mode(mode)) &&
+							!precheck_guard->is_validate_mode_failed(Guard::Mode(mode));
+				}
+				rd->_thread_safe_.unlock();
+				out->status = warming
+						? output_status(ERR_BUSY, "output_device_busy")
+						: output_status(ERR_UNAVAILABLE, "output_guard_pipeline_unavailable");
+				out->custody = (warming && !acquire.output_guard_entered)
+						? GDEXTENSION_OUTPUT_NO_CUSTODY_V1
+						: (slot.guard_owned_group ? GDEXTENSION_OUTPUT_CUSTODY_RETAINED_PREFIX_V1 : GDEXTENSION_OUTPUT_CUSTODY_ACCEPTED_V1);
+				return;
+			}
+		}
 	}
 	Vector<RID> grant;
 	for (uint32_t i = 0; i < Storage::RESOURCE_COUNT; ++i) {
@@ -5807,6 +5897,10 @@ void Registry::production_finalize_output(ProductionPhysicalContextRef context, 
 						? (guard_indexed144 ? guard_indexed144->get_pipeline(RendererRD::ParticlesExternalGuardIndexed144::Mode(mode)) : RID())
 						: (guard ? guard->get_pipeline(Guard::Mode(mode)) : RID());
 				const RID set = slot.guard_uniform_sets[mode];
+				if (pipeline.is_null() || set.is_null()) {
+					all_dispatched = false;
+					break;
+				}
 				rd->compute_list_bind_compute_pipeline(list, pipeline);
 				rd->compute_list_bind_uniform_set(list, set, 0);
 				rd->compute_list_set_push_constant(list, push_ptr, push_bytes);

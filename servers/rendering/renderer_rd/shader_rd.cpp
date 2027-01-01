@@ -1693,10 +1693,10 @@ void ShaderRD::version_enable_group(RID p_version, int p_group) {
 	}
 }
 
-void ShaderRD::version_start_group_compile(RID p_version, int p_group) {
-	ERR_FAIL_INDEX(p_group, group_enabled.size());
+bool ShaderRD::version_start_group_compile(RID p_version, int p_group) {
+	ERR_FAIL_INDEX_V(p_group, group_enabled.size(), false);
 	Version *version = version_owner.get_or_null(p_version);
-	ERR_FAIL_NULL(version);
+	ERR_FAIL_NULL_V(version, false);
 
 	MutexLock lock(*version->mutex);
 	if (version->groups_enabled.size() < group_enabled.size()) {
@@ -1713,15 +1713,16 @@ void ShaderRD::version_start_group_compile(RID p_version, int p_group) {
 			_compile_version_start(version, i);
 		}
 		version->initialize_needed = false;
-		return;
+		return true;
 	}
 	// A sibling compile failure may have retired the entire variant array.
 	// Only a new shader revision can initialize it again.
 	if (version->variants.is_empty() || _version_group_enabled(version, p_group)) {
-		return;
+		return false;
 	}
 	version->groups_enabled.write[p_group] = true;
 	_compile_version_start(version, p_group);
+	return true;
 }
 
 bool ShaderRD::version_is_group_compile_done(RID p_version, int p_group) {
@@ -1743,7 +1744,11 @@ bool ShaderRD::version_is_group_compile_done(RID p_version, int p_group) {
 	return WorkerThreadPool::get_singleton()->is_group_task_completed(group_task);
 }
 
-bool ShaderRD::version_finish_group_compile(RID p_version, int p_group, bool p_optional) {
+bool ShaderRD::version_finish_group_compile(RID p_version, int p_group) {
+	return version_finish_group_compile_optional(p_version, p_group, false);
+}
+
+bool ShaderRD::version_finish_group_compile_optional(RID p_version, int p_group, bool p_optional) {
 	ERR_FAIL_INDEX_V(p_group, group_enabled.size(), false);
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL_V(version, false);

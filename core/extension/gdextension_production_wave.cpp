@@ -573,6 +573,25 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		return fail(0u, wave_result(ERR_INVALID_PARAMETER, 2u));
 	}
 
+	struct DeferredBarrierHistLog {
+		bool emit = false;
+		uint64_t wave_serial = 0ull;
+		uint32_t bank = 0u;
+		uint32_t dispatches = 0u;
+		uint32_t barriers = 0u;
+		uint32_t raw_edges = 0u;
+		uint32_t war_edges = 0u;
+		uint32_t waw_edges = 0u;
+		const char *top_kind = "none";
+		uint32_t top_count = 0u;
+		uint64_t top_bytes = 0ull;
+		~DeferredBarrierHistLog() {
+			if (emit) {
+				print_line(vformat("[WAVE_BARRIER_HIST] wave=%d bank=%d dispatches=%d barriers=%d raw=%d war=%d waw=%d top_tracker=%s top_count=%d top_bytes=%d",
+						wave_serial, bank, dispatches, barriers, raw_edges, war_edges, waw_edges, top_kind, top_count, top_bytes));
+			}
+		}
+	} deferred_barrier_hist;
 	DeferredDepthLeaseReleaser deferred_depth_releases;
 	Lock lock(*this);
 	ProductionAttachment *attachment = nullptr;
@@ -1751,6 +1770,46 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 	const uint32_t est_trackers = MIN(p_input->storage_count, uint32_t(resolved_slots.size()));
 	const uint32_t est_sets = MIN(p_input->set_count, uint32_t(resolved_slots.size()));
 	for (uint32_t b = 0; b < bank_count; ++b) {
+		uint32_t raw_edges = 0u;
+		uint32_t war_edges = 0u;
+		uint32_t waw_edges = 0u;
+		struct TrackerHistInfo {
+			uint32_t count = 0u;
+			uint64_t bytes = 0ull;
+			const char *kind = "storage";
+		};
+		HashMap<RDG::ResourceTracker *, TrackerHistInfo> tracker_hist;
+		auto classify_tracker = [&](RDG::ResourceTracker *p_trk, bool p_indirect, uint64_t p_bytes) -> TrackerHistInfo {
+			TrackerHistInfo info;
+			info.bytes = p_bytes;
+			if (p_trk == ring_stats_tracker) {
+				info.kind = "ring_stats";
+			} else if (p_trk == ring_payload_tracker) {
+				info.kind = "ring_payload";
+			} else if (waw_exempt_trackers.has(p_trk)) {
+				info.kind = "waw_exempt";
+			} else if (p_indirect) {
+				info.kind = "indirect";
+			} else {
+				info.kind = "storage";
+			}
+			return info;
+		};
+		auto record_conflict = [&](RDG::ResourceTracker *p_trk, bool p_indirect, uint64_t p_bytes) {
+			if (TrackerHistInfo *found = tracker_hist.getptr(p_trk)) {
+				++found->count;
+				if (p_indirect) {
+					found->kind = "indirect";
+				}
+				if (p_bytes > found->bytes) {
+					found->bytes = p_bytes;
+				}
+			} else {
+				TrackerHistInfo info = classify_tracker(p_trk, p_indirect, p_bytes);
+				info.count = 1u;
+				tracker_hist.insert(p_trk, info);
+			}
+		};
 		CompiledProductionWave::BankPlan &bank = wave->banks[b];
 		bank.dispatch_push_locs.resize(p_input->dispatch_count);
 
@@ -1888,7 +1947,15 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 							for (uint32_t ri = 0; ri < w_ranges->size(); ++ri) {
 								const RangeLevel &rl = (*w_ranges)[ri];
 								if (ranges_overlap(p_off, p_size, rl.offset, rl.size)) {
-									lvl = MAX(lvl, rl.level + 1u);
+									if (rl.level + 1u > lvl) {
+										lvl = rl.level + 1u;
+										if (is_write) {
+											++waw_edges;
+										} else {
+											++raw_edges;
+										}
+										record_conflict(p_trk, p_usage == RDG::RESOURCE_USAGE_INDIRECT_BUFFER_READ, p_size);
+									}
 								}
 							}
 						}
@@ -1898,7 +1965,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 							for (uint32_t ri = 0; ri < r_ranges->size(); ++ri) {
 								const RangeLevel &rl = (*r_ranges)[ri];
 								if (ranges_overlap(p_off, p_size, rl.offset, rl.size)) {
-									lvl = MAX(lvl, rl.level + 1u);
+									if (rl.level + 1u > lvl) {
+										lvl = rl.level + 1u;
+										++war_edges;
+										record_conflict(p_trk, false, p_size);
+									}
 								}
 							}
 						}
@@ -2071,6 +2142,22 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			}
 			++bank.dispatch_count;
 		}
+		if (!deferred_barrier_hist.emit && bank.barrier_count >= 10u) {
+			deferred_barrier_hist.emit = true;
+			deferred_barrier_hist.bank = b;
+			deferred_barrier_hist.dispatches = bank.dispatch_count;
+			deferred_barrier_hist.barriers = bank.barrier_count;
+			deferred_barrier_hist.raw_edges = raw_edges;
+			deferred_barrier_hist.war_edges = war_edges;
+			deferred_barrier_hist.waw_edges = waw_edges;
+			for (const KeyValue<RDG::ResourceTracker *, TrackerHistInfo> &tkv : tracker_hist) {
+				if (tkv.value.count > deferred_barrier_hist.top_count) {
+					deferred_barrier_hist.top_count = tkv.value.count;
+					deferred_barrier_hist.top_kind = tkv.value.kind;
+					deferred_barrier_hist.top_bytes = tkv.value.bytes;
+				}
+			}
+		}
 	}
 
 	// Stage 6: Pre-build coalesced StatusRing gathers per parity bank.
@@ -2195,6 +2282,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 	}
 	unregister_wave_compiling_locked();
 	production_serials.take(wave->wave_serial);
+	deferred_barrier_hist.wave_serial = wave->wave_serial;
 	attachment->resident_waves->waves.insert(wave->wave_serial, wave);
 
 	r_result->wave = { instance, wave->wave_serial };

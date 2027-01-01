@@ -271,9 +271,10 @@ public:
 	// Enable/disable groups for things that might be enabled at run time.
 	void enable_group(int p_group);
 	void version_enable_group(RID p_version, int p_group);
-	void version_start_group_compile(RID p_version, int p_group);
+	bool version_start_group_compile(RID p_version, int p_group);
 	bool version_is_group_compile_done(RID p_version, int p_group);
-	bool version_finish_group_compile(RID p_version, int p_group, bool p_optional = false);
+	bool version_finish_group_compile(RID p_version, int p_group);
+	bool version_finish_group_compile_optional(RID p_version, int p_group, bool p_optional);
 	bool version_compile_group_sync_optional(RID p_version, int p_group);
 	void version_poll_finish_completed_groups(RID p_version);
 	bool version_is_group_enabled(RID p_version, int p_group);

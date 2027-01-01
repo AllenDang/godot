@@ -164,11 +164,38 @@ void DeferredShaderWarmup::step(bool p_high_priority) {
 		TaskCallbacks target_cb;
 		{
 			MutexLock lock(mutex);
-			for (uint32_t i = 0; i < entries.size(); ++i) {
-				if (!entries[i].finished && entries[i].callbacks.step_fn != nullptr) {
-					target_id = entries[i].id;
-					target_cb = entries[i].callbacks;
-					break;
+			// Three-pass scan:
+			// 0: required startup tasks (!optional_post_ready)
+			// 1: optional_post_ready tasks with pending requested priority work
+			// 2: unrequested optional_post_ready tasks that do not declare a priority predicate
+			for (uint32_t pass = 0; pass < 3u && target_id == 0; ++pass) {
+				for (uint32_t i = 0; i < entries.size(); ++i) {
+					const Entry &entry = entries[i];
+					if (entry.finished || entry.callbacks.step_fn == nullptr) {
+						continue;
+					}
+					if (pass == 0u) {
+						if (!entry.callbacks.optional_post_ready) {
+							target_id = entry.id;
+							target_cb = entry.callbacks;
+							break;
+						}
+					} else if (pass == 1u) {
+						if (entry.callbacks.optional_post_ready &&
+								entry.callbacks.has_priority_work != nullptr &&
+								entry.callbacks.has_priority_work(entry.callbacks.userdata)) {
+							target_id = entry.id;
+							target_cb = entry.callbacks;
+							break;
+						}
+					} else {
+						if (entry.callbacks.optional_post_ready &&
+								entry.callbacks.has_priority_work == nullptr) {
+							target_id = entry.id;
+							target_cb = entry.callbacks;
+							break;
+						}
+					}
 				}
 			}
 		}
@@ -227,6 +254,13 @@ void DeferredShaderWarmup::request_step(bool p_high_priority) {
 	}
 }
 
+void DeferredShaderWarmup::mark_high_priority_pending() {
+	if (shutting_down.load(std::memory_order_acquire)) {
+		return;
+	}
+	high_priority_requested.store(true, std::memory_order_release);
+}
+
 bool DeferredShaderWarmup::get_status(bool &r_done, uint32_t &r_completed_groups, uint32_t &r_total_groups, bool &r_paused) const {
 	MutexLock lock(mutex);
 	if (shutting_down.load(std::memory_order_acquire)) {
@@ -238,6 +272,9 @@ bool DeferredShaderWarmup::get_status(bool &r_done, uint32_t &r_completed_groups
 	bool all_done = true;
 
 	for (uint32_t i = 0; i < entries.size(); ++i) {
+		if (entries[i].callbacks.optional_post_ready) {
+			continue;
+		}
 		if (entries[i].callbacks.progress_fn != nullptr) {
 			const Progress p = entries[i].callbacks.progress_fn(entries[i].callbacks.userdata);
 			completed += p.completed_groups;

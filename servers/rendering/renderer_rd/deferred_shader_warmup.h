@@ -70,6 +70,12 @@ public:
 		bool (*is_bg_idle_fn)(void *p_userdata) = nullptr;
 		// Called on RenderThread during shutdown/unregister to cancel and join tasks.
 		void (*cancel_and_wait_fn)(void *p_userdata) = nullptr;
+		// When true, this task runs asynchronously AFTER required startup tasks
+		// and does NOT block get_status() `done` (keeps startup warmup drain fast).
+		bool optional_post_ready = false;
+		// Optional thread-safe predicate returning true when an optional_post_ready task
+		// has pending requested work and must run strictly before unrequested optional tasks.
+		bool (*has_priority_work)(void *p_userdata) = nullptr;
 	};
 
 	static constexpr uint32_t DEFAULT_STARTUP_DEFER_FRAMES = 5u;
@@ -122,6 +128,9 @@ public:
 	// Thread-safe step triggers (callable from MainThread or RenderThread).
 	void step_high_priority();
 	void request_step(bool p_high_priority);
+	// Lock-free atomic flag only: bypasses startup_defer_frames on the next end_frame()
+	// without flushing RS command_queue or invoking step() inline under caller locks.
+	void mark_high_priority_pending();
 
 	// Thread-safe aggregated status across all registered tasks; returns false if shutting down.
 	bool get_status(bool &r_done, uint32_t &r_completed_groups, uint32_t &r_total_groups, bool &r_paused) const;

@@ -795,15 +795,13 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't get Vulkan device extension properties (VkResult error %d).", err));
 
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
+	// Enable extensions requested by Swappy if supported by the physical device.
 	if (swappy_frame_pacer_enable) {
-		char **swappy_required_extensions;
 		uint32_t swappy_required_extensions_count = 0;
-		// Determine number of extensions required by Swappy frame pacer.
 		SwappyVk_determineDeviceExtensions(physical_device, device_extension_count, device_extensions.ptr(), &swappy_required_extensions_count, nullptr);
 
-		if (swappy_required_extensions_count < device_extension_count) {
-			// Determine the actual extensions.
-			swappy_required_extensions = (char **)malloc(swappy_required_extensions_count * sizeof(char *));
+		if (swappy_required_extensions_count > 0 && swappy_required_extensions_count <= device_extension_count) {
+			char **swappy_required_extensions = (char **)malloc(swappy_required_extensions_count * sizeof(char *));
 			char *pRequiredExtensionsData = (char *)malloc(swappy_required_extensions_count * (VK_MAX_EXTENSION_NAME_SIZE + 1));
 			for (uint32_t i = 0; i < swappy_required_extensions_count; i++) {
 				swappy_required_extensions[i] = &pRequiredExtensionsData[i * (VK_MAX_EXTENSION_NAME_SIZE + 1)];
@@ -811,12 +809,33 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 			SwappyVk_determineDeviceExtensions(physical_device, device_extension_count,
 					device_extensions.ptr(), &swappy_required_extensions_count, swappy_required_extensions);
 
-			// Enable extensions requested by Swappy.
+			String enabled_swappy_exts;
 			for (uint32_t i = 0; i < swappy_required_extensions_count; i++) {
 				CharString extension_name(swappy_required_extensions[i]);
-				if (requested_device_extensions.has(extension_name)) {
-					enabled_device_extension_names.insert(extension_name);
+				bool supported = false;
+				for (uint32_t j = 0; j < device_extension_count; j++) {
+					if (strcmp(device_extensions[j].extensionName, extension_name.get_data()) == 0) {
+						supported = true;
+						break;
+					}
 				}
+				if (supported) {
+					enabled_device_extension_names.insert(extension_name);
+					if (!enabled_swappy_exts.is_empty()) {
+						enabled_swappy_exts += ",";
+					}
+					enabled_swappy_exts += String::utf8(extension_name.get_data());
+				}
+			}
+			static std::atomic<bool> s_logged_swappy_exts{ false };
+			if (!s_logged_swappy_exts.load(std::memory_order_relaxed) &&
+					!s_logged_swappy_exts.exchange(true, std::memory_order_relaxed)) {
+				const String swappy_msg = vformat("[SWAPPY_VK] mode=%d requested=%d enabled=[%s]",
+						int64_t(swappy_mode), int64_t(swappy_required_extensions_count), enabled_swappy_exts);
+#ifdef ANDROID_ENABLED
+				__android_log_print(ANDROID_LOG_INFO, "godot", "%s", swappy_msg.utf8().get_data());
+#endif
+				print_line(swappy_msg);
 			}
 
 			free(pRequiredExtensionsData);
@@ -4739,6 +4758,90 @@ static const uint32_t kBdaWaveStatusGatherBatchSpv[373] = {
 
 } // namespace
 
+static bool _bda_needs_full_post_barrier(const VkPhysicalDeviceProperties &p_props) {
+	static constexpr uint32_t VENDOR_ID_QUALCOMM = 0x5143u;
+	const NativeDrainDiagnostic::EnvironmentValue env_val("ANGE_VFX_BDA_FULL_BARRIER");
+	const char *env = env_val.get();
+	if (env != nullptr && env[0] != '\0') {
+		if (env[0] == '1' && env[1] == '\0') {
+			static std::atomic<bool> s_logged_env_on{ false };
+			if (!s_logged_env_on.load(std::memory_order_relaxed) &&
+					!s_logged_env_on.exchange(true, std::memory_order_relaxed)) {
+				print_line("[VULKAN_BDA] full_post_barrier=1 reason=env");
+			}
+			return true;
+		}
+		if (env[0] == '0' && env[1] == '\0') {
+			static std::atomic<bool> s_logged_env_off{ false };
+			if (!s_logged_env_off.load(std::memory_order_relaxed) &&
+					!s_logged_env_off.exchange(true, std::memory_order_relaxed)) {
+				print_line("[VULKAN_BDA] full_post_barrier=0 reason=env");
+			}
+			return false;
+		}
+	}
+	const bool is_qualcomm_vk11 = (p_props.vendorID == VENDOR_ID_QUALCOMM && p_props.apiVersion < VK_API_VERSION_1_2);
+	if (is_qualcomm_vk11) {
+		static std::atomic<bool> s_logged_auto{ false };
+		if (!s_logged_auto.load(std::memory_order_relaxed) &&
+				!s_logged_auto.exchange(true, std::memory_order_relaxed)) {
+			print_line(vformat("[VULKAN_BDA] full_post_barrier=1 reason=qualcomm_vk11 api=%d.%d vendor=0x%x",
+					int64_t(VK_API_VERSION_MAJOR(p_props.apiVersion)),
+					int64_t(VK_API_VERSION_MINOR(p_props.apiVersion)),
+					int64_t(p_props.vendorID)));
+		}
+	}
+	return is_qualcomm_vk11;
+}
+
+static void _emit_bda_full_post_barrier(VkCommandBuffer p_vk_cmd_buffer) {
+	VkMemoryBarrier mb = {};
+	mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+	mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+	vkCmdPipelineBarrier(
+			p_vk_cmd_buffer,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+			0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+static bool _bda_disabled_by_driver_errata(const VkPhysicalDeviceProperties &p_props) {
+	static constexpr uint32_t VENDOR_ID_QUALCOMM = 0x5143u;
+	const NativeDrainDiagnostic::EnvironmentValue force_env_val("ANGE_VFX_FORCE_QUALCOMM_VK11_BDA");
+	const char *force_env = force_env_val.get();
+	if (force_env != nullptr && force_env[0] == '1' && force_env[1] == '\0') {
+		static std::atomic<bool> s_logged_force{ false };
+		if (!s_logged_force.load(std::memory_order_relaxed) &&
+				!s_logged_force.exchange(true, std::memory_order_relaxed)) {
+			print_line("[VULKAN_BDA] driver_errata_override=1 reason=env");
+		}
+		return false;
+	}
+	// Adreno 730 / AdrenoVK 0615.95 on Vulkan 1.1 (shaderInt64=0) exhibits multi-word
+	// status_ring_fault / owner=C04 corruption under the uvec4 BDA kernels even with full
+	// post-dispatch compute->ALL_COMMANDS barriers. Disabling BDA clears 4/4 faults to 0/4
+	// and lowers RSS by ~41-47 MB while keeping BDA active on Adreno 830 / Mali (Vk 1.2+).
+	const bool is_qualcomm_vk11 = (p_props.vendorID == VENDOR_ID_QUALCOMM && p_props.apiVersion < VK_API_VERSION_1_2);
+	if (is_qualcomm_vk11) {
+		static std::atomic<bool> s_logged_errata{ false };
+		if (!s_logged_errata.load(std::memory_order_relaxed) &&
+				!s_logged_errata.exchange(true, std::memory_order_relaxed)) {
+			const String msg = vformat("[VULKAN_BDA] disabled_reason=qualcomm_vk11_errata api=%d.%d vendor=0x%x device=0x%x driver=0x%x",
+					int64_t(VK_API_VERSION_MAJOR(p_props.apiVersion)),
+					int64_t(VK_API_VERSION_MINOR(p_props.apiVersion)),
+					int64_t(p_props.vendorID),
+					int64_t(p_props.deviceID),
+					int64_t(p_props.driverVersion));
+#ifdef ANDROID_ENABLED
+			__android_log_print(ANDROID_LOG_INFO, "godot", "%s", msg.utf8().get_data());
+#endif
+			print_line(msg);
+		}
+	}
+	return is_qualcomm_vk11;
+}
+
 void RenderingDeviceDriverVulkan::_probe_bda_transfer_capability() {
 	bda_transfer_capable = false;
 	// Local rendering devices never use the BDA transfer/guard/gather kernels;
@@ -4749,11 +4852,12 @@ void RenderingDeviceDriverVulkan::_probe_bda_transfer_capability() {
 	const NativeDrainDiagnostic::EnvironmentValue disable_bda_env_val("ANGE_VFX_DISABLE_VULKAN_BDA");
 	const char *disable_bda_env = disable_bda_env_val.get();
 	const bool disabled_env = (disable_bda_env != nullptr && disable_bda_env[0] == '1' && disable_bda_env[1] == '\0');
+	const bool disabled_errata = !disabled_env && _bda_disabled_by_driver_errata(physical_device_properties);
 	const uint32_t api_ver = physical_device_properties.apiVersion;
 	const PFN_vkGetBufferDeviceAddress get_bda_fn = device_functions.GetBufferDeviceAddress;
 	const bool has_get_bda = (get_bda_fn != nullptr);
 	const bool has_bda_api = (api_ver >= VK_API_VERSION_1_2) || enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
-	bda_transfer_capable = !disabled_env && buffer_device_address_support && has_bda_api && has_get_bda;
+	bda_transfer_capable = !disabled_env && !disabled_errata && buffer_device_address_support && has_bda_api && has_get_bda;
 }
 
 bool RenderingDeviceDriverVulkan::_ensure_bda_transfer_pipelines_initialized() {
@@ -4786,6 +4890,7 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 	const PFN_vkGetBufferDeviceAddress get_bda_fn = device_functions.GetBufferDeviceAddress;
 	const bool has_get_bda = (get_bda_fn != nullptr);
 	const bool has_int64 = (requested_device_features.shaderInt64 == VK_TRUE);
+	const bool disabled_errata = !disabled_env && _bda_disabled_by_driver_errata(physical_device_properties);
 
 	auto log_boot_status = [&](const String &p_fail_summary, const char *p_primary_stage, VkResult p_primary_res) {
 		// Only emit WARN_PRINT when core BDA transfer initialization fails and falls back
@@ -4811,13 +4916,14 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 		const String aux_suffix = (!p_fail_summary.is_empty() && bda_transfer_supported)
 				? vformat(" aux_fail=%s", p_fail_summary)
 				: String();
-		const String summary = vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d pipes=%d%d%d%d%s",
+		const String summary = vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d disabled_errata=%d pipes=%d%d%d%d%s",
 				bda_transfer_supported ? 1 : 0,
 				int64_t(api_ver),
 				buffer_device_address_support ? 1 : 0,
 				has_int64 ? 1 : 0,
 				has_get_bda ? 1 : 0,
 				disabled_env ? 1 : 0,
+				disabled_errata ? 1 : 0,
 				p_copy, p_clear, p_guard, p_gather,
 				aux_suffix);
 #ifdef ANDROID_ENABLED
@@ -4830,6 +4936,7 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 
 	const bool has_bda_api = (api_ver >= VK_API_VERSION_1_2) || enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
 	if (disabled_env ||
+			disabled_errata ||
 			!buffer_device_address_support ||
 			!has_bda_api ||
 			!has_get_bda) {
@@ -4999,6 +5106,7 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 
 	if (bda_scatter_copy_pipeline != VK_NULL_HANDLE) {
 		bda_transfer_supported = true;
+		(void)_bda_needs_full_post_barrier(physical_device_properties);
 		// Surface ALL auxiliary BDA compute pipeline failures (e.g. driver SPIR-V link errors)
 		// without disabling core scatter-copy support.
 		log_boot_status(fail_summary, first_fail_stage, first_fail_res);
@@ -5318,6 +5426,18 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 		timestamp_valid_bits = 64;
 	}
 
+#if defined(SWAPPY_FRAME_PACING_ENABLED)
+	swappy_frame_pacer_enable = GLOBAL_GET("display/window/frame_pacing/android/enable_frame_pacing");
+	swappy_mode = GLOBAL_GET("display/window/frame_pacing/android/swappy_mode");
+
+	if (VulkanHooks::get_singleton() != nullptr) {
+		// Hooks control device creation & possibly presentation
+		// (e.g. OpenXR) thus it's too risky to use Swappy.
+		swappy_frame_pacer_enable = false;
+		OS::get_singleton()->print("VulkanHooks detected (e.g. OpenXR): Force-disabling Swappy Frame Pacing.\n");
+	}
+#endif
+
 	Error err = _initialize_device_extensions();
 	ERR_FAIL_COND_V_MSG(err != OK, err, "Couldn't initialize Vulkan device extensions. This may be caused by an incompatible or outdated graphics driver.");
 
@@ -5355,18 +5475,6 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	breadcrumb_buffer = buffer_create(2u * sizeof(uint32_t) * BREADCRUMB_BUFFER_ENTRIES, BufferUsageBits::BUFFER_USAGE_TRANSFER_TO_BIT, MemoryAllocationType::MEMORY_ALLOCATION_TYPE_CPU, UINT64_MAX);
-#endif
-
-#if defined(SWAPPY_FRAME_PACING_ENABLED)
-	swappy_frame_pacer_enable = GLOBAL_GET("display/window/frame_pacing/android/enable_frame_pacing");
-	swappy_mode = GLOBAL_GET("display/window/frame_pacing/android/swappy_mode");
-
-	if (VulkanHooks::get_singleton() != nullptr) {
-		// Hooks control device creation & possibly presentation
-		// (e.g. OpenXR) thus it's too risky to use Swappy.
-		swappy_frame_pacer_enable = false;
-		OS::get_singleton()->print("VulkanHooks detected (e.g. OpenXR): Force-disabling Swappy Frame Pacing.\n");
-	}
 #endif
 
 	shader_container_format.set_debug_info_enabled(Engine::get_singleton()->is_generate_spirv_debug_info_enabled());
@@ -8400,7 +8508,7 @@ void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffe
 	if (command_buffer->needs_bda_host_read_barrier) {
 		VkMemoryBarrier host_mb = {};
 		host_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		host_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		host_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		host_mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
@@ -11167,6 +11275,7 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 		}
 	}
 
+	const bool full_post_barrier = _bda_needs_full_post_barrier(physical_device_properties);
 	bool dispatched_compute = false;
 	if (!tls_small_descs.is_empty()) {
 		const uint32_t bytes = tls_small_descs.size() * uint32_t(sizeof(BdaCopyDesc));
@@ -11176,6 +11285,9 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_scatter_copy_pipeline);
 			vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 			vkCmdDispatch(command_buffer->vk_command_buffer, (tls_small_descs.size() + 3u) / 4u, 1u, 1u);
+			if (unlikely(full_post_barrier)) {
+				_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
+			}
 			dispatched_compute = true;
 		} else {
 			if (bda_scatter_copy_pipeline != VK_NULL_HANDLE && !bda_env_off) {
@@ -11194,6 +11306,9 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_bulk_clear_pipeline);
 			vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 			vkCmdDispatch(command_buffer->vk_command_buffer, tls_bulk_descs.size(), 1u, 1u);
+			if (unlikely(full_post_barrier)) {
+				_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
+			}
 			dispatched_compute = true;
 		} else {
 			if (dispatched_compute) {
@@ -11647,17 +11762,22 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 						tls_waves.size());
 			}
 			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_scatter_copy_pipeline);
+			const bool full_post_barrier = _bda_needs_full_post_barrier(physical_device_properties);
 			for (uint32_t w = 0; w < tls_waves.size(); ++w) {
 				if (unlikely(w > 0u)) {
-					VkMemoryBarrier mb = {};
-					mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-					mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-					mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-					vkCmdPipelineBarrier(
-							command_buffer->vk_command_buffer,
-							VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-							VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-							0, 1, &mb, 0, nullptr, 0, nullptr);
+					if (unlikely(full_post_barrier)) {
+						_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
+					} else {
+						VkMemoryBarrier mb = {};
+						mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+						mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+						mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+						vkCmdPipelineBarrier(
+								command_buffer->vk_command_buffer,
+								VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+								VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+								0, 1, &mb, 0, nullptr, 0, nullptr);
+					}
 				}
 				const WaveRange &wr = tls_waves[w];
 				BdaTransferPushConstants pc{
@@ -11667,6 +11787,9 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 				};
 				vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 				vkCmdDispatch(command_buffer->vk_command_buffer, (wr.count + 3u) / 4u, 1u, 1u);
+			}
+			if (unlikely(full_post_barrier)) {
+				_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
 			}
 			// Vulkan spec 7.9: defer SHADER_WRITE -> HOST_READ barrier until command_buffer_end so
 			// mid-frame waves do not stall behind an Adreno UCHE L2 flush.
@@ -11694,6 +11817,12 @@ bool RenderingDeviceDriverVulkan::supports_particles_external_guard_fused_batch(
 	if (!bda_transfer_capable) {
 		return false;
 	}
+	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const char *env_disable = env_disable_val.get();
+	if (unlikely(env_disable != nullptr && env_disable[0] == '1')) {
+		_log_vulkan_bda_runtime_disabled_once();
+		return false;
+	}
 	if (!const_cast<RenderingDeviceDriverVulkan *>(this)->_ensure_bda_transfer_pipelines_initialized()) {
 		return false;
 	}
@@ -11706,17 +11835,11 @@ void RenderingDeviceDriverVulkan::command_particles_external_guard_fused_batch(C
 	}
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
 	ERR_FAIL_NULL(command_buffer);
-	if (unlikely(!bda_transfer_capable || !_ensure_bda_transfer_pipelines_initialized() ||
-				bda_particles_external_guard_fused_pipeline == VK_NULL_HANDLE ||
-				bda_transfer_pipeline_layout == VK_NULL_HANDLE)) {
-		ERR_FAIL_MSG("Vulkan BDA particles external guard fused batch pipeline is unavailable.");
-	}
 	const uint32_t desc_count = p_descs.size();
-	const uint32_t desc_bytes = desc_count * uint32_t(sizeof(ParticlesExternalGuardFusedDesc));
-	uint64_t desc_addr = 0;
-	if (unlikely(!_bda_scratch_upload(command_buffer, p_descs.ptr(), desc_bytes, &desc_addr))) {
-		// Defense-in-depth on OOM / scratch cap exhaustion: zero each item's indirect commands
-		// buffer via vkCmdFillBuffer so stale Frame N-1 indirect draw arguments never execute.
+	auto zero_indirect_command_buffers = [&]() {
+		// Defense-in-depth on OOM / scratch cap exhaustion or runtime BDA disable: zero each
+		// item's indirect commands buffer via vkCmdFillBuffer so stale Frame N-1 indirect draw
+		// arguments never execute.
 		struct FallbackZeroTarget {
 			VkBuffer vk_buffer = VK_NULL_HANDLE;
 			uint64_t size_bytes = 0;
@@ -11782,12 +11905,32 @@ void RenderingDeviceDriverVulkan::command_particles_external_guard_fused_batch(C
 				command_buffer->needs_bda_host_read_barrier = true;
 			}
 		}
+	};
+	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const char *env_disable = env_disable_val.get();
+	if (unlikely(env_disable != nullptr && env_disable[0] == '1')) {
+		_log_vulkan_bda_runtime_disabled_once();
+		zero_indirect_command_buffers();
+		return;
+	}
+	if (unlikely(!bda_transfer_capable || !_ensure_bda_transfer_pipelines_initialized() ||
+				bda_particles_external_guard_fused_pipeline == VK_NULL_HANDLE ||
+				bda_transfer_pipeline_layout == VK_NULL_HANDLE)) {
+		ERR_FAIL_MSG("Vulkan BDA particles external guard fused batch pipeline is unavailable.");
+	}
+	const uint32_t desc_bytes = desc_count * uint32_t(sizeof(ParticlesExternalGuardFusedDesc));
+	uint64_t desc_addr = 0;
+	if (unlikely(!_bda_scratch_upload(command_buffer, p_descs.ptr(), desc_bytes, &desc_addr))) {
+		zero_indirect_command_buffers();
 		ERR_FAIL_MSG("Vulkan BDA scratch upload failed for particles external guard fused batch; zeroed indirect command buffers.");
 	}
 	BdaTransferPushConstants pc{ desc_addr, desc_count, 0u };
 	vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_particles_external_guard_fused_pipeline);
 	vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 	vkCmdDispatch(command_buffer->vk_command_buffer, (desc_count + 63u) / 64u, 1u, 1u);
+	if (unlikely(_bda_needs_full_post_barrier(physical_device_properties))) {
+		_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
+	}
 	if (unlikely(p_any_host_visible_dst)) {
 		command_buffer->needs_bda_host_read_barrier = true;
 	}
@@ -12004,6 +12147,9 @@ bool RenderingDeviceDriverVulkan::command_wave_status_gather_batch(
 		vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_wave_status_gather_batch_pipeline);
 		vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 		vkCmdDispatch(command_buffer->vk_command_buffer, (word_count + 63u) / 64u, 1u, 1u);
+		if (unlikely(_bda_needs_full_post_barrier(physical_device_properties))) {
+			_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
+		}
 		// Vulkan spec 7.9: defer SHADER_WRITE -> HOST_READ barrier until command_buffer_end so
 		// mid-frame waves do not stall behind an Adreno UCHE L2 flush.
 		if (any_host_visible_dst) {

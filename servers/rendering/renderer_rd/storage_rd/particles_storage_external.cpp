@@ -801,6 +801,16 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix(GDExtensionProducti
 		slot.surfaces[surface].command_extent = 20;
 	}
 	const uint32_t mode_count = push.capacity ? 3 : 2;
+	const Guard::Mode modes[3] = { plan.initialize_mode, push.capacity ? plan.validate_mode : plan.finalize_mode, plan.finalize_mode };
+	for (uint32_t ordinal = 0; ordinal < mode_count; ++ordinal) {
+		const Guard::Mode mode = modes[ordinal];
+		if (slot.guard_uniform_sets[mode].is_valid()) {
+			continue; // Preserve the exact original native factory prefix on retry.
+		}
+		if (external_guard->get_shader(mode).is_null() || external_guard->get_pipeline(mode).is_null()) {
+			return (Guard::is_validate_mode(mode) && !external_guard->is_validate_mode_failed(mode)) ? ERR_BUSY : ERR_UNAVAILABLE;
+		}
+	}
 	if (!slot.guard_owned_group) {
 		error = owner.device->_production_output_owned_reserve(p_context, slot.original_pin, mode_count, slot.guard_owned_group);
 		if (error != OK) {
@@ -811,7 +821,6 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix(GDExtensionProducti
 	// reservation leaves the paid slab bytes inactive and the slot returnable.
 	slot.guard_proof_payload = payload;
 	slot.guard_proof_bytes = uint32_t(proof_size);
-	const Guard::Mode modes[3] = { plan.initialize_mode, push.capacity ? plan.validate_mode : plan.finalize_mode, plan.finalize_mode };
 	for (uint32_t ordinal = 0; ordinal < mode_count; ++ordinal) {
 		const Guard::Mode mode = modes[ordinal];
 		if (slot.guard_uniform_sets[mode].is_valid()) {
@@ -822,8 +831,12 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix(GDExtensionProducti
 		for (const RD::Uniform &u : mode_uniforms) {
 			mode_sources.push_back(binding_sources[u.binding]);
 		}
+		const RID mode_shader = external_guard->get_shader(mode);
+		if (mode_shader.is_null()) {
+			return (Guard::is_validate_mode(mode) && !external_guard->is_validate_mode_failed(mode)) ? ERR_BUSY : ERR_UNAVAILABLE;
+		}
 		error = owner.device->_production_output_owned_uniform_set_create(p_context, slot.original_pin, slot.guard_owned_group, ordinal,
-				VectorView<RD::Uniform>(mode_uniforms.ptr(), mode_uniforms.size()), external_guard->get_shader(mode), 0, slot.guard_uniform_sets[mode], slot.guard_uniform_witnesses[mode],
+				VectorView<RD::Uniform>(mode_uniforms.ptr(), mode_uniforms.size()), mode_shader, 0, slot.guard_uniform_sets[mode], slot.guard_uniform_witnesses[mode],
 				VectorView<RD::ProductionOutputUniformSource>(mode_sources.ptr(), mode_sources.size()));
 		if (error != OK) {
 			return error;
@@ -1051,6 +1064,16 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix_indexed144(GDExtens
 		slot.surfaces[surface].command_extent = 20;
 	}
 	const uint32_t mode_count = push.capacity ? 3 : 2;
+	const Guard::Mode modes[3] = { plan.initialize_mode, push.capacity ? plan.validate_mode : plan.finalize_mode, plan.finalize_mode };
+	for (uint32_t ordinal = 0; ordinal < mode_count; ++ordinal) {
+		const Guard::Mode mode = modes[ordinal];
+		if (slot.guard_uniform_sets[mode].is_valid()) {
+			continue;
+		}
+		if (external_guard_indexed144->get_shader(mode).is_null() || external_guard_indexed144->get_pipeline(mode).is_null()) {
+			return (Guard::is_validate_mode(mode) && !external_guard_indexed144->is_validate_mode_failed(mode)) ? ERR_BUSY : ERR_UNAVAILABLE;
+		}
+	}
 	if (!slot.guard_owned_group) {
 		error = owner.device->_production_output_owned_reserve(p_context, slot.original_pin, mode_count, slot.guard_owned_group);
 		if (error != OK) {
@@ -1059,7 +1082,6 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix_indexed144(GDExtens
 	}
 	slot.guard_proof_payload = payload;
 	slot.guard_proof_bytes = uint32_t(proof_size);
-	const Guard::Mode modes[3] = { plan.initialize_mode, push.capacity ? plan.validate_mode : plan.finalize_mode, plan.finalize_mode };
 	for (uint32_t ordinal = 0; ordinal < mode_count; ++ordinal) {
 		const Guard::Mode mode = modes[ordinal];
 		if (slot.guard_uniform_sets[mode].is_valid()) {
@@ -1070,8 +1092,12 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix_indexed144(GDExtens
 		for (const RD::Uniform &u : mode_uniforms) {
 			mode_sources.push_back(binding_sources[u.binding]);
 		}
+		const RID mode_shader = external_guard_indexed144->get_shader(mode);
+		if (mode_shader.is_null()) {
+			return (Guard::is_validate_mode(mode) && !external_guard_indexed144->is_validate_mode_failed(mode)) ? ERR_BUSY : ERR_UNAVAILABLE;
+		}
 		error = owner.device->_production_output_owned_uniform_set_create(p_context, slot.original_pin, slot.guard_owned_group, ordinal,
-				VectorView<RD::Uniform>(mode_uniforms.ptr(), mode_uniforms.size()), external_guard_indexed144->get_shader(mode), 0, slot.guard_uniform_sets[mode], slot.guard_uniform_witnesses[mode],
+				VectorView<RD::Uniform>(mode_uniforms.ptr(), mode_uniforms.size()), mode_shader, 0, slot.guard_uniform_sets[mode], slot.guard_uniform_witnesses[mode],
 				VectorView<RD::ProductionOutputUniformSource>(mode_sources.ptr(), mode_sources.size()));
 		if (error != OK) {
 			return error;
@@ -3246,7 +3272,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 								rd->free_rid(created_sets[prev_mode]);
 							}
 						}
-						return int32_t(ERR_UNAVAILABLE);
+						return int32_t((Guard::is_validate_mode(mode) && !external_guard->is_validate_mode_failed(mode)) ? ERR_BUSY : ERR_UNAVAILABLE);
 					}
 					const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
 					if (created.is_null()) {
@@ -3280,6 +3306,9 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 		const RID init_set = slot.fast_refresh_guard_sets[bank][init_mode];
 		const RID finalize_set = slot.fast_refresh_guard_sets[bank][finalize_mode];
 		const RID validate_set = need_validate ? slot.fast_refresh_guard_sets[bank][validate_mode] : RID();
+		if (need_validate && validate_pipe.is_null() && !external_guard->is_validate_mode_failed(validate_mode) && init_pipe.is_valid() && finalize_pipe.is_valid()) {
+			return int32_t(ERR_BUSY);
+		}
 		if (init_pipe.is_null() || finalize_pipe.is_null() || init_set.is_null() || finalize_set.is_null() ||
 				(need_validate && (validate_pipe.is_null() || validate_set.is_null()))) {
 			return int32_t(ERR_UNAVAILABLE);
@@ -3472,7 +3501,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 								rd->free_rid(created_sets[prev_mode]);
 							}
 						}
-						return int32_t(ERR_UNAVAILABLE);
+						return int32_t((Guard::is_validate_mode(mode) && !external_guard_indexed144->is_validate_mode_failed(mode)) ? ERR_BUSY : ERR_UNAVAILABLE);
 					}
 					const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
 					if (created.is_null()) {
@@ -3506,6 +3535,9 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 		const RID init_set = slot.fast_refresh_guard_sets[bank][init_mode];
 		const RID finalize_set = slot.fast_refresh_guard_sets[bank][finalize_mode];
 		const RID validate_set = need_validate ? slot.fast_refresh_guard_sets[bank][validate_mode] : RID();
+		if (need_validate && validate_pipe.is_null() && !external_guard_indexed144->is_validate_mode_failed(validate_mode) && init_pipe.is_valid() && finalize_pipe.is_valid()) {
+			return int32_t(ERR_BUSY);
+		}
 		if (init_pipe.is_null() || finalize_pipe.is_null() || init_set.is_null() || finalize_set.is_null() ||
 				(need_validate && (validate_pipe.is_null() || validate_set.is_null()))) {
 			return int32_t(ERR_UNAVAILABLE);
@@ -4142,7 +4174,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 						const Guard::Mode mode = active_modes[i];
 						const RID shader = external_guard->get_shader(mode);
 						if (shader.is_null()) {
-							create_err = ERR_UNAVAILABLE;
+							create_err = (Guard::is_validate_mode(mode) && !external_guard->is_validate_mode_failed(mode)) ? ERR_BUSY : ERR_UNAVAILABLE;
 						} else {
 							const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
 							if (created.is_null()) {
@@ -4188,7 +4220,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			const RID fused_set = (!need_validate && fused_supported) ? slot.fast_refresh_guard_sets[bank][fused_mode] : RID();
 			if (init_pipe.is_null() || finalize_pipe.is_null() || init_set.is_null() || finalize_set.is_null() ||
 					(need_validate && (validate_pipe.is_null() || validate_set.is_null()))) {
-				set_item_result(idx, ERR_UNAVAILABLE);
+				set_item_result(idx, (need_validate && validate_pipe.is_null() && !external_guard->is_validate_mode_failed(validate_mode) && init_pipe.is_valid() && finalize_pipe.is_valid()) ? ERR_BUSY : ERR_UNAVAILABLE);
 				continue;
 			}
 
@@ -4407,7 +4439,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 						const Guard::Mode mode = active_modes[i];
 						const RID shader = external_guard_indexed144->get_shader(mode);
 						if (shader.is_null()) {
-							create_err = ERR_UNAVAILABLE;
+							create_err = (Guard::is_validate_mode(mode) && !external_guard_indexed144->is_validate_mode_failed(mode)) ? ERR_BUSY : ERR_UNAVAILABLE;
 						} else {
 							const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
 							if (created.is_null()) {
@@ -4453,7 +4485,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			const RID fused_set = (!need_validate && fused_supported) ? slot.fast_refresh_guard_sets[bank][fused_mode] : RID();
 			if (init_pipe.is_null() || finalize_pipe.is_null() || init_set.is_null() || finalize_set.is_null() ||
 					(need_validate && (validate_pipe.is_null() || validate_set.is_null()))) {
-				set_item_result(idx, ERR_UNAVAILABLE);
+				set_item_result(idx, (need_validate && validate_pipe.is_null() && !external_guard_indexed144->is_validate_mode_failed(validate_mode) && init_pipe.is_valid() && finalize_pipe.is_valid()) ? ERR_BUSY : ERR_UNAVAILABLE);
 				continue;
 			}
 
@@ -5358,7 +5390,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 						const Guard::Mode mode = active_modes[i];
 						const RID shader = external_guard->get_shader(mode);
 						if (shader.is_null()) {
-							create_err = ERR_UNAVAILABLE;
+							create_err = (Guard::is_validate_mode(mode) && !external_guard->is_validate_mode_failed(mode)) ? ERR_BUSY : ERR_UNAVAILABLE;
 						} else {
 							const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
 							if (created.is_null()) {
@@ -5406,7 +5438,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 			if (init_pipe.is_null() || finalize_pipe.is_null() || init_set.is_null() || finalize_set.is_null() ||
 					(need_validate && (validate_pipe.is_null() || validate_set.is_null()))) {
 				rollback_item_scope();
-				set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
+				set_item_result(idx, (need_validate && validate_pipe.is_null() && !external_guard->is_validate_mode_failed(validate_mode) && init_pipe.is_valid() && finalize_pipe.is_valid()) ? ERR_BUSY : ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
 				continue;
 			}
 
@@ -5671,7 +5703,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 						const Guard::Mode mode = active_modes[i];
 						const RID shader = external_guard_indexed144->get_shader(mode);
 						if (shader.is_null()) {
-							create_err = ERR_UNAVAILABLE;
+							create_err = (Guard::is_validate_mode(mode) && !external_guard_indexed144->is_validate_mode_failed(mode)) ? ERR_BUSY : ERR_UNAVAILABLE;
 						} else {
 							const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
 							if (created.is_null()) {
@@ -5719,7 +5751,7 @@ int32_t ParticlesStorage::particles_external_fast_refresh_execute_batch_v1(
 			if (init_pipe.is_null() || finalize_pipe.is_null() || init_set.is_null() || finalize_set.is_null() ||
 					(need_validate && (validate_pipe.is_null() || validate_set.is_null()))) {
 				rollback_item_scope();
-				set_item_result(idx, ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
+				set_item_result(idx, (need_validate && validate_pipe.is_null() && !external_guard_indexed144->is_validate_mode_failed(validate_mode) && init_pipe.is_valid() && finalize_pipe.is_valid()) ? ERR_BUSY : ERR_UNAVAILABLE, best_slot, slot.lease_serial, slot.request.common.present_seq);
 				continue;
 			}
 

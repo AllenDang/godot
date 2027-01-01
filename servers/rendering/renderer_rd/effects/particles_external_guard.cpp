@@ -30,6 +30,7 @@
 
 #include "particles_external_guard.h"
 
+#include "servers/rendering/renderer_rd/deferred_shader_warmup.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_config.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -151,23 +152,89 @@ void ParticlesExternalGuard::request_cancel_and_wait_async() {
 		}
 		memdelete(job_to_free);
 	}
+	WorkerThreadPool::GroupID prewarm_group_to_wait = WorkerThreadPool::INVALID_TASK_ID;
+	AsyncPipelineJob *prewarm_job_to_free = nullptr;
+	int prewarm_compiling_group = -1;
+	ParticlesExternalGuardShaderRD *prewarm_compiling_shader = nullptr;
+	RID prewarm_compiling_version;
+	{
+		MutexLock lock(validate_prewarm_mutex);
+		if (prewarm_active_phase == GroupPhase::PIPELINE_CREATING) {
+			prewarm_group_to_wait = prewarm_pipeline_group;
+			prewarm_pipeline_group = WorkerThreadPool::INVALID_TASK_ID;
+			prewarm_job_to_free = prewarm_pipeline_job;
+			prewarm_pipeline_job = nullptr;
+		} else if (prewarm_active_phase == GroupPhase::SHADER_COMPILING) {
+			prewarm_compiling_group = prewarm_active_group;
+			prewarm_compiling_shader = shader;
+			prewarm_compiling_version = shader_version;
+		}
+		prewarm_active_group = -1;
+		prewarm_active_mode = -1;
+		prewarm_active_phase = GroupPhase::NONE;
+	}
+
+	if (prewarm_group_to_wait != WorkerThreadPool::INVALID_TASK_ID) {
+		if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
+			wtp->wait_for_group_task_completion(prewarm_group_to_wait);
+		}
+	}
+	if (prewarm_job_to_free != nullptr) {
+		if (RD *rd = RD::get_singleton()) {
+			for (uint32_t i = 0; i < prewarm_job_to_free->created_pipelines.size(); ++i) {
+				const RID pipe = prewarm_job_to_free->created_pipelines[i].second;
+				if (pipe.is_valid() && rd->compute_pipeline_is_valid(pipe)) {
+					rd->free_rid(pipe);
+				}
+			}
+		}
+		memdelete(prewarm_job_to_free);
+	}
+	if (prewarm_compiling_group >= 0 && prewarm_compiling_shader != nullptr && prewarm_compiling_version.is_valid()) {
+		(void)prewarm_compiling_shader->version_finish_group_compile_optional(prewarm_compiling_version, prewarm_compiling_group, true);
+	}
+
 	if (compiling_group >= 0 && compiling_shader != nullptr && compiling_version.is_valid()) {
 		(void)compiling_shader->version_finish_group_compile(compiling_version, compiling_group);
 	}
 }
 
-bool ParticlesExternalGuard::is_bg_idle() const {
-	MutexLock lock(async_state_mutex);
-	if (group_compile_starting) {
+bool ParticlesExternalGuard::is_validate_prewarm_bg_idle() const {
+	MutexLock lock(validate_prewarm_mutex);
+	if (prewarm_group_starting) {
 		return false;
 	}
-	if (active_phase == GroupPhase::PIPELINE_CREATING) {
-		return active_pipeline_job == nullptr || active_pipeline_job->finished.load(std::memory_order_acquire);
+	if (prewarm_active_phase == GroupPhase::PIPELINE_CREATING) {
+		return prewarm_pipeline_job == nullptr || prewarm_pipeline_job->finished.load(std::memory_order_acquire);
 	}
-	if (active_phase == GroupPhase::SHADER_COMPILING && active_group >= 0 && shader != nullptr && shader_version.is_valid()) {
-		return shader->version_is_group_compile_done(shader_version, active_group);
+	if (prewarm_active_phase == GroupPhase::SHADER_COMPILING && prewarm_active_group >= 0 && shader != nullptr && shader_version.is_valid()) {
+		return shader->version_is_group_compile_done(shader_version, prewarm_active_group);
 	}
 	return true;
+}
+
+uint32_t ParticlesExternalGuard::get_prewarm_completed_validate_mask() const {
+	MutexLock lock(validate_prewarm_mutex);
+	return prewarm_completed_mask;
+}
+
+bool ParticlesExternalGuard::is_bg_idle() const {
+	{
+		MutexLock lock(async_state_mutex);
+		if (group_compile_starting) {
+			return false;
+		}
+		if (active_phase == GroupPhase::PIPELINE_CREATING) {
+			if (!(active_pipeline_job == nullptr || active_pipeline_job->finished.load(std::memory_order_acquire))) {
+				return false;
+			}
+		} else if (active_phase == GroupPhase::SHADER_COMPILING && active_group >= 0 && shader != nullptr && shader_version.is_valid()) {
+			if (!shader->version_is_group_compile_done(shader_version, active_group)) {
+				return false;
+			}
+		}
+	}
+	return is_validate_prewarm_bg_idle();
 }
 
 void ParticlesExternalGuard::get_async_progress(uint32_t &r_completed_groups, uint32_t &r_total_groups, bool &r_done) const {
@@ -179,6 +246,13 @@ void ParticlesExternalGuard::get_async_progress(uint32_t &r_completed_groups, ui
 Error ParticlesExternalGuard::_clear_pipeline_prefix() {
 	ready = false;
 	completed_group_mask = 0;
+	{
+		MutexLock lock(validate_prewarm_mutex);
+		prewarm_completed_mask = 0u;
+		prewarm_active_group = -1;
+		prewarm_active_mode = -1;
+		prewarm_active_phase = GroupPhase::NONE;
+	}
 	{
 		MutexLock lock(lazy_validate_mutex);
 		lazy_validate_failed_mask = 0u;
@@ -213,7 +287,8 @@ Error ParticlesExternalGuard::_clear_pipeline_prefix() {
 }
 
 ParticlesExternalGuard::~ParticlesExternalGuard() {
-	if (shader || active_pipeline_group != WorkerThreadPool::INVALID_TASK_ID || active_pipeline_job != nullptr) {
+	if (shader || active_pipeline_group != WorkerThreadPool::INVALID_TASK_ID || active_pipeline_job != nullptr ||
+			prewarm_pipeline_group != WorkerThreadPool::INVALID_TASK_ID || prewarm_pipeline_job != nullptr) {
 		// No scheduler or completion guess is introduced here. A wrong-thread
 		// destruction is an owner bug; retain native objects rather than free them
 		// off-thread via ShaderRD's destructor. The owner must release on main RT.
@@ -382,49 +457,6 @@ Error ParticlesExternalGuard::_create_group_pipelines_sync(int p_group) {
 	return OK;
 }
 
-bool ParticlesExternalGuard::_ensure_validate_mode_compiled(Mode p_mode) const {
-	if (!ready || !is_validate_mode(p_mode) || !shader || shader_version.is_null()) {
-		return false;
-	}
-	RD *rd = RD::get_singleton();
-	if (!rd || _require_main_render_thread() != OK) {
-		return false;
-	}
-	MutexLock lock(lazy_validate_mutex);
-	if (pipelines[p_mode].is_valid()) {
-		return true;
-	}
-	const uint32_t bit = 1u << uint32_t(p_mode);
-	if ((lazy_validate_failed_mask & bit) != 0u) {
-		return false;
-	}
-	const int grp = group_for_mode(p_mode);
-	if (grp < int(GROUP_COUNT)) {
-		lazy_validate_failed_mask |= bit;
-		return false;
-	}
-	RenderingDeviceDriver::ScopedScudoPurgeDefer scudo_defer;
-	if (!shader->version_compile_group_sync_optional(shader_version, grp)) {
-		lazy_validate_failed_mask |= bit;
-		return false;
-	}
-	const RID variant = shader->version_get_shader(shader_version, p_mode);
-	if (variant.is_null()) {
-		lazy_validate_failed_mask |= bit;
-		return false;
-	}
-	const RID pipe = rd->compute_pipeline_create(variant);
-	if (pipe.is_null() || !rd->compute_pipeline_is_valid(pipe)) {
-		if (pipe.is_valid()) {
-			rd->free_rid(pipe);
-		}
-		lazy_validate_failed_mask |= bit;
-		return false;
-	}
-	pipelines[p_mode] = pipe;
-	return true;
-}
-
 Error ParticlesExternalGuard::_adopt_or_sync_active_group(bool p_blocking) {
 	if (active_phase == GroupPhase::PIPELINE_CREATING) {
 		if (!p_blocking && (active_pipeline_job == nullptr || !active_pipeline_job->finished.load(std::memory_order_acquire))) {
@@ -516,6 +548,336 @@ Error ParticlesExternalGuard::_adopt_or_sync_active_group(bool p_blocking) {
 		return _create_group_pipelines_sync(grp);
 	}
 	return OK;
+}
+
+ParticlesExternalGuard::Mode ParticlesExternalGuard::_pick_next_validate_prewarm_mode(uint32_t p_requested_mask, uint32_t p_completed_mask, uint32_t p_failed_mask) {
+	const uint32_t done_or_failed = p_completed_mask | p_failed_mask;
+	// Requested-only: never speculatively compile unrequested MODE_VALIDATE* variants post-ready on mobile.
+	const uint32_t candidates = p_requested_mask & ALL_VALIDATE_MODES_MASK & ~done_or_failed;
+	for (uint32_t m = 0; m < uint32_t(MODE_COUNT); ++m) {
+		if ((candidates & (1u << m)) != 0u && is_validate_mode(static_cast<Mode>(m))) {
+			return static_cast<Mode>(m);
+		}
+	}
+	return MODE_COUNT;
+}
+
+void ParticlesExternalGuard::request_validate_prewarm(uint32_t p_mode_mask) const {
+	const uint32_t filtered = p_mode_mask & ALL_VALIDATE_MODES_MASK;
+	if (filtered == 0u) {
+		return;
+	}
+	bool should_kick = false;
+	{
+		MutexLock lock(validate_prewarm_mutex);
+		prewarm_requested_mask |= filtered;
+		should_kick = ready && (filtered & ~prewarm_completed_mask) != 0u;
+	}
+	if (should_kick) {
+		if (std::shared_ptr<DeferredShaderWarmup> warmup = DeferredShaderWarmup::acquire_singleton()) {
+			warmup->mark_high_priority_pending();
+		}
+	}
+}
+
+bool ParticlesExternalGuard::has_pending_validate_prewarm() const {
+	if (!ready) {
+		return false;
+	}
+	uint32_t failed_mask = 0u;
+	uint32_t already_warm_mask = 0u;
+	{
+		MutexLock lock(lazy_validate_mutex);
+		failed_mask = lazy_validate_failed_mask;
+		for (uint32_t m = 0; m < uint32_t(MODE_COUNT); ++m) {
+			if (is_validate_mode(static_cast<Mode>(m)) && pipelines[m].is_valid()) {
+				already_warm_mask |= (1u << m);
+			}
+		}
+	}
+	MutexLock lock(validate_prewarm_mutex);
+	if (prewarm_active_phase != GroupPhase::NONE || prewarm_group_starting) {
+		return true;
+	}
+	return _pick_next_validate_prewarm_mode(prewarm_requested_mask, prewarm_completed_mask | already_warm_mask, failed_mask) != MODE_COUNT;
+}
+
+bool ParticlesExternalGuard::is_validate_mode_failed(Mode p_mode) const {
+	if (!is_validate_mode(p_mode)) {
+		return false;
+	}
+	MutexLock lock(lazy_validate_mutex);
+	return (lazy_validate_failed_mask & (1u << uint32_t(p_mode))) != 0u;
+}
+
+bool ParticlesExternalGuard::_kick_prewarm_pipeline_create() {
+	if (cancel_requested.load(std::memory_order_acquire) || !ready || !shader || shader_version.is_null()) {
+		return false;
+	}
+	RD *rd = RD::get_singleton();
+	if (!rd) {
+		return false;
+	}
+	int mode_idx = -1;
+	{
+		MutexLock lock(validate_prewarm_mutex);
+		mode_idx = prewarm_active_mode;
+	}
+	if (mode_idx < 0 || !is_validate_mode(static_cast<Mode>(mode_idx))) {
+		return false;
+	}
+	const RID variant = shader->version_get_shader(shader_version, mode_idx);
+	if (variant.is_null()) {
+		return false;
+	}
+	AsyncPipelineJob *job = memnew(AsyncPipelineJob);
+	job->rd = rd;
+	job->cancel_flag = &cancel_requested;
+	job->shader_variants.push_back({ mode_idx, variant });
+	job->created_pipelines.resize(1);
+	job->remaining.store(1u, std::memory_order_release);
+	if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
+		const WorkerThreadPool::GroupID gid = wtp->add_native_group_task(
+				&ParticlesExternalGuard::_pipeline_create_group_elem,
+				job,
+				1,
+				-1,
+				false,
+				"ParticlesExternalGuardValidatePSO");
+		MutexLock lock(validate_prewarm_mutex);
+		prewarm_pipeline_job = job;
+		prewarm_pipeline_group = gid;
+		prewarm_active_phase = GroupPhase::PIPELINE_CREATING;
+		return true;
+	}
+	_pipeline_create_group_elem(job, 0);
+	MutexLock lock(validate_prewarm_mutex);
+	prewarm_pipeline_job = job;
+	prewarm_pipeline_group = WorkerThreadPool::INVALID_TASK_ID;
+	prewarm_active_phase = GroupPhase::PIPELINE_CREATING;
+	return true;
+}
+
+Error ParticlesExternalGuard::_adopt_or_sync_prewarm_group(bool p_blocking) {
+	GroupPhase phase = GroupPhase::NONE;
+	int grp = -1;
+	int mode_idx = -1;
+	{
+		MutexLock lock(validate_prewarm_mutex);
+		phase = prewarm_active_phase;
+		grp = prewarm_active_group;
+		mode_idx = prewarm_active_mode;
+	}
+	if (phase == GroupPhase::PIPELINE_CREATING) {
+		WorkerThreadPool::GroupID gid = WorkerThreadPool::INVALID_TASK_ID;
+		AsyncPipelineJob *job = nullptr;
+		{
+			MutexLock lock(validate_prewarm_mutex);
+			if (!p_blocking && (prewarm_pipeline_job == nullptr || !prewarm_pipeline_job->finished.load(std::memory_order_acquire))) {
+				return ERR_BUSY;
+			}
+			gid = prewarm_pipeline_group;
+			prewarm_pipeline_group = WorkerThreadPool::INVALID_TASK_ID;
+			job = prewarm_pipeline_job;
+			prewarm_pipeline_job = nullptr;
+			prewarm_active_group = -1;
+			prewarm_active_mode = -1;
+			prewarm_active_phase = GroupPhase::NONE;
+		}
+		if (gid != WorkerThreadPool::INVALID_TASK_ID) {
+			if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
+				wtp->wait_for_group_task_completion(gid);
+			}
+		}
+		if (job == nullptr) {
+			return ERR_BUG;
+		}
+		RD *rd = RD::get_singleton();
+		Error job_err = static_cast<Error>(job->error.load(std::memory_order_acquire));
+		RID created_pipe;
+		if (job_err == OK && !job->created_pipelines.is_empty()) {
+			created_pipe = job->created_pipelines[0].second;
+			if (created_pipe.is_null() || !rd || !rd->compute_pipeline_is_valid(created_pipe)) {
+				job_err = ERR_CANT_CREATE;
+			}
+		}
+		if (job_err != OK) {
+			if (rd && created_pipe.is_valid() && rd->compute_pipeline_is_valid(created_pipe)) {
+				rd->free_rid(created_pipe);
+			}
+			memdelete(job);
+			if (mode_idx >= 0) {
+				MutexLock lock(lazy_validate_mutex);
+				lazy_validate_failed_mask |= (1u << uint32_t(mode_idx));
+			}
+			return job_err;
+		}
+		{
+			MutexLock lock(lazy_validate_mutex);
+			if (pipelines[mode_idx].is_null()) {
+				pipelines[mode_idx] = created_pipe;
+				lazy_validate_failed_mask &= ~(1u << uint32_t(mode_idx));
+				created_pipe = RID();
+			}
+		}
+		if (rd && created_pipe.is_valid() && rd->compute_pipeline_is_valid(created_pipe)) {
+			rd->free_rid(created_pipe);
+		}
+		memdelete(job);
+		{
+			MutexLock lock(validate_prewarm_mutex);
+			prewarm_completed_mask |= (1u << uint32_t(mode_idx));
+		}
+		return OK;
+	}
+	if (phase == GroupPhase::SHADER_COMPILING) {
+		if (!p_blocking && !shader->version_is_group_compile_done(shader_version, grp)) {
+			return ERR_BUSY;
+		}
+		if (!shader->version_finish_group_compile_optional(shader_version, grp, true)) {
+			{
+				MutexLock lock(validate_prewarm_mutex);
+				prewarm_active_group = -1;
+				prewarm_active_mode = -1;
+				prewarm_active_phase = GroupPhase::NONE;
+			}
+			if (mode_idx >= 0) {
+				MutexLock lock(lazy_validate_mutex);
+				lazy_validate_failed_mask |= (1u << uint32_t(mode_idx));
+			}
+			return ERR_CANT_CREATE;
+		}
+		MutexLock lock(validate_prewarm_mutex);
+		prewarm_active_phase = GroupPhase::SHADER_DONE_AWAITING_PIPELINE;
+		return OK;
+	}
+	return OK;
+}
+
+ParticlesExternalGuard::AsyncStepStatus ParticlesExternalGuard::step_post_ready_validate_prewarm(bool p_paused) {
+	if (!ready) {
+		// Wait until startup GROUP_COUNT=2 warmup has completed.
+		const Error term = get_terminal_error();
+		if (term != ERR_UNCONFIGURED && term != OK) {
+			return AsyncStepStatus::COMPLETED;
+		}
+		return AsyncStepStatus::IDLE;
+	}
+	if (cancel_requested.load(std::memory_order_acquire) || _require_main_render_thread() != OK || !shader || shader_version.is_null()) {
+		return AsyncStepStatus::IDLE;
+	}
+
+	GroupPhase phase = GroupPhase::NONE;
+	{
+		MutexLock lock(validate_prewarm_mutex);
+		phase = prewarm_active_phase;
+	}
+	if (phase == GroupPhase::PIPELINE_CREATING || phase == GroupPhase::SHADER_COMPILING) {
+		const Error err = _adopt_or_sync_prewarm_group(false);
+		if (err == ERR_BUSY) {
+			return AsyncStepStatus::IN_PROGRESS;
+		}
+		if (cancel_requested.load(std::memory_order_acquire)) {
+			return AsyncStepStatus::IDLE;
+		}
+		{
+			MutexLock lock(validate_prewarm_mutex);
+			phase = prewarm_active_phase;
+		}
+	}
+	if (phase == GroupPhase::SHADER_DONE_AWAITING_PIPELINE) {
+		if (p_paused || cancel_requested.load(std::memory_order_acquire)) {
+			return AsyncStepStatus::IDLE;
+		}
+		if (!_kick_prewarm_pipeline_create()) {
+			int failed_mode = -1;
+			{
+				MutexLock lock(validate_prewarm_mutex);
+				failed_mode = prewarm_active_mode;
+				prewarm_active_group = -1;
+				prewarm_active_mode = -1;
+				prewarm_active_phase = GroupPhase::NONE;
+			}
+			if (failed_mode >= 0) {
+				MutexLock lock(lazy_validate_mutex);
+				lazy_validate_failed_mask |= (1u << uint32_t(failed_mode));
+			}
+		}
+		return AsyncStepStatus::IN_PROGRESS;
+	}
+
+	// Sync already-compiled lazy validate pipelines into prewarm_completed_mask.
+	uint32_t already_warm_mask = 0u;
+	uint32_t failed_mask = 0u;
+	{
+		MutexLock lock(lazy_validate_mutex);
+		for (uint32_t m = 0; m < uint32_t(MODE_COUNT); ++m) {
+			if (is_validate_mode(static_cast<Mode>(m)) && pipelines[m].is_valid()) {
+				already_warm_mask |= (1u << m);
+			}
+		}
+		failed_mask = lazy_validate_failed_mask;
+	}
+	uint32_t req_mask = 0u;
+	uint32_t comp_mask = 0u;
+	{
+		MutexLock lock(validate_prewarm_mutex);
+		prewarm_completed_mask |= already_warm_mask;
+		req_mask = prewarm_requested_mask;
+		comp_mask = prewarm_completed_mask;
+	}
+
+	const Mode next_mode = _pick_next_validate_prewarm_mode(req_mask, comp_mask, failed_mask);
+	if (next_mode == MODE_COUNT) {
+		return AsyncStepStatus::COMPLETED;
+	}
+	if (p_paused || cancel_requested.load(std::memory_order_acquire)) {
+		return AsyncStepStatus::IDLE;
+	}
+	const int grp = group_for_mode(next_mode);
+	if (grp < int(GROUP_COUNT)) {
+		MutexLock lock(lazy_validate_mutex);
+		lazy_validate_failed_mask |= (1u << uint32_t(next_mode));
+		return AsyncStepStatus::IN_PROGRESS;
+	}
+	{
+		MutexLock lock(validate_prewarm_mutex);
+		prewarm_active_group = grp;
+		prewarm_active_mode = int(next_mode);
+		prewarm_active_phase = GroupPhase::SHADER_COMPILING;
+		prewarm_group_starting = true;
+	}
+	const bool started = shader->version_start_group_compile(shader_version, grp);
+	if (!started) {
+		// Group compile did not start (e.g. variant array retired or already enabled).
+		// Never block on version_get_shader() while another thread may still be compiling;
+		// only advance if non-blocking completion check succeeds, otherwise fail cleanly
+		// so step_post_ready_validate_prewarm() never wedges IN_PROGRESS forever.
+		if (shader->version_is_group_compile_done(shader_version, grp) &&
+				shader->version_finish_group_compile_optional(shader_version, grp, true)) {
+			MutexLock lock(validate_prewarm_mutex);
+			prewarm_group_starting = false;
+			prewarm_active_phase = GroupPhase::SHADER_DONE_AWAITING_PIPELINE;
+			return AsyncStepStatus::IN_PROGRESS;
+		}
+		{
+			MutexLock lock(validate_prewarm_mutex);
+			prewarm_group_starting = false;
+			prewarm_active_group = -1;
+			prewarm_active_mode = -1;
+			prewarm_active_phase = GroupPhase::NONE;
+		}
+		{
+			MutexLock lock(lazy_validate_mutex);
+			lazy_validate_failed_mask |= (1u << uint32_t(next_mode));
+		}
+		return AsyncStepStatus::IN_PROGRESS;
+	}
+	{
+		MutexLock lock(validate_prewarm_mutex);
+		prewarm_group_starting = false;
+	}
+	return AsyncStepStatus::IN_PROGRESS;
 }
 
 ParticlesExternalGuard::AsyncStepStatus ParticlesExternalGuard::step_async_prepare(bool p_paused) {
@@ -712,17 +1074,21 @@ RID ParticlesExternalGuard::get_pipeline(Mode p_mode) const {
 		return RID();
 	}
 	if (is_validate_mode(p_mode)) {
+		bool failed = false;
 		{
 			MutexLock lock(lazy_validate_mutex);
 			if (pipelines[p_mode].is_valid()) {
 				return pipelines[p_mode];
 			}
+			failed = (lazy_validate_failed_mask & (1u << uint32_t(p_mode))) != 0u;
 		}
-		if (!_ensure_validate_mode_compiled(p_mode)) {
-			return RID();
+		// Strictly non-blocking: enqueue background post-ready prewarm and fail open
+		// so frame_pre_draw / draw never stall synchronously on vendor_pipeline_compile_mutex.
+		// Never re-request a mode that has permanently failed.
+		if (!failed) {
+			request_validate_prewarm(1u << uint32_t(p_mode));
 		}
-		MutexLock lock(lazy_validate_mutex);
-		return pipelines[p_mode];
+		return RID();
 	}
 	return pipelines[p_mode];
 }
@@ -732,12 +1098,17 @@ RID ParticlesExternalGuard::get_shader(Mode p_mode) {
 		return RID();
 	}
 	if (is_validate_mode(p_mode)) {
-		bool need_compile = false;
+		bool pipe_ready = false;
+		bool failed = false;
 		{
 			MutexLock lock(lazy_validate_mutex);
-			need_compile = pipelines[p_mode].is_null();
+			pipe_ready = pipelines[p_mode].is_valid();
+			failed = (lazy_validate_failed_mask & (1u << uint32_t(p_mode))) != 0u;
 		}
-		if (need_compile && !_ensure_validate_mode_compiled(p_mode)) {
+		if (!pipe_ready) {
+			if (!failed) {
+				request_validate_prewarm(1u << uint32_t(p_mode));
+			}
 			return RID();
 		}
 	}

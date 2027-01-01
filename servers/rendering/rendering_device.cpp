@@ -8635,6 +8635,7 @@ Error RenderingDevice::screen_create(DisplayServerEnums::WindowID p_screen) {
 }
 
 Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p_screen) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 	_THREAD_SAFE_METHOD_
 	const Error recording_error = _recording_error();
 	if (recording_error != OK) {
@@ -10507,6 +10508,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_indirect_reco
 }
 
 void RenderingDevice::draw_list_set_viewport(DrawListID p_list, const Rect2 &p_rect) {
+	ERR_RENDER_THREAD_GUARD();
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
 	ERR_FAIL_COND(!draw_list.active);
 	FLUSH_PENDING_ADOPTED_REPLAY();

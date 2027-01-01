@@ -3623,11 +3623,20 @@ private:
 		if (issue_error != OK) {
 			return issue_error;
 		}
+		const Error wait_error = frame_wait_error.load();
+		if (wait_error != OK) {
+			return wait_error;
+		}
+		// Off-thread resource creation (can_create_resources_async()) never records into
+		// the render thread's draw_graph or readback callbacks, and must not block on
+		// (or unsafely read) render-thread-only transient frame-wait/disposal state.
+		if (Thread::get_caller_id() != render_thread_id) {
+			return OK;
+		}
 		if (!frames.is_empty() && uint32_t(frame) < frames.size() && frames[frame].qualification_graph_closed) {
 			return ERR_BUSY; // A source retry cannot reopen the already closed graph.
 		}
-		const Error wait_error = frame_wait_error.load();
-		return wait_error != OK ? wait_error : ((frame_wait_draining.load() || qualification_frame_advance_pending.load() || native_disposal_active.load()) ? ERR_BUSY : OK);
+		return (frame_wait_draining.load() || qualification_frame_advance_pending.load() || native_disposal_active.load()) ? ERR_BUSY : OK;
 	}
 	String _recording_suspended_message(Error p_error) const {
 		if (_recording_fatal_error() != OK || frame_wait_native_code_valid.load()) {
