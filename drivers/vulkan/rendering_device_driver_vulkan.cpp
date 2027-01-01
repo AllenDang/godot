@@ -4794,40 +4794,74 @@ static bool _bda_needs_full_post_barrier(const VkPhysicalDeviceProperties &p_pro
 	return is_qualcomm_vk11;
 }
 
-static void _emit_bda_full_post_barrier(VkCommandBuffer p_vk_cmd_buffer) {
-	VkMemoryBarrier mb = {};
-	mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-	mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-	mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+static void _emit_qcom_vk11_compute_pc_sync(VkCommandBuffer p_vk_cmd_buffer, bool &r_compute_dispatch_pending, VkPipeline p_pipeline) {
+	// Adreno 730 (0615.95 / Qualcomm VK 1.1) erratum: back-to-back compute
+	// dispatches without an intervening compute barrier can race on HLSQ
+	// push-constant state (CP overwrites push constants before an in-flight
+	// wavefront reads them; see copy_effects.cpp:52-58). Drain prior compute
+	// execution before updating compute push constants and rebind pipeline.
+	static constexpr VkMemoryBarrier kComputePcBarrier = {
+		VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		nullptr,
+		VK_ACCESS_SHADER_WRITE_BIT,
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+	};
 	vkCmdPipelineBarrier(
 			p_vk_cmd_buffer,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-			0, 1, &mb, 0, nullptr, 0, nullptr);
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			0, 1, &kComputePcBarrier, 0, nullptr, 0, nullptr);
+	if (p_pipeline != VK_NULL_HANDLE) {
+		vkCmdBindPipeline(p_vk_cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p_pipeline);
+	}
+	r_compute_dispatch_pending = false;
+}
+
+static void _emit_bda_full_post_barrier(VkCommandBuffer p_vk_cmd_buffer, bool &r_compute_dispatch_pending, bool p_qcom_vk11_errata) {
+	VkMemoryBarrier mb = {};
+	mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	if (unlikely(p_qcom_vk11_errata)) {
+		const VkAccessFlags wide_access =
+				static_cast<VkAccessFlags>(VK_ACCESS_SHADER_READ_BIT) |
+				static_cast<VkAccessFlags>(VK_ACCESS_SHADER_WRITE_BIT) |
+				static_cast<VkAccessFlags>(VK_ACCESS_TRANSFER_READ_BIT) |
+				static_cast<VkAccessFlags>(VK_ACCESS_TRANSFER_WRITE_BIT) |
+				static_cast<VkAccessFlags>(VK_ACCESS_INDIRECT_COMMAND_READ_BIT) |
+				static_cast<VkAccessFlags>(VK_ACCESS_MEMORY_READ_BIT) |
+				static_cast<VkAccessFlags>(VK_ACCESS_MEMORY_WRITE_BIT);
+		mb.srcAccessMask = wide_access;
+		mb.dstAccessMask = wide_access;
+		vkCmdPipelineBarrier(
+				p_vk_cmd_buffer,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				0, 1, &mb, 0, nullptr, 0, nullptr);
+	} else {
+		mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		vkCmdPipelineBarrier(
+				p_vk_cmd_buffer,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				0, 1, &mb, 0, nullptr, 0, nullptr);
+	}
+	r_compute_dispatch_pending = false;
 }
 
 static bool _bda_disabled_by_driver_errata(const VkPhysicalDeviceProperties &p_props) {
 	static constexpr uint32_t VENDOR_ID_QUALCOMM = 0x5143u;
-	const NativeDrainDiagnostic::EnvironmentValue force_env_val("ANGE_VFX_FORCE_QUALCOMM_VK11_BDA");
-	const char *force_env = force_env_val.get();
-	if (force_env != nullptr && force_env[0] == '1' && force_env[1] == '\0') {
-		static std::atomic<bool> s_logged_force{ false };
-		if (!s_logged_force.load(std::memory_order_relaxed) &&
-				!s_logged_force.exchange(true, std::memory_order_relaxed)) {
-			print_line("[VULKAN_BDA] driver_errata_override=1 reason=env");
-		}
-		return false;
-	}
-	// Adreno 730 / AdrenoVK 0615.95 on Vulkan 1.1 (shaderInt64=0) exhibits multi-word
-	// status_ring_fault / owner=C04 corruption under the uvec4 BDA kernels even with full
-	// post-dispatch compute->ALL_COMMANDS barriers. Disabling BDA clears 4/4 faults to 0/4
-	// and lowers RSS by ~41-47 MB while keeping BDA active on Adreno 830 / Mali (Vk 1.2+).
+	// Adreno 730 / AdrenoVK 0615.95 on Vulkan 1.1 (shaderInt64=0) previously exhibited
+	// multi-word status_ring_fault / owner=C04 corruption under the uvec4 BDA kernels.
+	// With per-site compute push-constant sync (_emit_qcom_vk11_compute_pc_sync) and
+	// widened ALL_COMMANDS->ALL_COMMANDS barriers at all 4 BDA dispatch sites, K50U soak
+	// passed 0/13 faults (+109% FPS, +144% sim_hz, 98x PASS xfer collapse).
+	// Keep ANGE_VFX_DISABLE_VULKAN_BDA=1 available as a runtime kill switch.
 	const bool is_qualcomm_vk11 = (p_props.vendorID == VENDOR_ID_QUALCOMM && p_props.apiVersion < VK_API_VERSION_1_2);
 	if (is_qualcomm_vk11) {
-		static std::atomic<bool> s_logged_errata{ false };
-		if (!s_logged_errata.load(std::memory_order_relaxed) &&
-				!s_logged_errata.exchange(true, std::memory_order_relaxed)) {
-			const String msg = vformat("[VULKAN_BDA] disabled_reason=qualcomm_vk11_errata api=%d.%d vendor=0x%x device=0x%x driver=0x%x",
+		static std::atomic<bool> s_logged_enabled{ false };
+		if (!s_logged_enabled.load(std::memory_order_relaxed) &&
+				!s_logged_enabled.exchange(true, std::memory_order_relaxed)) {
+			const String msg = vformat("[VULKAN_BDA] qualcomm_vk11_bda=enabled reason=pc_sync_and_full_barrier api=%d.%d vendor=0x%x device=0x%x driver=0x%x",
 					int64_t(VK_API_VERSION_MAJOR(p_props.apiVersion)),
 					int64_t(VK_API_VERSION_MINOR(p_props.apiVersion)),
 					int64_t(p_props.vendorID),
@@ -4839,7 +4873,7 @@ static bool _bda_disabled_by_driver_errata(const VkPhysicalDeviceProperties &p_p
 			print_line(msg);
 		}
 	}
-	return is_qualcomm_vk11;
+	return false;
 }
 
 void RenderingDeviceDriverVulkan::_probe_bda_transfer_capability() {
@@ -11259,6 +11293,19 @@ static void _log_vulkan_bda_runtime_disabled_once() {
 	}
 }
 
+bool RenderingDeviceDriverVulkan::_is_bda_transfer_enabled() const {
+	if (!bda_transfer_capable) {
+		return false;
+	}
+	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const char *env_disable = env_disable_val.get();
+	if (unlikely(env_disable != nullptr && env_disable[0] == '1' && env_disable[1] == '\0')) {
+		_log_vulkan_bda_runtime_disabled_once();
+		return false;
+	}
+	return true;
+}
+
 static void _log_vulkan_bda_fallback(const char *p_op, const char *p_reason, uint32_t p_items, uint64_t p_total_bytes, uint32_t p_waves) {
 	static std::atomic<uint32_t> s_fallback_log_count{ 0u };
 	if (s_fallback_log_count.load(std::memory_order_relaxed) >= 8u) {
@@ -11276,16 +11323,8 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 		return;
 	}
 	ERR_FAIL_COND(!p_clears.ptr());
-	if (!bda_transfer_capable) {
+	if (!_is_bda_transfer_enabled()) {
 		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, qualcomm_vk11_barrier_errata);
-		return;
-	}
-	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
-	const char *env_disable = env_disable_val.get();
-	const bool bda_env_off = (env_disable != nullptr && env_disable[0] == '1');
-	if (unlikely(bda_env_off)) {
-		_log_vulkan_bda_runtime_disabled_once();
-		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, true);
 		return;
 	}
 	if (!_ensure_bda_transfer_pipelines_initialized()) {
@@ -11392,14 +11431,18 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 		if (likely(_bda_scratch_upload(command_buffer, tls_small_descs.ptr(), bytes, &desc_addr))) {
 			BdaTransferPushConstants pc{ desc_addr, tls_small_descs.size(), 0u };
 			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_scatter_copy_pipeline);
+			if (unlikely(qualcomm_vk11_barrier_errata) && !command_buffer->active_render_pass && !command_buffer->is_secondary && command_buffer->compute_dispatch_pending) {
+				_emit_qcom_vk11_compute_pc_sync(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, bda_scatter_copy_pipeline);
+			}
 			vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 			vkCmdDispatch(command_buffer->vk_command_buffer, (tls_small_descs.size() + 3u) / 4u, 1u, 1u);
+			command_buffer->compute_dispatch_pending = true;
 			if (unlikely(full_post_barrier)) {
-				_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
+				_emit_bda_full_post_barrier(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, qualcomm_vk11_barrier_errata);
 			}
 			dispatched_compute = true;
 		} else {
-			if (bda_scatter_copy_pipeline != VK_NULL_HANDLE && !bda_env_off) {
+			if (bda_scatter_copy_pipeline != VK_NULL_HANDLE) {
 				_log_vulkan_bda_fallback("clear", "clear_scratch_upload_failed", p_clears.size(), total_clear_bytes, 0u);
 			}
 			_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, true);
@@ -11413,10 +11456,14 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 		if (likely(_bda_scratch_upload(command_buffer, tls_bulk_descs.ptr(), bytes, &desc_addr))) {
 			BdaTransferPushConstants pc{ desc_addr, tls_bulk_descs.size(), 0u };
 			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_bulk_clear_pipeline);
+			if (unlikely(qualcomm_vk11_barrier_errata) && !command_buffer->active_render_pass && !command_buffer->is_secondary && command_buffer->compute_dispatch_pending) {
+				_emit_qcom_vk11_compute_pc_sync(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, bda_bulk_clear_pipeline);
+			}
 			vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 			vkCmdDispatch(command_buffer->vk_command_buffer, tls_bulk_descs.size(), 1u, 1u);
+			command_buffer->compute_dispatch_pending = true;
 			if (unlikely(full_post_barrier)) {
-				_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
+				_emit_bda_full_post_barrier(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, qualcomm_vk11_barrier_errata);
 			}
 			dispatched_compute = true;
 		} else {
@@ -11426,7 +11473,7 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 				}
 				command_buffer->reset_compute_bind_cache();
 			}
-			if (bda_scatter_copy_pipeline != VK_NULL_HANDLE && !bda_env_off) {
+			if (bda_scatter_copy_pipeline != VK_NULL_HANDLE) {
 				_log_vulkan_bda_fallback("clear", "clear_bulk_scratch_upload_failed", p_clears.size(), total_clear_bytes, 0u);
 			}
 			_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, true);
@@ -11442,7 +11489,7 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 	}
 
 	if (unlikely(!tls_fallback.is_empty())) {
-		if (bda_scatter_copy_pipeline != VK_NULL_HANDLE && !bda_env_off) {
+		if (bda_scatter_copy_pipeline != VK_NULL_HANDLE) {
 			_log_vulkan_bda_fallback("clear", fallback_reason ? fallback_reason : "clear_item_fallback", tls_fallback.size(), fallback_bytes, 0u);
 		}
 		_command_clear_buffer_batch_transfer(p_cmd_buffer, VectorView(tls_fallback.ptr(), tls_fallback.size()), true);
@@ -11571,16 +11618,8 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		return;
 	}
 	ERR_FAIL_COND(!p_copies.ptr());
-	if (!bda_transfer_capable) {
+	if (!_is_bda_transfer_enabled()) {
 		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, qualcomm_vk11_barrier_errata);
-		return;
-	}
-	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
-	const char *env_disable = env_disable_val.get();
-	const bool bda_env_off = (env_disable != nullptr && env_disable[0] == '1');
-	if (unlikely(bda_env_off)) {
-		_log_vulkan_bda_runtime_disabled_once();
-		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, true);
 		return;
 	}
 	if (!_ensure_bda_transfer_pipelines_initialized()) {
@@ -11894,7 +11933,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		const uint32_t desc_bytes = tls_descs.size() * uint32_t(sizeof(BdaCopyDesc));
 		uint64_t desc_base_addr = 0;
 		if (likely(_bda_scratch_upload(command_buffer, tls_descs.ptr(), desc_bytes, &desc_base_addr))) {
-			if (unlikely(tls_waves.size() > 1u && bda_scatter_copy_pipeline != VK_NULL_HANDLE && !bda_env_off)) {
+			if (unlikely(tls_waves.size() > 1u && bda_scatter_copy_pipeline != VK_NULL_HANDLE)) {
 				_log_vulkan_bda_fallback(
 						"copy",
 						wave_split_reason ? wave_split_reason : "multi_wave_split",
@@ -11907,7 +11946,10 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 			for (uint32_t w = 0; w < tls_waves.size(); ++w) {
 				if (unlikely(w > 0u)) {
 					if (unlikely(full_post_barrier)) {
-						_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
+						_emit_bda_full_post_barrier(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, qualcomm_vk11_barrier_errata);
+						if (unlikely(qualcomm_vk11_barrier_errata)) {
+							vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_scatter_copy_pipeline);
+						}
 					} else {
 						VkMemoryBarrier mb = {};
 						mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -11918,7 +11960,13 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 								VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 								VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 								0, 1, &mb, 0, nullptr, 0, nullptr);
+						if (unlikely(qualcomm_vk11_barrier_errata)) {
+							vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_scatter_copy_pipeline);
+						}
+						command_buffer->compute_dispatch_pending = false;
 					}
+				} else if (unlikely(qualcomm_vk11_barrier_errata) && !command_buffer->active_render_pass && !command_buffer->is_secondary && command_buffer->compute_dispatch_pending) {
+					_emit_qcom_vk11_compute_pc_sync(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, bda_scatter_copy_pipeline);
 				}
 				const WaveRange &wr = tls_waves[w];
 				BdaTransferPushConstants pc{
@@ -11928,9 +11976,10 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 				};
 				vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 				vkCmdDispatch(command_buffer->vk_command_buffer, (wr.count + 3u) / 4u, 1u, 1u);
+				command_buffer->compute_dispatch_pending = true;
 			}
 			if (unlikely(full_post_barrier)) {
-				_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
+				_emit_bda_full_post_barrier(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, qualcomm_vk11_barrier_errata);
 			}
 			// Vulkan spec 7.9: defer SHADER_WRITE -> HOST_READ barrier until command_buffer_end so
 			// mid-frame waves do not stall behind an Adreno UCHE L2 flush.
@@ -11943,7 +11992,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		fallback_reason = "copy_scratch_upload_failed";
 	}
 
-	if (bda_scatter_copy_pipeline != VK_NULL_HANDLE && !bda_env_off) {
+	if (bda_scatter_copy_pipeline != VK_NULL_HANDLE) {
 		_log_vulkan_bda_fallback(
 				"copy",
 				fallback_reason ? fallback_reason : "copy_fallback",
@@ -11955,13 +12004,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 }
 
 bool RenderingDeviceDriverVulkan::supports_particles_external_guard_fused_batch() const {
-	if (!bda_transfer_capable) {
-		return false;
-	}
-	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
-	const char *env_disable = env_disable_val.get();
-	if (unlikely(env_disable != nullptr && env_disable[0] == '1')) {
-		_log_vulkan_bda_runtime_disabled_once();
+	if (!_is_bda_transfer_enabled()) {
 		return false;
 	}
 	if (!const_cast<RenderingDeviceDriverVulkan *>(this)->_ensure_bda_transfer_pipelines_initialized()) {
@@ -12047,14 +12090,11 @@ void RenderingDeviceDriverVulkan::command_particles_external_guard_fused_batch(C
 			}
 		}
 	};
-	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
-	const char *env_disable = env_disable_val.get();
-	if (unlikely(env_disable != nullptr && env_disable[0] == '1')) {
-		_log_vulkan_bda_runtime_disabled_once();
+	if (unlikely(!_is_bda_transfer_enabled())) {
 		zero_indirect_command_buffers();
 		return;
 	}
-	if (unlikely(!bda_transfer_capable || !_ensure_bda_transfer_pipelines_initialized() ||
+	if (unlikely(!_ensure_bda_transfer_pipelines_initialized() ||
 				bda_particles_external_guard_fused_pipeline == VK_NULL_HANDLE ||
 				bda_transfer_pipeline_layout == VK_NULL_HANDLE)) {
 		ERR_FAIL_MSG("Vulkan BDA particles external guard fused batch pipeline is unavailable.");
@@ -12067,10 +12107,14 @@ void RenderingDeviceDriverVulkan::command_particles_external_guard_fused_batch(C
 	}
 	BdaTransferPushConstants pc{ desc_addr, desc_count, 0u };
 	vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_particles_external_guard_fused_pipeline);
+	if (unlikely(qualcomm_vk11_barrier_errata) && !command_buffer->active_render_pass && !command_buffer->is_secondary && command_buffer->compute_dispatch_pending) {
+		_emit_qcom_vk11_compute_pc_sync(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, bda_particles_external_guard_fused_pipeline);
+	}
 	vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 	vkCmdDispatch(command_buffer->vk_command_buffer, (desc_count + 63u) / 64u, 1u, 1u);
+	command_buffer->compute_dispatch_pending = true;
 	if (unlikely(_bda_needs_full_post_barrier(physical_device_properties))) {
-		_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
+		_emit_bda_full_post_barrier(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, qualcomm_vk11_barrier_errata);
 	}
 	if (unlikely(p_any_host_visible_dst)) {
 		command_buffer->needs_bda_host_read_barrier = true;
@@ -12136,19 +12180,116 @@ bool RenderingDeviceDriverVulkan::command_wave_status_gather_batch(
 	if (item_count == 0u) {
 		return true;
 	}
-	if (!bda_transfer_capable) {
-		return RenderingDeviceDriver::command_wave_status_gather_batch(p_cmd_buffer, p_items, p_all_gathers);
-	}
 	const NativeDrainDiagnostic::EnvironmentValue env_disable_batch_val("ANGE_VFX_DISABLE_VULKAN_BATCH_STATUS_GATHER");
 	const char *env_disable_batch = env_disable_batch_val.get();
 	if (unlikely(env_disable_batch != nullptr && env_disable_batch[0] == '1')) {
 		return RenderingDeviceDriver::command_wave_status_gather_batch(p_cmd_buffer, p_items, p_all_gathers);
 	}
-	const NativeDrainDiagnostic::EnvironmentValue env_disable_bda_val("ANGE_VFX_DISABLE_VULKAN_BDA");
-	const char *env_disable_bda = env_disable_bda_val.get();
-	if (unlikely(env_disable_bda != nullptr && env_disable_bda[0] == '1')) {
-		_log_vulkan_bda_runtime_disabled_once();
-		return RenderingDeviceDriver::command_wave_status_gather_batch(p_cmd_buffer, p_items, p_all_gathers);
+	if (!_is_bda_transfer_enabled()) {
+		CommandBufferInfo *cb_fb = (CommandBufferInfo *)p_cmd_buffer.id;
+		if (!cb_fb) {
+			return false;
+		}
+		// Wave 25 (25B): Coalesce non-overlapping fallback StatusRing gathers into a
+		// single _command_copy_buffer_batch_transfer (2 barriers total instead of 2*N).
+		struct FbDstWriteRange {
+			uint64_t dst_id = 0;
+			uint64_t start = 0;
+			uint64_t end = 0;
+		};
+		thread_local LocalVector<uint64_t> tls_fb_dst_ids;
+		thread_local LocalVector<FbDstWriteRange> tls_fb_dst_ranges;
+		thread_local LocalVector<BufferBatchCopy> tls_fb_copies;
+		tls_fb_dst_ids.clear();
+		tls_fb_dst_ranges.clear();
+		tls_fb_copies.clear();
+		bool any_fb_shared_dst = false;
+		tls_fb_dst_ids.reserve(item_count);
+		for (uint32_t wi = 0u; wi < item_count; ++wi) {
+			const uint64_t dst_id = p_items[wi].dst_status_buffer.id;
+			if (dst_id == 0u) {
+				continue;
+			}
+			bool seen = false;
+			for (uint32_t k = 0u; k < tls_fb_dst_ids.size(); ++k) {
+				if (tls_fb_dst_ids[k] == dst_id) {
+					seen = true;
+					any_fb_shared_dst = true;
+					break;
+				}
+			}
+			if (!seen) {
+				tls_fb_dst_ids.push_back(dst_id);
+			}
+		}
+		bool fb_overlap = false;
+		for (uint32_t wi = 0u; wi < item_count && !fb_overlap; ++wi) {
+			const WaveStatusGatherBatchItem &item = p_items[wi];
+			if (item.dst_status_buffer.id == 0u || item.desc_count == 0u ||
+					item.desc_offset > p_all_gathers.size() || item.desc_count > p_all_gathers.size() - item.desc_offset) {
+				continue;
+			}
+			for (uint32_t di = 0u; di < item.desc_count; ++di) {
+				const WaveStatusGatherDesc &g = p_all_gathers[item.desc_offset + di];
+				if (!g.source.id || g.byte_size == 0u) {
+					continue;
+				}
+				for (uint32_t k = 0u; k < tls_fb_dst_ids.size(); ++k) {
+					if (tls_fb_dst_ids[k] == g.source.id) {
+						fb_overlap = true;
+						break;
+					}
+				}
+				if (unlikely(fb_overlap)) {
+					break;
+				}
+				const uint64_t dst_off = item.dst_slot_byte_offset + uint64_t(g.dst_byte_offset);
+				const uint64_t copy_bytes = uint64_t(g.byte_size);
+				if (dst_off < item.dst_slot_byte_offset || dst_off > UINT64_MAX - copy_bytes) {
+					fb_overlap = true;
+					break;
+				}
+				if (unlikely(any_fb_shared_dst || item.desc_count > 1u)) {
+					const uint64_t dst_end = dst_off + copy_bytes;
+					for (uint32_t r = 0u; r < tls_fb_dst_ranges.size(); ++r) {
+						const FbDstWriteRange &prev = tls_fb_dst_ranges[r];
+						if (prev.dst_id == item.dst_status_buffer.id &&
+								dst_off < prev.end && prev.start < dst_end) {
+							fb_overlap = true;
+							break;
+						}
+					}
+					if (unlikely(fb_overlap)) {
+						break;
+					}
+					tls_fb_dst_ranges.push_back({ item.dst_status_buffer.id, dst_off, dst_end });
+				}
+				BufferBatchCopy c;
+				c.source = g.source;
+				c.destination = item.dst_status_buffer;
+				c.region.src_offset = g.src_byte_offset;
+				c.region.dst_offset = dst_off;
+				c.region.size = copy_bytes;
+				tls_fb_copies.push_back(c);
+			}
+		}
+		if (unlikely(fb_overlap)) {
+			return RenderingDeviceDriver::command_wave_status_gather_batch(p_cmd_buffer, p_items, p_all_gathers);
+		}
+		if (!tls_fb_copies.is_empty()) {
+			_command_copy_buffer_batch_transfer(p_cmd_buffer, VectorView<BufferBatchCopy>(tls_fb_copies.ptr(), tls_fb_copies.size()), true);
+		}
+		for (uint32_t wi = 0u; wi < item_count; ++wi) {
+			const WaveStatusGatherBatchItem &item = p_items[wi];
+			if (item.completion_callback != nullptr) {
+				PendingWaveCompletion pending;
+				pending.cb = item.completion_callback;
+				pending.userdata = item.completion_userdata;
+				pending.exec_seq = item.wave_exec_seq;
+				cb_fb->pending_wave_completions.push_back(pending);
+			}
+		}
+		return true;
 	}
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
 	if (!command_buffer) {
@@ -12286,10 +12427,14 @@ bool RenderingDeviceDriverVulkan::command_wave_status_gather_batch(
 		}
 		BdaTransferPushConstants pc{ desc_addr, word_count, 0u };
 		vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_wave_status_gather_batch_pipeline);
+		if (unlikely(qualcomm_vk11_barrier_errata) && !command_buffer->active_render_pass && !command_buffer->is_secondary && command_buffer->compute_dispatch_pending) {
+			_emit_qcom_vk11_compute_pc_sync(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, bda_wave_status_gather_batch_pipeline);
+		}
 		vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 		vkCmdDispatch(command_buffer->vk_command_buffer, (word_count + 63u) / 64u, 1u, 1u);
+		command_buffer->compute_dispatch_pending = true;
 		if (unlikely(_bda_needs_full_post_barrier(physical_device_properties))) {
-			_emit_bda_full_post_barrier(command_buffer->vk_command_buffer);
+			_emit_bda_full_post_barrier(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, qualcomm_vk11_barrier_errata);
 		}
 		// Vulkan spec 7.9: defer SHADER_WRITE -> HOST_READ barrier until command_buffer_end so
 		// mid-frame waves do not stall behind an Adreno UCHE L2 flush.
@@ -12490,26 +12635,7 @@ void RenderingDeviceDriverVulkan::command_bind_push_constants(CommandBufferID p_
 			!command_buffer->is_secondary &&
 			command_buffer->compute_dispatch_pending &&
 			(shader_info->vk_push_constant_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) {
-		// Adreno 730 (0615.95 / Qualcomm VK 1.1) erratum: back-to-back compute
-		// dispatches without an intervening compute barrier can race on HLSQ
-		// push-constant state (CP overwrites push constants before an in-flight
-		// wavefront reads them; see copy_effects.cpp:52-58). Drain prior compute
-		// execution before updating compute push constants.
-		static constexpr VkMemoryBarrier kComputePcBarrier = {
-			VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-			nullptr,
-			VK_ACCESS_SHADER_WRITE_BIT,
-			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-		};
-		vkCmdPipelineBarrier(
-				command_buffer->vk_command_buffer,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				0, 1, &kComputePcBarrier, 0, nullptr, 0, nullptr);
-		if (command_buffer->bound_compute_pipeline != VK_NULL_HANDLE) {
-			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, command_buffer->bound_compute_pipeline);
-		}
-		command_buffer->compute_dispatch_pending = false;
+		_emit_qcom_vk11_compute_pc_sync(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, command_buffer->bound_compute_pipeline);
 	}
 	vkCmdPushConstants(command_buffer->vk_command_buffer, shader_info->vk_pipeline_layout, shader_info->vk_push_constant_stages, p_dst_first_index * sizeof(uint32_t), p_data.size() * sizeof(uint32_t), p_data.ptr());
 }

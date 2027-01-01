@@ -807,6 +807,7 @@ Error Registry::production_output_preparation_finish(ProductionOutputPreparation
 	// The retained scope pins request and row throughout the lock-free directory
 	// handshake. Mesh VA lock ordering forbids freezing under Registry/RD locks.
 	const Error prepared = RendererRD::ParticlesStorage::_production_output_preparation_prepare_finish_row(*scope.row);
+	MutexLock rd_lock(scope.device->_thread_safe_);
 	Lock lock(*this);
 	ProductionRequest *request = nullptr;
 	const Error authenticated = production_output_preparation_cleanup_matches_locked(scope, *scope.device, request);

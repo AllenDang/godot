@@ -406,9 +406,7 @@ Error RenderingDevice::_production_output_read_record(RendererRD::ExternalPacket
 			}
 		}
 	}
-	if (!_thread_safe_.try_lock()) {
-		return ERR_BUSY;
-	}
+	_thread_safe_.lock();
 	MutexScopeUnlock<Mutex> rd_unlock(_thread_safe_);
 	auto &owner = *binding.owner;
 	auto &read = owner.read_cells[binding.read_cell];
@@ -759,9 +757,7 @@ Error RenderingDevice::_production_output_empty_read_record(RendererRD::External
 			}
 		}
 	}
-	if (!_thread_safe_.try_lock()) {
-		return ERR_BUSY;
-	}
+	_thread_safe_.lock();
 	MutexScopeUnlock<Mutex> rd_unlock(_thread_safe_);
 	auto &owner = *binding.owner;
 	auto &read = owner.read_cells[binding.read_cell];

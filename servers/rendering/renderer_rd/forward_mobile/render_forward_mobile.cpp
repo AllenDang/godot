@@ -4777,6 +4777,12 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 				prev_ext_owner = nullptr;
 			}
 			if (external_error != OK && external_error != ERR_UNAVAILABLE) {
+				static std::atomic<uint64_t> s_ext_draw_err_cnt{ 0 };
+				const uint64_t ec = s_ext_draw_err_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (ec <= 8) {
+					WARN_PRINT(vformat("ForwardMobile: particles_external_draw failed (err=%d, count=%d, pass=%d, prep_only=%d).",
+							int(external_error), int64_t(ec), int(p_pass_mode), int(draw_preparation)));
+				}
 				continue;
 			}
 

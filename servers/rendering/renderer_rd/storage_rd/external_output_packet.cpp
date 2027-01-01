@@ -50,6 +50,7 @@ namespace RendererRD {
 Error ExternalPipelinePreparation::_transforms_sources(RD::ProductionOutputUniformSource (&sources)[3], uint32_t &count, RID p_shader) const {
 	const auto &slot = owner->slots[owner_slot];
 	if (!slot.storage || !slot.owned_group) {
+		WARN_PRINT_ONCE("ExternalPipelinePreparation::_transforms_sources ERR_UNAUTHORIZED: missing slot.storage or slot.owned_group.");
 		return ERR_UNAUTHORIZED;
 	}
 	auto source_for_role = [&](uint32_t role) {
@@ -116,12 +117,19 @@ Error ExternalPipelinePreparation::_transforms_sources(RD::ProductionOutputUnifo
 Error ParticlesStorage::_external_transforms_prepare_owned_prefix(ExternalPipelinePreparation &row) {
 	if (!row.owner || !row.pipeline_scope || !row.pipeline_pin || !row.transforms_owned_group || row.backend_error != OK ||
 			row.finish_complete || row.transforms_uniform_set.is_valid() || !row.material.is_valid() || row.owner_slot >= row.owner->slot_count) {
+		WARN_PRINT_ONCE(vformat("ParticlesStorage::_external_transforms_prepare_owned_prefix ERR_UNAUTHORIZED (row_state): scope=%d pin=%d grp=%d be=%d fin=%d has_set=%d mat=%d slot=%d/%d.",
+				int(row.pipeline_scope != nullptr), int(row.pipeline_pin != nullptr), int(row.transforms_owned_group != 0),
+				int(row.backend_error), int(row.finish_complete), int(row.transforms_uniform_set.is_valid()),
+				int(row.material.is_valid()), int64_t(row.owner_slot), int64_t(row.owner ? row.owner->slot_count : 0u)));
 		return ERR_UNAUTHORIZED;
 	}
 	auto &owner = *row.owner;
 	auto &slot = owner.slots[row.owner_slot];
 	if (!owner.device || owner.device != RD::get_singleton() || !owner.device->native_immutable_is_render_thread() ||
 			row.pipeline_pin != &slot.original_pin || slot.publication_closed || slot.pass_uses_closed) {
+		WARN_PRINT_ONCE(vformat("ParticlesStorage::_external_transforms_prepare_owned_prefix ERR_UNAUTHORIZED (slot_state): dev=%d rt=%d pin_eq=%d pub_closed=%d pass_closed=%d.",
+				int(owner.device == RD::get_singleton()), int(owner.device && owner.device->native_immutable_is_render_thread()),
+				int(row.pipeline_pin == &slot.original_pin), int(slot.publication_closed), int(slot.pass_uses_closed)));
 		return ERR_UNAUTHORIZED;
 	}
 	RD::ProductionOutputUniformSource sources[3];
@@ -693,6 +701,7 @@ Error ExternalPipelinePreparation::_prospective_admission(RID p_shader, uint64_t
 		return traced("original_preparation_scope", ERR_UNAUTHORIZED);
 	}
 	auto &registry = *original_registry;
+	MutexLock rd_lock(rd->_thread_safe_);
 	GDExtensionDeviceExit::Registry::Lock registry_lock(registry);
 	GDExtensionDeviceExit::ProductionRequest *request = nullptr;
 	error = registry.production_output_preparation_matches_locked(*pipeline_scope, *rd, request);

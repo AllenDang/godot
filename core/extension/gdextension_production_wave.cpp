@@ -3493,8 +3493,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 				(OS::get_singleton() != nullptr && OS::get_singleton()->get_environment("ANGE_VFX_DISABLE_METAL_BATCH_STATUS_GATHER") == "1");
 		const bool allow_batch_status_gather = !disable_batch_status_gather &&
 				tls_pending_waves.size() > 1u &&
-				rd->driver != nullptr &&
-				rd->driver->supports_compute_batch_transfers();
+				rd->driver != nullptr;
 
 		thread_local LocalVector<RDD::WaveStatusGatherBatchItem> tls_deferred_gather_items;
 		thread_local LocalVector<RDD::WaveStatusGatherDesc> tls_deferred_gather_descs;

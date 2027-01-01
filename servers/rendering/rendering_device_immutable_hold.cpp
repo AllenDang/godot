@@ -2766,6 +2766,7 @@ Error RenderingDevice::_production_output_owned_uniform_set_create(GDExtensionDe
 		return ERR_INVALID_PARAMETER;
 	}
 	Registry &registry = *scope.registry;
+	MutexLock rd_lock(_thread_safe_);
 	Registry::Lock lock(registry);
 	ProductionRequest *request = nullptr;
 	Error error = registry.production_output_preparation_matches_locked(scope, *this, request);
@@ -2798,6 +2799,7 @@ Error RenderingDevice::_production_output_owned_uniform_set_create_locked(GDExte
 		}
 	}
 	if (!destination_group) {
+		WARN_PRINT_ONCE("RenderingDevice::_production_output_owned_uniform_set_create_locked ERR_UNAUTHORIZED: destination_group missing.");
 		return ERR_UNAUTHORIZED;
 	}
 	const uint32_t disposal_end = MIN(request->disposal_use_high_water, request->capacity.resource_uses);
@@ -2834,6 +2836,7 @@ Error RenderingDevice::_production_output_owned_uniform_set_create_locked(GDExte
 					physical.production_group_serial != source.owned_group || physical.production_ordinal != source.owned_ordinal ||
 					physical.device != uint64_t(get_instance_id()) || physical.state != NativeDisposalWitness::State::LIVE ||
 					!physical.matches(source.buffer.get_id(), buffer->backing_serial, buffer->driver_id.id)) {
+				WARN_PRINT_ONCE("RenderingDevice::_production_output_owned_uniform_set_create_locked ERR_UNAUTHORIZED: physical witness mismatch.");
 				return ERR_UNAUTHORIZED;
 			}
 			bool retained = false;
@@ -2848,12 +2851,17 @@ Error RenderingDevice::_production_output_owned_uniform_set_create_locked(GDExte
 				}
 			}
 			if (!retained) {
+				WARN_PRINT_ONCE("RenderingDevice::_production_output_owned_uniform_set_create_locked ERR_UNAUTHORIZED: disposal member not retained.");
 				return ERR_UNAUTHORIZED;
 			}
 		} else if (!source.owned_group && source.resource_slot == UINT32_MAX && source.use_index == UINT32_MAX && source.owned_ordinal == UINT32_MAX &&
 				!buffer->qualification_return && buffer->native_disposal.cell.is_null()) {
 			if (!buffer->draw_tracker || buffer->transfer_worker_index >= 0 || native_immutable_resource_is_retiring(source.buffer) ||
 					source.byte_offset != 0 || source.byte_size != buffer->size) {
+				WARN_PRINT_ONCE(vformat("RenderingDevice::_production_output_owned_uniform_set_create_locked ERR_UNAUTHORIZED: sentinel buffer invalid (tracker=%d worker=%d retiring=%d off=%d sz=%d/%d).",
+						int(buffer->draw_tracker != nullptr), int(buffer->transfer_worker_index),
+						int(native_immutable_resource_is_retiring(source.buffer)),
+						int64_t(source.byte_offset), int64_t(source.byte_size), int64_t(buffer->size)));
 				return ERR_UNAUTHORIZED;
 			}
 			bool valid_storage_binding = false;
