@@ -30,7 +30,6 @@
 
 #include "rendering_context_driver_metal.h"
 
-#include "core/config/project_settings.h"
 #include "core/io/native_drain_diagnostic.h"
 #include "core/os/os.h"
 #include "core/templates/sort_array.h"
@@ -534,14 +533,9 @@ RenderingContextDriver::SurfaceID RenderingContextDriverMetal::surface_create(co
 	surface = memnew(SurfaceLayer(wpd->layer, metal_device));
 #endif
 #else
-#if TARGET_OS_IOS
-	const bool ios_uncapped_no_vsync =
-			int(GLOBAL_GET("display/window/vsync/vsync_mode")) == int(DisplayServerEnums::VSYNC_DISABLED) &&
-			int(GLOBAL_GET("application/run/max_fps")) == 0;
-#else
-	const bool ios_uncapped_no_vsync = false;
-#endif
-	if (OS::get_singleton()->get_environment("GODOT_MTL_OFF_SCREEN") == U"1" || ios_uncapped_no_vsync) {
+	// Uncapped interactive windows still need a drawable every frame. Only
+	// explicit offscreen profiling should use the rate-limited preview.
+	if (OS::get_singleton()->get_environment("GODOT_MTL_OFF_SCREEN") == U"1") {
 		surface = memnew(SurfaceOffscreen(wpd->layer, metal_device));
 	} else {
 		surface = memnew(SurfaceLayer(wpd->layer, metal_device));
