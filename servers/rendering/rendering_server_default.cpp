@@ -30,10 +30,6 @@
 
 #include "rendering_server_default.h"
 
-#if defined(ANDROID_ENABLED)
-#include <android/log.h>
-#endif
-
 #include "core/extension/gdextension_library_exit_guard.h"
 #include "core/math/math_funcs.h"
 #include "core/object/callable_mp.h"
@@ -201,9 +197,6 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 		}
 	}
 	GodotProfileZoneGroupedFirst(_profile_zone, "rasterizer->begin_frame");
-#if defined(ANDROID_ENABLED)
-	set_print_gpu_profile(true);
-#endif
 	RSG::rasterizer->begin_frame(frame_step);
 
 	TIMESTAMP_BEGIN()
@@ -321,12 +314,6 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 			}
 
 			double time = frame_profile[i + 1].gpu_msec - frame_profile[i].gpu_msec;
-#ifdef ANDROID_ENABLED
-			if (name == "CenterA" || name == "CenterB") {
-				__android_log_print(ANDROID_LOG_INFO, "godot", "CenterTime %llu %c %.6f",
-						(unsigned long long)frame_profile_frame, name == "CenterA" ? 'A' : 'B', time);
-			}
-#endif
 
 			if (print_gpu_profile_task_time.has(name)) {
 				print_gpu_profile_task_time[name] += time;
@@ -351,16 +338,6 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 					print_line("\t-" + E.key + ": " + rtos(time) + "ms");
 				}
 			}
-#if defined(ANDROID_ENABLED)
-			// Per-pass GPU sums from the renderer's existing timestamp pairs.
-			String report;
-			for (const KeyValue<String, float> &E : print_gpu_profile_task_time) {
-				if (E.value > 0 && !E.key.begins_with("vp_")) {
-					report += E.key + "=" + itos(int64_t(E.value * 1000.0)) + "|";
-				}
-			}
-			__android_log_print(ANDROID_LOG_INFO, "godot", "StageGPU %u %s", unsigned(print_frame_profile_frame_count), report.utf8().get_data());
-#endif
 			print_gpu_profile_task_time.clear();
 			print_frame_profile_ticks_from = OS::get_singleton()->get_ticks_usec();
 			print_frame_profile_frame_count = 0;
