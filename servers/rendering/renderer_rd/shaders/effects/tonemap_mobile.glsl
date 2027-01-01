@@ -407,7 +407,17 @@ float rgb2luma(vec3 rgb) {
 	return sqrt(dot(rgb, vec3(0.299, 0.587, 0.114)));
 }
 
-vec2 fxaa_uv(vec3 color, float exposure, vec2 uv_interp) {
+vec3 sanitize_source_center(vec3 c) {
+	// Raw HDR on zero-motion frames still needs gather's finite center clamp.
+	if ((params.optics & 16384u) != 0u) {
+		return clamp(mix(c, vec3(0.0), isnan(c)), vec3(0.0), vec3(65504.0));
+	}
+	return c;
+}
+
+// FXAA always begins with the sanitized LOD 0 sample at uv_interp.
+// Leave it untouched on the low-contrast exit in either view mode.
+vec2 fxaa_uv(vec3 color, float exposure, vec2 uv_interp, inout hvec3 center) {
 	const float EDGE_THRESHOLD_MIN = 0.0312;
 	const float EDGE_THRESHOLD_MAX = 0.125;
 	const int ITERATIONS = 12;
@@ -557,8 +567,6 @@ vec2 fxaa_uv(vec3 color, float exposure, vec2 uv_interp) {
 		finalUv.x += finalOffset * stepLength;
 	}
 
-	return finalUv.xy;
-
 #else
 	float lumaUp = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(0, 1)).xyz, luma_w));
 	float lumaDown = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(0, -1)).xyz, luma_w));
@@ -700,9 +708,9 @@ vec2 fxaa_uv(vec3 color, float exposure, vec2 uv_interp) {
 		finalUv.x += finalOffset * stepLength;
 	}
 
-	return finalUv.xy;
-
 #endif
+	center = hvec3(sanitize_source_center(textureLod(source_color, SCENE_UV(finalUv.xy), 0.0).rgb));
+	return finalUv.xy;
 }
 #endif // !SUBPASS
 
@@ -717,14 +725,6 @@ half screen_space_dither(vec2 pixel, half inv_levels) {
 }
 
 #ifndef SUBPASS
-vec3 sanitize_source_center(vec3 c) {
-	// Raw HDR on zero-motion frames still needs gather's finite center clamp.
-	if ((params.optics & 16384u) != 0u) {
-		return clamp(mix(c, vec3(0.0), isnan(c)), vec3(0.0), vec3(65504.0));
-	}
-	return c;
-}
-
 hvec3 rcas(vec2 uv, hvec3 c, bool native_source) {
 	half sharp_strength = clamp(half(2.0 * params.sharpen), half(0.0), half(1.0));
 	if ((params.optics & 32u) != 0u) {
@@ -1056,8 +1056,7 @@ void main() {
 	vec2 sample_uv = uv_dist;
 	hvec3 center = hvec3(unfiltered);
 	if (use_fxaa) {
-		sample_uv = fxaa_uv(color.rgb, exposure, uv_dist);
-		center = hvec3(sanitize_source_center(textureLod(source_color, SCENE_UV(sample_uv), 0.0).rgb));
+		sample_uv = fxaa_uv(color.rgb, exposure, uv_dist, center);
 	}
 	hvec3 raw_center = center;
 	if (use_rcas) {
