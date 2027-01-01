@@ -224,6 +224,11 @@ private:
 		CopyToFbShaderRD shader;
 		RID shader_version;
 		PipelineCacheRD pipelines[COPY_TO_FB_MAX];
+#ifdef ANDROID_ENABLED
+		// Only COPY_TO_FB_COPY, no dither, subpass 0, no vertex input.
+		RD::FramebufferFormatID back_depth_format = RD::INVALID_FORMAT_ID;
+		PipelineDeferredRD back_depth_copy;
+#endif
 		PipelineCacheRD premul_composite_pipeline;
 		PipelineCacheRD premul_bilateral_composite_pipeline;
 
@@ -392,6 +397,9 @@ public:
 	void composite_premul_bilateral_to_fb(RID p_source_color_texture, RID p_source_half_depth_texture, RID p_source_full_depth_texture, const Size2i &p_half_size, float p_z_near, float p_z_far, bool p_is_orthogonal, RID p_dest_framebuffer, const Rect2i &p_rect);
 	void composite_premul_in_draw_list(RD::DrawListID p_draw_list, RD::FramebufferFormatID p_fb_format, RID p_source_rd_texture);
 	void composite_premul_bilateral_in_draw_list(RD::DrawListID p_draw_list, RD::FramebufferFormatID p_fb_format, RID p_source_color_texture, RID p_source_half_depth_texture, RID p_source_full_depth_texture, const Size2i &p_half_size, float p_z_near, float p_z_far, bool p_is_orthogonal);
+#ifdef ANDROID_ENABLED
+	void prepare_back_depth_copy(RD::DataFormat p_format, uint32_t p_usage);
+#endif
 	void warm_particle_depth_copy_pipeline();
 	void warm_half_res_alpha_pipelines(RD::FramebufferFormatID p_color_fb_format, RD::DataFormat p_depth_format);
 	void copy_to_atlas_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2 &p_uv_rect, RD::DrawListID p_draw_list, bool p_flip_y = false, bool p_panorama = false);

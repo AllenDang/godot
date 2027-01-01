@@ -440,11 +440,10 @@ void RendererSceneRenderRD::_render_buffers_ensure_depth_texture(const RenderDat
 	// is false) so Qualcomm Adreno UBWC / ARM AFBC lossless compression stays enabled on RB_TEX_BACK_DEPTH.
 	// Include CAN_COPY_FROM_BIT (UBWC/AFBC-safe transfer source) so capture_particle_scene_depth_snapshot
 	// can direct-copy RB_TEX_BACK_DEPTH without a redundant second raster copy pass.
-	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+	uint32_t usage_bits = BACK_DEPTH_RASTER_USAGE;
 	if (_render_buffers_can_be_storage()) {
 		usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
 	}
-	usage_bits |= RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT; // Set this as color attachment because we're copying data into it, it's not actually used as a depth buffer
 
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
 	// Mobile TBDR (Adreno/Mali/Apple): allocate half-res RB_TEX_BACK_DEPTH when non-MSAA on
@@ -454,12 +453,12 @@ void RendererSceneRenderRD::_render_buffers_ensure_depth_texture(const RenderDat
 	if (!_render_buffers_can_be_storage() && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED) {
 		const Size2i internal_size = rb->get_internal_size();
 		const Size2i back_depth_size(MAX(1, internal_size.x / 2), MAX(1, internal_size.y / 2));
-		rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1, back_depth_size, 0U, 1U);
+		rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, BACK_DEPTH_FORMAT, usage_bits, RD::TEXTURE_SAMPLES_1, back_depth_size, 0U, 1U);
 		return;
 	}
 #endif
 
-	rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
+	rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, BACK_DEPTH_FORMAT, usage_bits, RD::TEXTURE_SAMPLES_1);
 }
 
 void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataRD *p_render_data, bool p_use_msaa, bool p_nearest_surface) {
