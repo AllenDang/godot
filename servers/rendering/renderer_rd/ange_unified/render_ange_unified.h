@@ -346,6 +346,9 @@ private:
 		SpatialPassLayout gbuffer;
 		SpatialPassLayout forward;
 		SpatialPassLayout alpha;
+#ifdef ANDROID_ENABLED
+		SpatialPassLayout separate_alpha;
+#endif
 		SceneShaderAngeUnified::ShaderSpecialization specialization = {};
 		uint32_t features = 0;
 		bool reverse_cull = false;

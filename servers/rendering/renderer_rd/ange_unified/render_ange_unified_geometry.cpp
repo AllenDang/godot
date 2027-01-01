@@ -2096,6 +2096,20 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 	const bool alpha = after_dof || shader->uses_alpha_pass();
 	const bool gbuffer = !alpha && msaa == RSE::VIEWPORT_MSAA_DISABLED && !shader->requires_forward_pass() && !(view.defer_fog && shader->uses_inline_fog);
 	SpatialPassLayout layout = gbuffer ? view.gbuffer : (alpha ? view.alpha : view.forward);
+	// Depth and screen reads force a separate transparent pass. Its target
+	// may differ from the inline pass observed before the reader is visible.
+	// Leave first-view, reactive and unknown layouts to the existing path.
+	bool background_alpha = false;
+#ifdef ANDROID_ENABLED
+	if (alpha && !after_dof && !shader->single_layer_water && (shader->uses_depth_texture || shader->uses_screen_texture) &&
+			view.separate_alpha.format != RD::INVALID_FORMAT_ID) {
+		const Variant *background = p_request.getptr(SNAME("background"));
+		if (background && background->get_type() == Variant::BOOL && bool(*background)) {
+			layout = view.separate_alpha;
+			background_alpha = true;
+		}
+	}
+#endif
 	const bool observed = layout.format != RD::INVALID_FORMAT_ID;
 	const bool defer_fog = observed && !alpha && view.defer_fog;
 	const auto version = after_dof
@@ -2113,10 +2127,9 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 		return status;
 	}
 	r_shader_ready = true;
-	// Forward and alpha shading depend on per-instance light/probe pairings.
-	// A framebuffer match alone is insufficient. An unpaired guess can occupy
-	// the driver compiler while an actual shadow draw waits for its PSO.
-	if (!surface || shader->single_layer_water || after_dof || !gbuffer) {
+	// The culled draw still requests the exact key for each instance.
+	// Avoid speculative forward and inline alpha work in the driver queue.
+	if (!surface || shader->single_layer_water || after_dof || (!gbuffer && !background_alpha)) {
 		return OK;
 	}
 
@@ -2132,18 +2145,28 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 	key.primitive_type = meshes->mesh_surface_get_primitive(surface);
 	const bool mirrored = bool(p_request.get(SNAME("mirrored"), false)) != view.reverse_cull;
 	key.cull_mode = shader->get_cull_mode_from_cull_variant(mirrored ? ShaderData::CULL_VARIANT_REVERSED : ShaderData::CULL_VARIANT_NORMAL);
-	key.forward_features = _spatial_view_features(view.features, true, false);
+	key.forward_features = _spatial_view_features(view.features, gbuffer, false);
 	if (key.forward_features & SceneShaderAngeUnified::FWD_CAMERA_WATER) {
 		key.forward_features |= view.features & SceneShaderAngeUnified::FWD_WATER_SHAFTS_PRECOMPUTED;
 	}
 
-	// Only unpaired GBuffer surfaces can be prepared from a material
-	// request. Decal pairings use the exact key from the culled list.
 	auto &spec = key.shader_specialization;
 	spec = view.specialization;
-	_specialize_gbuffer(spec);
-	if (shader->unshaded && !defer_fog && spec.use_fog_sun_scatter) {
-		spec.directional_lights = view.specialization.directional_lights;
+	if (gbuffer) {
+		_specialize_gbuffer(spec);
+		if (shader->unshaded && !defer_fog && spec.use_fog_sun_scatter) {
+			spec.directional_lights = view.specialization.directional_lights;
+		}
+	} else {
+		// Match a normal transparent draw with no instance pairings. Keep
+		// directional lighting, fog and all other view specialization.
+		spec.use_light_projector = false;
+		spec.use_light_soft_shadows = false;
+		spec.omni_lights = 0;
+		spec.spot_lights = 0;
+		spec.area_lights = 0;
+		spec.reflection_probes = 0;
+		spec.decals = false;
 	}
 	spec.multimesh = bool(p_request.get(SNAME("multimesh"), false));
 	spec.multimesh_format_2d = spec.multimesh && bool(p_request.get(SNAME("multimesh_2d"), false));
