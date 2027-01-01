@@ -1171,11 +1171,22 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 			const bool different_usage = resource_tracker->usage != new_resource_usage;
 			const int32_t prev_write_cmd = resource_tracker->write_command_or_list_index;
 			const bool prev_frame_write = resource_tracker->written_in_previous_frame && _is_write_usage(resource_tracker->usage);
+			const bool multi_reader_after_write = !write_usage && prev_write_cmd >= 0 && !resource_tracker->last_write_access.is_empty();
 			if (different_usage || (write_usage && prev_write_cmd >= 0) || prev_frame_write) {
+				BitField<RDD::BarrierAccessBits> src_access = resource_tracker->usage_access;
+				if (multi_reader_after_write) {
+					src_access = src_access | resource_tracker->last_write_access;
+				}
 #if USE_BUFFER_BARRIERS
-				_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, resource_tracker->usage_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
+				_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, src_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
 #endif
-				r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | resource_tracker->usage_access;
+				r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | src_access;
+				r_command->memory_barrier.dst_access = r_command->memory_barrier.dst_access | new_usage_access;
+			} else if (multi_reader_after_write) {
+#if USE_BUFFER_BARRIERS
+				_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, resource_tracker->last_write_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
+#endif
+				r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | resource_tracker->last_write_access;
 				r_command->memory_barrier.dst_access = r_command->memory_barrier.dst_access | new_usage_access;
 			}
 			resource_tracker->written_in_previous_frame = false;
@@ -1198,6 +1209,7 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 			}
 			if (write_usage) {
 				resource_tracker->write_command_or_list_index = p_command_index;
+				resource_tracker->last_write_access = new_usage_access;
 				int32_t read_full_command_list_index = resource_tracker->read_full_command_list_index;
 				while (read_full_command_list_index >= 0) {
 					const RecordedCommandListNode &node = command_list_nodes[read_full_command_list_index];
@@ -1388,6 +1400,10 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 		const bool prev_frame_write = search_tracker->written_in_previous_frame &&
 				(resource_tracker->texture_driver_id.id != 0 || _is_write_usage(resource_tracker->usage) || _is_write_usage(search_tracker->usage));
 		bool write_usage_after_write = (write_usage && search_tracker->write_command_or_list_index >= 0) || prev_frame_write;
+		const bool buffer_multi_reader_after_write = !write_usage &&
+				resource_tracker->buffer_driver_id.id != 0 &&
+				search_tracker->write_command_or_list_index >= 0 &&
+				!search_tracker->last_write_access.is_empty();
 		if (different_usage || write_usage_after_write) {
 			// A barrier must be pushed if the usage is different of it's a write usage and there was already a command that wrote to this resource previously.
 			if (resource_tracker->texture_driver_id.id != 0) {
@@ -1399,13 +1415,17 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 
 				_add_texture_barrier_to_command(resource_tracker->texture_driver_id, resource_tracker->usage_access, new_usage_access, resource_tracker->usage, new_resource_usage, resource_tracker->texture_subresources, command_transition_barriers, r_command->transition_barrier_index, r_command->transition_barrier_count);
 			} else if (resource_tracker->buffer_driver_id.id != 0) {
+				BitField<RDD::BarrierAccessBits> src_access = resource_tracker->usage_access;
+				if (buffer_multi_reader_after_write) {
+					src_access = src_access | search_tracker->last_write_access;
+				}
 #if USE_BUFFER_BARRIERS
 				if (driver_buffers_require_transitions) {
-					_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, resource_tracker->usage_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
+					_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, src_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
 				}
 #endif
 				// Memory barriers are pushed regardless of buffer barriers being used or not.
-				r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | resource_tracker->usage_access;
+				r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | src_access;
 				r_command->memory_barrier.dst_access = r_command->memory_barrier.dst_access | new_usage_access;
 			} else if (resource_tracker->acceleration_structure_driver_id.id != 0) {
 				// Make sure the acceleration structure has been built before accessing it from raytracing shaders.
@@ -1417,6 +1437,15 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 			}
 		}
 		search_tracker->written_in_previous_frame = false;
+		if (!(different_usage || write_usage_after_write) && buffer_multi_reader_after_write) {
+#if USE_BUFFER_BARRIERS
+			if (driver_buffers_require_transitions) {
+				_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, search_tracker->last_write_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
+			}
+#endif
+			r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | search_tracker->last_write_access;
+			r_command->memory_barrier.dst_access = r_command->memory_barrier.dst_access | new_usage_access;
+		}
 
 		// Always update the access of the tracker according to the latest usage.
 		resource_tracker->usage_access = new_usage_access;
@@ -1499,6 +1528,9 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 			} else {
 				search_tracker->write_command_or_list_index = p_command_index;
 				search_tracker->write_command_list_enabled = false;
+			}
+			if (resource_tracker->buffer_driver_id.id != 0) {
+				search_tracker->last_write_access = new_usage_access;
 			}
 
 			// We add this command to the adjacency list of all commands that were reading from the entire resource.
