@@ -1803,10 +1803,11 @@ bool RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID &r_com
 			case ComputeListInstruction::TYPE_MEMORY_BARRIER_COMPUTE_ONLY: {
 				const uint32_t next_cursor = GRAPH_ALIGN(instruction_data_cursor + sizeof(ComputeListInstruction));
 				if (may_split && _cb_exceeds_compute_budget() && next_cursor < p_instruction_data_size) {
-					// Intra-list wave-level command buffer split: keeps precompiled super-wave
-					// compute lists within the Adreno barrier/dispatch budget. Semaphore chaining
-					// across vkQueueSubmit provides a full execution + memory dependency, so the
-					// redundant barrier at the split boundary is elided.
+					// Intra-list wave-level command buffer split: flush compute writes before
+					// ending the closing command buffer rather than eliding the boundary barrier
+					// (Adreno 730 VK 1.1 does not reliably flush UCHE/L2 across CB boundaries via
+					// semaphore chaining alone).
+					driver->command_compute_memory_barrier(r_command_buffer);
 					if (!_split_command_buffer(r_command_buffer, r_command_buffer_pool, r_current_label_index, r_current_label_level, r_compute_pass_open, true)) {
 						return false;
 					}

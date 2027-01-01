@@ -6949,17 +6949,16 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 	} else {
 		vk_memory_barriers = ALLOCA_ARRAY(VkMemoryBarrier, p_memory_barriers.size());
 	}
-	bool qcom_widen_dst_all_commands = false;
+	bool qcom_widen_all_commands = false;
 	for (uint32_t i = 0; i < p_memory_barriers.size(); i++) {
 		vk_memory_barriers[i] = {};
 		vk_memory_barriers[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		vk_memory_barriers[i].srcAccessMask = _rd_to_vk_access_flags(p_memory_barriers[i].src_access) & ~VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 		vk_memory_barriers[i].dstAccessMask = _rd_to_vk_access_flags(p_memory_barriers[i].dst_access) & ~VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-		if (unlikely(qualcomm_vk11_barrier_errata) &&
-				(vk_memory_barriers[i].srcAccessMask & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)) != 0u) {
-			vk_memory_barriers[i].srcAccessMask |= VK_ACCESS_MEMORY_WRITE_BIT;
+		if (unlikely(qualcomm_vk11_barrier_errata)) {
+			vk_memory_barriers[i].srcAccessMask |= VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 			vk_memory_barriers[i].dstAccessMask |= VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-			qcom_widen_dst_all_commands = true;
+			qcom_widen_all_commands = true;
 		}
 	}
 
@@ -7013,7 +7012,8 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 	VkPipelineStageFlags dst_stage_flags = _rd_to_vk_pipeline_stages(p_dst_stages);
 	VkPipelineStageFlags accel_src_stages = src_stage_flags;
 	VkPipelineStageFlags accel_dst_stages = dst_stage_flags;
-	if (unlikely(qcom_widen_dst_all_commands)) {
+	if (unlikely(qcom_widen_all_commands)) {
+		src_stage_flags |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 		dst_stage_flags |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	}
 
@@ -8411,6 +8411,7 @@ bool RenderingDeviceDriverVulkan::command_pool_reset(CommandPoolID p_cmd_pool) {
 	CommandPool *command_pool = (CommandPool *)(p_cmd_pool.id);
 	for (CommandBufferInfo *command_buffer : command_pool->command_buffers_created) {
 		command_buffer->needs_bda_host_read_barrier = false;
+		command_buffer->is_secondary = false;
 		command_buffer->uses_swap_chain_framebuffer = false;
 		if (!command_buffer->pending_wave_completions.is_empty()) {
 			LocalVector<PendingWaveCompletion> aborted = std::move(command_buffer->pending_wave_completions);
@@ -8506,6 +8507,7 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin(CommandBufferID p_cmd_buf
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
 	command_buffer->reset_compute_bind_cache();
 	command_buffer->needs_bda_host_read_barrier = false;
+	command_buffer->is_secondary = false;
 	command_buffer->uses_swap_chain_framebuffer = false;
 	if (!command_buffer->pending_wave_completions.is_empty()) {
 		LocalVector<PendingWaveCompletion> aborted = std::move(command_buffer->pending_wave_completions);
@@ -8527,6 +8529,7 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin_secondary(CommandBufferID
 	RenderPassInfo *render_pass = (RenderPassInfo *)(p_render_pass.id);
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
 	command_buffer->needs_bda_host_read_barrier = false;
+	command_buffer->is_secondary = true;
 	command_buffer->uses_swap_chain_framebuffer = false;
 
 	VkCommandBufferInheritanceInfo inheritance_info = {};
@@ -8550,7 +8553,21 @@ void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffe
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
 	// Vulkan spec 7.9: flush compute shader and transfer fallback writes to HOST_VISIBLE
 	// readback buffers once at command-buffer end instead of stalling mid-frame between waves.
-	if (command_buffer->needs_bda_host_read_barrier) {
+	if (unlikely(qualcomm_vk11_barrier_errata) && !command_buffer->is_secondary) {
+		VkMemoryBarrier end_mb = {};
+		end_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		end_mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		end_mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+				(command_buffer->needs_bda_host_read_barrier ? VkAccessFlags(VK_ACCESS_HOST_READ_BIT) : VkAccessFlags(0));
+		const VkPipelineStageFlags end_dst_stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT |
+				(command_buffer->needs_bda_host_read_barrier ? VkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) : VkPipelineStageFlags(0));
+		vkCmdPipelineBarrier(
+				command_buffer->vk_command_buffer,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				end_dst_stages,
+				0, 1, &end_mb, 0, nullptr, 0, nullptr);
+		command_buffer->needs_bda_host_read_barrier = false;
+	} else if (command_buffer->needs_bda_host_read_barrier && !command_buffer->is_secondary) {
 		VkMemoryBarrier host_mb = {};
 		host_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		host_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -8560,6 +8577,8 @@ void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffe
 				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 				VK_PIPELINE_STAGE_HOST_BIT,
 				0, 1, &host_mb, 0, nullptr, 0, nullptr);
+		command_buffer->needs_bda_host_read_barrier = false;
+	} else {
 		command_buffer->needs_bda_host_read_barrier = false;
 	}
 	vkEndCommandBuffer(command_buffer->vk_command_buffer);
@@ -11082,7 +11101,29 @@ VkBuffer RenderingDeviceDriverVulkan::_get_zero_staging_vk_buffer() {
 void RenderingDeviceDriverVulkan::command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *buf_info = (const BufferInfo *)p_buffer.id;
+	if (unlikely(qualcomm_vk11_barrier_errata) && p_size > 0u) {
+		VkMemoryBarrier pre = {};
+		pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(
+				command_buffer->vk_command_buffer,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT,
+				0, 1, &pre, 0, nullptr, 0, nullptr);
+	}
 	vkCmdFillBuffer(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_size, 0);
+	if (unlikely(qualcomm_vk11_barrier_errata) && p_size > 0u) {
+		VkMemoryBarrier post = {};
+		post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		vkCmdPipelineBarrier(
+				command_buffer->vk_command_buffer,
+				VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				0, 1, &post, 0, nullptr, 0, nullptr);
+	}
 }
 
 void RenderingDeviceDriverVulkan::_command_clear_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears, bool p_wrap_compute_barriers) {
@@ -11216,7 +11257,7 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 	}
 	ERR_FAIL_COND(!p_clears.ptr());
 	if (!bda_transfer_capable) {
-		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, false);
+		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, qualcomm_vk11_barrier_errata);
 		return;
 	}
 	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
@@ -11393,7 +11434,29 @@ void RenderingDeviceDriverVulkan::command_copy_buffer(CommandBufferID p_cmd_buff
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *src_buf_info = (const BufferInfo *)p_src_buffer.id;
 	const BufferInfo *dst_buf_info = (const BufferInfo *)p_dst_buffer.id;
+	if (unlikely(qualcomm_vk11_barrier_errata) && p_regions.size() > 0) {
+		VkMemoryBarrier pre = {};
+		pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(
+				command_buffer->vk_command_buffer,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT,
+				0, 1, &pre, 0, nullptr, 0, nullptr);
+	}
 	vkCmdCopyBuffer(command_buffer->vk_command_buffer, src_buf_info->vk_buffer, dst_buf_info->vk_buffer, p_regions.size(), (const VkBufferCopy *)p_regions.ptr());
+	if (unlikely(qualcomm_vk11_barrier_errata) && p_regions.size() > 0) {
+		VkMemoryBarrier post = {};
+		post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		vkCmdPipelineBarrier(
+				command_buffer->vk_command_buffer,
+				VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				0, 1, &post, 0, nullptr, 0, nullptr);
+	}
 }
 
 void RenderingDeviceDriverVulkan::_command_copy_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies, bool p_wrap_compute_barriers) {
@@ -11479,7 +11542,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 	}
 	ERR_FAIL_COND(!p_copies.ptr());
 	if (!bda_transfer_capable) {
-		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, false);
+		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, qualcomm_vk11_barrier_errata);
 		return;
 	}
 	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");

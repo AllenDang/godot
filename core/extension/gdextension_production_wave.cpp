@@ -177,6 +177,18 @@ void wave_completion_callback(void *p_userdata, uint64_t p_exec_seq, bool p_succ
 					hdr->gate_count = st.bank_gate_count[ticket->parity_bank & 1u];
 					hdr->count_count = st.bank_count_count[ticket->parity_bank & 1u];
 				}
+				const uint32_t eff_fault_or = hdr->fault_or_accumulator;
+				if (hdr->magic == ANGE_WAVE_STATUS_HEADER_MAGIC_V1 &&
+						hdr->wave_exec_seq == ticket->caller_exec_seq &&
+						eff_fault_or != 0u &&
+						!st.has_first_fault_snapshot &&
+						st.status_slot_logical_bytes > 0u) {
+					st.first_fault_snapshot.resize(st.status_slot_logical_bytes);
+					memcpy(st.first_fault_snapshot.ptr(), slot_ptr, st.status_slot_logical_bytes);
+					st.first_fault_caller_exec_seq = ticket->caller_exec_seq;
+					st.first_fault_or = eff_fault_or;
+					st.has_first_fault_snapshot = true;
+				}
 				if (ticket->internal_seq > prev_internal) {
 					st.completed_ring_slot.store(ticket->ring_slot, std::memory_order_relaxed);
 					st.completed_fault_or.store(hdr->fault_or_accumulator, std::memory_order_relaxed);
@@ -1735,28 +1747,15 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 
 	// Stage 5: Pre-bake RDG compute instruction stream per parity bank.
 	// Collect commutative write-only atomic sink trackers exempt from false WAW barriers:
-	// 1) FaultPlane buffers referenced by OR_FAULT StatusRing gathers (buffer byte_size > 4;
-	//    4-byte PersistentInstanceFaultGate / OutputVersionGate buffers MUST remain non-exempt
-	//    because CaptureAdmission / SystemParticle / MethodQualification / OutputPrep read them
-	//    via atomicOr(..., 0u) through READ_WRITE bindings — invisible to !usage_is_write scans —
-	//    and CaptureAdmission -> Body ordering on FaultPlane[2..3] relies on the shared 4-byte
-	//    gate trackers remaining serialized).
+	// 1) Do NOT exempt OR_FAULT StatusRing gather trackers by byte-size heuristic:
+	//    both 4-byte PersistentInstanceFaultGate / OutputVersionGate buffers and multi-part
+	//    packed pub_zero buffers (including 8-16B gate-only tail chunks) carry gates read via
+	//    atomicOr(..., 0u) through READ_WRITE bindings — invisible to !usage_is_write scans —
+	//    and non-overlapping sub-ranges already parallelize via draw_trackers_ranges in
+	//    check_tracker_range.
 	// 2) Attachment-global RecordRing stats/payload buffers (exempted per bank only when NO
 	//    dispatch in that bank binds them as READ_ONLY or indirect).
 	HashSet<RDG::ResourceTracker *> waw_exempt_trackers;
-	if (wave->status_ring_enabled && p_input->status_gathers != nullptr && p_input->status_gather_count > 0u) {
-		for (uint32_t i = 0; i < p_input->status_gather_count; ++i) {
-			const AngeProductionWaveStatusGatherItemV1 &g = p_input->status_gathers[i];
-			if ((g.flags & ANGE_WAVE_STATUS_OR_FAULT_V1) == 0u || g.src_resource_slot >= resolved_slots.size()) {
-				continue;
-			}
-			const ResolvedSlot &src_rs = resolved_slots[g.src_resource_slot];
-			if (src_rs.kind == SlotKind::STORAGE && (g.byte_size > 4u || src_rs.byte_size > 4u) &&
-					src_rs.buffer && src_rs.buffer->draw_tracker) {
-				waw_exempt_trackers.insert(src_rs.buffer->draw_tracker);
-			}
-		}
-	}
 	auto resolve_storage_tracker = [&](uint64_t p_rid) -> RDG::ResourceTracker * {
 		if (p_rid == 0ull) {
 			return nullptr;
@@ -4587,6 +4586,15 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_poll_status_v1(
 
 	WaveStatusSharedState &st = *wave->shared_state;
 	MutexLock st_lock(st.mutex);
+	if (st.has_first_fault_snapshot && st.first_fault_snapshot.size() == wave->status_slot_logical_bytes) {
+		r_result->completed_exec_seq = st.first_fault_caller_exec_seq;
+		r_result->mapped_status_ptr = st.first_fault_snapshot.ptr();
+		r_result->mapped_status_bytes = wave->status_slot_logical_bytes;
+		r_result->fault_or_accumulator = st.first_fault_or;
+		r_result->ready = 1u;
+		r_result->status = wave_result(OK);
+		return r_result->status;
+	}
 	const uint64_t completed_internal = st.completed_internal_seq.load(std::memory_order_acquire);
 	if (completed_internal == 0ull || st.completed_has_status.load(std::memory_order_relaxed) == 0u) {
 		r_result->ready = 0u;
@@ -4721,6 +4729,15 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_poll_status_batch_v1(
 
 		WaveStatusSharedState &st = *wave->shared_state;
 		MutexLock st_lock(st.mutex);
+		if (st.has_first_fault_snapshot && st.first_fault_snapshot.size() == wave->status_slot_logical_bytes) {
+			r_result->completed_exec_seq = st.first_fault_caller_exec_seq;
+			r_result->mapped_status_ptr = st.first_fault_snapshot.ptr();
+			r_result->mapped_status_bytes = wave->status_slot_logical_bytes;
+			r_result->fault_or_accumulator = st.first_fault_or;
+			r_result->ready = 1u;
+			r_result->status = wave_result(OK);
+			continue;
+		}
 		const uint64_t completed_internal = st.completed_internal_seq.load(std::memory_order_acquire);
 		if (completed_internal == 0ull || st.completed_has_status.load(std::memory_order_relaxed) == 0u) {
 			r_result->ready = 0u;

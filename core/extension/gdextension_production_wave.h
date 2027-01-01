@@ -81,6 +81,11 @@ struct WaveStatusSharedState {
 	std::atomic<uint32_t> completed_fault_or{ 0 };
 	std::atomic<uint32_t> completed_has_status{ 0 };
 
+	LocalVector<uint8_t> first_fault_snapshot;
+	uint64_t first_fault_caller_exec_seq = 0ull;
+	uint32_t first_fault_or = 0u;
+	bool has_first_fault_snapshot = false;
+
 	CompletionTicket ticket_pool[MAX_RING_DEPTH];
 };
 
