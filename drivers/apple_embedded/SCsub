@@ -9,8 +9,9 @@ Import("env")
 
 env_apple_embedded = env.Clone()
 
-# Enable module support
-env_apple_embedded.Append(CCFLAGS=["-fmodules", "-fcxx-modules"])
+# Use textual headers when a remote compiler cannot share the local module cache.
+if env.get("ios_clang_modules", True):
+    env_apple_embedded.Append(CCFLAGS=["-fmodules", "-fcxx-modules"])
 
 # Configure Swift builder
 apple_platform = env["APPLE_PLATFORM"]

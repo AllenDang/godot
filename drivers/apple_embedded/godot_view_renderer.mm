@@ -28,6 +28,9 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+// Parse the SDK's generic Key type before Godot declares its own Key enum.
+#import <GameController/GameController.h>
+
 #import "godot_view_renderer.h"
 
 #include "core/config/project_settings.h"
@@ -40,7 +43,6 @@
 
 #import <AudioToolbox/AudioServices.h>
 #import <CoreMotion/CoreMotion.h>
-#import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 
