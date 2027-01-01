@@ -28,6 +28,9 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+// Parse the SDK's generic Key type before Godot declares its own Key enum.
+#import <GameController/GameController.h>
+
 #import "display_server_apple_embedded.h"
 
 #include "core/config/project_settings.h"
@@ -44,7 +47,6 @@
 #import "drivers/apple_embedded/tts_apple_embedded.h"
 #include "servers/display/native_menu.h"
 
-#import <GameController/GameController.h>
 
 static const float kDisplayServerIOSAcceleration = 1.f;
 
