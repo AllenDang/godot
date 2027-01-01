@@ -407,6 +407,20 @@ public:
 		MDRenderPass *pass = nullptr;
 		MDFrameBuffer *frameBuffer = nullptr;
 		MDRenderPipeline *pipeline = nullptr;
+#ifdef IOS_ENABLED
+		// Diagnostic builds only. Names here identify engine shader classes.
+		struct QAEncoder {
+			char first[38] = {};
+			char last[38] = {};
+			uint32_t binds = 0;
+			uint32_t draws = 0;
+			uint32_t indirect = 0;
+			uint32_t first_source_size = 0;
+			uint32_t color_mask = 0;
+			uint64_t elements = 0;
+		} qa;
+		void qa_bind();
+#endif
 		LocalVector<RDD::RenderPassClearValue> clear_values;
 		MDSubpass *current_subpass = nullptr;
 		Rect2i render_area;

@@ -57,6 +57,7 @@
 #include "drivers/metal/rendering_shader_container_metal.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <memory>
 
 using namespace MTL3;
@@ -2526,6 +2527,9 @@ void MDCommandBuffer::_render_set_dirty_state() {
 
 	if (render.dirty.has_flag(RenderState::DIRTY_PIPELINE)) {
 		render.encoder->setRenderPipelineState(render.pipeline->state.get());
+#ifdef IOS_ENABLED
+		render.qa_bind();
+#endif
 	}
 
 	if (render.dirty.has_flag(RenderState::DIRTY_VIEWPORT)) {
@@ -3123,6 +3127,10 @@ void MDCommandBuffer::render_draw(uint32_t p_vertex_count,
 	DEV_ASSERT(render.dirty == 0);
 
 	MTL::RenderCommandEncoder *enc = render.encoder.get();
+#ifdef IOS_ENABLED
+	++render.qa.draws;
+	render.qa.elements += uint64_t(p_vertex_count) * p_instance_count;
+#endif
 	enc->drawPrimitives(render.pipeline->raster_state.render_primitive, p_base_vertex, p_vertex_count, p_instance_count, p_first_instance);
 }
 
@@ -3205,6 +3213,10 @@ void MDCommandBuffer::render_draw_indexed(uint32_t p_index_count,
 	uint32_t index_offset = render.index_offset;
 	index_offset += p_first_index * (render.index_type == MTL::IndexTypeUInt16 ? sizeof(uint16_t) : sizeof(uint32_t));
 
+#ifdef IOS_ENABLED
+	++render.qa.draws;
+	render.qa.elements += uint64_t(p_index_count) * p_instance_count;
+#endif
 	enc->drawIndexedPrimitives(render.pipeline->raster_state.render_primitive, p_index_count, render.index_type, render.index_buffer, index_offset, p_instance_count, p_vertex_offset, p_first_instance);
 }
 
@@ -3219,6 +3231,9 @@ void MDCommandBuffer::render_draw_indexed_indirect(RDD::BufferID p_indirect_buff
 	const RenderingDeviceDriverMetal::BufferInfo *indirect_buffer = (const RenderingDeviceDriverMetal::BufferInfo *)p_indirect_buffer.id;
 	NS::UInteger indirect_offset = p_offset;
 
+#ifdef IOS_ENABLED
+	render.qa.indirect += p_draw_count;
+#endif
 	for (uint32_t i = 0; i < p_draw_count; i++) {
 		enc->drawIndexedPrimitives(render.pipeline->raster_state.render_primitive, render.index_type, render.index_buffer, render.index_offset, indirect_buffer->buffer.get(), indirect_offset);
 		indirect_offset += p_stride;
@@ -3240,6 +3255,9 @@ void MDCommandBuffer::render_draw_indirect(RDD::BufferID p_indirect_buffer, uint
 	const RenderingDeviceDriverMetal::BufferInfo *indirect_buffer = (const RenderingDeviceDriverMetal::BufferInfo *)p_indirect_buffer.id;
 	NS::UInteger indirect_offset = p_offset;
 
+#ifdef IOS_ENABLED
+	render.qa.indirect += p_draw_count;
+#endif
 	for (uint32_t i = 0; i < p_draw_count; i++) {
 		enc->drawPrimitives(render.pipeline->raster_state.render_primitive, indirect_buffer->buffer.get(), indirect_offset);
 		indirect_offset += p_stride;
@@ -3263,7 +3281,36 @@ void MDCommandBuffer::render_end_pass() {
 
 #pragma mark - RenderState
 
+#ifdef IOS_ENABLED
+void MDCommandBuffer::RenderState::qa_bind() {
+	const MDRenderShader *s = pipeline->shader;
+	if (!s) {
+		return;
+	}
+	const char *name = s->name.get_data();
+	// Do not record paths or shader source.
+	char clean[sizeof(qa.first)] = {};
+	for (size_t i = 0; name && name[i] && i + 1 < sizeof(clean); ++i) {
+		char c = name[i];
+		if (!(('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') ||
+				('0' <= c && c <= '9') || c == '_')) {
+			break;
+		}
+		clean[i] = c;
+	}
+	if (qa.binds++ == 0) {
+		memcpy(qa.first, clean, sizeof(clean));
+		qa.first_source_size = s->frag_source_size;
+	}
+	memcpy(qa.last, clean, sizeof(clean));
+	qa.color_mask |= s->fragment_output_mask;
+}
+#endif
+
 void MDCommandBuffer::RenderState::reset() {
+#ifdef IOS_ENABLED
+	qa = {};
+#endif
 	clear_arg_buffer_cache();
 	encoder_raster = MDRenderPipeline::RasterState();
 	pass = nullptr;
@@ -3297,6 +3344,17 @@ void MDCommandBuffer::RenderState::end_encoding() {
 		return;
 	}
 
+#ifdef IOS_ENABLED
+	if (!encoder->label() && qa.binds) {
+		char label[160];
+		std::snprintf(label, sizeof(label), "QE5/%dx%d/%u/%u/%u/%llu/%u/%x/%s/%s",
+				render_area.size.width, render_area.size.height, qa.binds, qa.draws,
+				qa.indirect, (unsigned long long)qa.elements, qa.first_source_size,
+				qa.color_mask, qa.first, qa.last);
+		encoder->setLabel(NS::String::string(label, NS::UTF8StringEncoding));
+	}
+	qa = {};
+#endif
 	encoder->endEncoding();
 	encoder.reset();
 }
