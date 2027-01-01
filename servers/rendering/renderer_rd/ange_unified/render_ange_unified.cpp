@@ -2522,6 +2522,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				if (!using_engine_taau) {
 					const RID sep_fb = rb_data->get_single_forward_fb(resolve_depth);
 					last_external_separate_transparent_fb_format = sep_fb.is_valid() ? RD::get_singleton()->framebuffer_get_format(sep_fb) : RD::FramebufferFormatID(RD::INVALID_FORMAT_ID);
+					if (spatial_view) {
+						// Capture this viewport's existing split target even before the
+						// first visible surface that needs a depth or screen copy.
+						spatial_view->separate_alpha = { last_external_separate_transparent_fb_format };
+					}
 				} else {
 					last_external_separate_transparent_fb_format = RD::INVALID_FORMAT_ID;
 				}
