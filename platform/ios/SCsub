@@ -21,7 +21,7 @@ env_ios = env.Clone()
 ios_lib = env_ios.add_library("ios", ios_lib)
 
 # Use textual headers when a remote compiler cannot share the local module cache.
-if env.get("ios_clang_modules", True):
+if env["apple_clang_modules"]:
     env_ios.Append(CCFLAGS=["-fmodules", "-fcxx-modules"])
 
 if "LIBS_EXTERNAL" in env_ios:
