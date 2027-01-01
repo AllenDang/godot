@@ -31,6 +31,7 @@
 #include "render_ange_unified.h"
 
 #include "core/config/project_settings.h"
+#include "core/profiling/qa_pipeline_interval.h"
 #include "core/extension/gdextension_scene_late_depth.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/ange_unified/water_absorption_lut.h"
@@ -2522,6 +2523,13 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				if (!using_engine_taau) {
 					const RID sep_fb = rb_data->get_single_forward_fb(resolve_depth);
 					last_external_separate_transparent_fb_format = sep_fb.is_valid() ? RD::get_singleton()->framebuffer_get_format(sep_fb) : RD::FramebufferFormatID(RD::INVALID_FORMAT_ID);
+#ifdef ANDROID_ENABLED
+					if (spatial_view) {
+						// Capture this viewport's existing split target even before the
+						// first visible surface that needs a depth or screen copy.
+						spatial_view->separate_alpha = { last_external_separate_transparent_fb_format };
+					}
+#endif
 				} else {
 					last_external_separate_transparent_fb_format = RD::INVALID_FORMAT_ID;
 				}
@@ -3414,6 +3422,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					RID dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, v, 0);
 					RID dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest);
 					if (src_texture.is_valid() && dest_fb.is_valid()) {
+						QA_PIPELINE_SCOPE(qa_copy_screen, "copy_source/screen");
 						copy_effects->copy_to_fb_rect(src_texture, dest_fb, Rect2i(0, 0, dest_size.x, dest_size.y));
 					}
 				}
@@ -3452,8 +3461,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (copy_depth_pair) {
 				const RID back = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0);
 				const RID saved = water_depth_snapshot;
+				QA_PIPELINE_SCOPE(qa_copy_depth_pair, "copy_source/depth_pair");
 				copy_effects->copy_depth_pair(rb->get_depth_texture(0), rb->get_depth_texture(), FramebufferCacheRD::get_singleton()->get_cache(back, saved));
 			} else {
+				QA_PIPELINE_SCOPE(qa_copy_depth, "copy_source/depth");
 				_render_buffers_copy_depth_texture(p_render_data, resolve_msaa_depth, msaa_gi || msaa_dof || using_engine_taau);
 			}
 			depth_copied_this_frame = true;
