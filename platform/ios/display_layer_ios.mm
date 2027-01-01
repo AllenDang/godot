@@ -28,8 +28,10 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#import "display_layer_ios.h"
+#import <GameController/GameController.h>
 
+// Godot's Key enum must be declared after the SDK's generic Key type.
+#import "display_layer_ios.h"
 #import "display_server_ios.h"
 #import "os_ios.h"
 
@@ -39,7 +41,6 @@
 #include "servers/audio/audio_server.h"
 
 #import <AudioToolbox/AudioServices.h>
-#import <GameController/GameController.h>
 #if defined(GLES3_ENABLED)
 #import <OpenGLES/EAGL.h>
 #import <OpenGLES/ES1/gl.h>

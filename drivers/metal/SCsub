@@ -58,8 +58,9 @@ if "-std=gnu++17" in env_metal["CXXFLAGS"]:
     env_metal["CXXFLAGS"].remove("-std=gnu++17")
 env_metal.Append(CXXFLAGS=["-std=gnu++20"])
 
-# Enable module support
-env_metal.Append(CCFLAGS=["-fmodules", "-fcxx-modules"])
+# Use textual headers when a remote compiler cannot share the local module cache.
+if env["apple_clang_modules"]:
+    env_metal.Append(CCFLAGS=["-fmodules", "-fcxx-modules"])
 
 # Driver source files
 

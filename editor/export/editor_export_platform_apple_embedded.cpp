@@ -757,6 +757,12 @@ String EditorExportPlatformAppleEmbedded::_get_additional_plist_content() {
 String EditorExportPlatformAppleEmbedded::_get_linker_flags() {
 	Vector<Ref<EditorExportPlugin>> export_plugins = EditorExport::get_singleton()->get_export_plugins();
 	String result;
+	// A static iOS template compiled without implicit Clang modules has no
+	// autolink directives for its audio, haptics and controller calls.
+	if (get_platform_name() == "ios") {
+		result = "-framework AudioToolbox -framework CoreHaptics -framework GameController";
+	}
+
 	for (int i = 0; i < export_plugins.size(); ++i) {
 		String flags = export_plugins[i]->get_apple_embedded_platform_linker_flags();
 		if (flags.length() == 0) {
