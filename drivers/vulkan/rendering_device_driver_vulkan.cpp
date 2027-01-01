@@ -11216,7 +11216,7 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 	}
 	ERR_FAIL_COND(!p_clears.ptr());
 	if (!bda_transfer_capable) {
-		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, false);
+		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, qualcomm_vk11_barrier_errata);
 		return;
 	}
 	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
@@ -11479,7 +11479,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 	}
 	ERR_FAIL_COND(!p_copies.ptr());
 	if (!bda_transfer_capable) {
-		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, false);
+		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, qualcomm_vk11_barrier_errata);
 		return;
 	}
 	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
