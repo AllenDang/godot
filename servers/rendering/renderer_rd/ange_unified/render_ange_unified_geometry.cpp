@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "core/config/project_settings.h"
+#include "core/profiling/qa_pipeline_interval.h"
 #include "core/extension/gdextension_scene_late_depth.h"
 #include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
 #include "servers/rendering/renderer_rd/effects/separate_translucency.h"
@@ -1271,6 +1272,72 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			}
 			if (shader != prev_shader || pipeline_hash != prev_pipeline_hash || prev_pipeline_hash == 0) {
 				RSE::PipelineSource src = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
+				// Only after both draw caches miss. IDs are session-local, the
+				// source fingerprint is for cross-run correlation, never a key.
+				QA_PIPELINE_SCOPE(qa_draw, "draw/%u/%u/s%llx/m%u/g%u/i%u/c%lld",
+						(unsigned)p_pass_mode, pipeline_hash, (unsigned long long)shader->code.hash64(),
+						((unsigned)surf->sort.material_id_hi << 24) | (unsigned)surf->sort.material_id_lo,
+						(unsigned)surf->sort.geometry_id, surf->surface_index,
+						(long long)qa_pipeline_input_bytes.load(std::memory_order_relaxed));
+#ifdef ANDROID_ENABLED
+				// QA only. Identify the producer on a draw miss. Do not log user
+				// paths, shader source, material values or scene node names.
+				QA_PIPELINE_SCOPE(qa_surface, "surface/t%u/v%u/n%u/f%llx/a%llu/l%x/w%x/s%u/o%u",
+						inst->data ? (unsigned)inst->data->base_type : 0,
+						(unsigned)mesh_storage->mesh_surface_get_vertex_count(mesh_surface),
+						(unsigned)mesh_storage->mesh_surface_get_vertices_drawn_count(mesh_surface),
+						(unsigned long long)mesh_storage->mesh_surface_get_format(mesh_surface),
+						(unsigned long long)(RSG::rasterizer->get_frame_number() - surf->qa_created_frame),
+						(unsigned)inst->layer_mask, shader->qa_warmup_state,
+						(unsigned)(inst->data && inst->data->skeleton.is_valid()),
+						(unsigned)(inst->data && inst->data->material_override.is_valid()));
+				QA_PIPELINE_SCOPE(qa_kind, "kind/c%u/b%u/u%u/z%u/a%u/d%u/t%u/g%u/p%llx",
+						(unsigned)shader->code.length(), (unsigned)shader->blend_mode, (unsigned)shader->unshaded,
+						(unsigned)shader->depth_draw, (unsigned)shader->uses_alpha_pass(), (unsigned)shader->depth_test,
+						(unsigned)shader->texture_uniforms.size(), (unsigned)shader->uniforms.size(),
+						(unsigned long long)shader->path.get_file().hash64());
+				String qa_symbols;
+				if (ATrace_isEnabled()) {
+					for (const auto &entry : shader->uniforms) {
+						const String symbol = entry.key;
+						if (symbol.is_valid_ascii_identifier() && symbol.length() <= 40) {
+							qa_symbols += "/" + symbol;
+						}
+						if (qa_symbols.length() > 84) {
+							break;
+						}
+					}
+				}
+				QA_PIPELINE_SCOPE(qa_interface, "uniforms%s", qa_symbols.utf8().get_data());
+				QA_PIPELINE_SCOPE(qa_offer, "offer/%u/%llu/%llu/%llu", shader->qa_last_offer,
+						(unsigned long long)shader->qa_offer_frame, (unsigned long long)shader->qa_ready_frame,
+						(unsigned long long)RSG::rasterizer->get_frame_number());
+				// QA only. Record all fields, including pipeline state that does
+				// not affect shader compilation. No material data is logged.
+				const auto &qa_prev = shader->qa_offered_key;
+				const auto qa_flags = [](const auto &k) -> unsigned {
+					return unsigned(k.water_depth_write) | (unsigned(k.wireframe) << 1) |
+							(unsigned(k.ubershader) << 2) | (unsigned(k.indexed144) << 3) |
+							(unsigned(k.instance192) << 4) | (unsigned(k.instance64) << 5) |
+							(unsigned(k.half_res_add_zero_alpha) << 6);
+				};
+				QA_PIPELINE_SCOPE(qa_reads, "reads/%u/%u/%u", unsigned(shader->uses_screen_texture), unsigned(shader->uses_depth_texture), unsigned(shader->uses_linear_hiz));
+				QA_PIPELINE_SCOPE(qa_layout, "planned/%u/v%llu/b%llu/c%u/p%u/s%u/r%u/x%x",
+						shader->qa_offer_count, (unsigned long long)qa_prev.vertex_format_id,
+						(unsigned long long)qa_prev.framebuffer_format_id, (unsigned)qa_prev.cull_mode,
+						(unsigned)qa_prev.primitive_type, (unsigned)qa_prev.version,
+						qa_prev.render_pass, qa_flags(qa_prev));
+				QA_PIPELINE_SCOPE(qa_needed, "needed/%u/v%llu/b%llu/c%u/p%u/s%u/r%u/x%x",
+						(unsigned)(qa_prev == pipeline_key), (unsigned long long)pipeline_key.vertex_format_id,
+						(unsigned long long)pipeline_key.framebuffer_format_id, (unsigned)pipeline_key.cull_mode,
+						(unsigned)pipeline_key.primitive_type, (unsigned)pipeline_key.version,
+						pipeline_key.render_pass, qa_flags(pipeline_key));
+				QA_PIPELINE_SCOPE(qa_features, "features/%x/%x/%x/%a/%x/%x/%x/%a",
+						qa_prev.forward_features, qa_prev.shader_specialization.packed_0,
+						qa_prev.shader_specialization.packed_1, (double)qa_prev.shader_specialization.packed_2,
+						pipeline_key.forward_features, pipeline_key.shader_specialization.packed_0,
+						pipeline_key.shader_specialization.packed_1, (double)pipeline_key.shader_specialization.packed_2);
+#endif
 				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader == (ubershader_iterations - 1), src);
 				if (pipeline_rd.is_valid()) {
 					if (likely(pipeline_key.ubershader == 0)) {
@@ -1708,6 +1775,9 @@ void RenderAngeUnified::_geometry_instance_add_surface_with_material(GeometryIns
 	sdcache->sort.material_id_lo = (p_material_id & 0x00FFFFFF);
 	sdcache->sort.shader_id = p_shader_id;
 	sdcache->sort.geometry_id = p_mesh.get_local_index();
+#ifdef ANDROID_ENABLED
+	sdcache->qa_created_frame = RSG::rasterizer->get_frame_number();
+#endif
 	sdcache->sort.priority = p_material->priority;
 
 #if PRELOAD_PIPELINES_ON_SURFACE_CACHE_CONSTRUCTION
@@ -2096,6 +2166,20 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 	const bool alpha = after_dof || shader->uses_alpha_pass();
 	const bool gbuffer = !alpha && msaa == RSE::VIEWPORT_MSAA_DISABLED && !shader->requires_forward_pass() && !(view.defer_fog && shader->uses_inline_fog);
 	SpatialPassLayout layout = gbuffer ? view.gbuffer : (alpha ? view.alpha : view.forward);
+	// Depth and screen reads force a separate transparent pass. Its target
+	// may differ from the inline pass observed before the reader is visible.
+	// Leave first-view, reactive and unknown layouts to the existing path.
+	bool background_alpha = false;
+#ifdef ANDROID_ENABLED
+	if (alpha && !after_dof && !shader->single_layer_water && (shader->uses_depth_texture || shader->uses_screen_texture) &&
+			view.separate_alpha.format != RD::INVALID_FORMAT_ID) {
+		const Variant *background = p_request.getptr(SNAME("background"));
+		if (background && background->get_type() == Variant::BOOL && bool(*background)) {
+			layout = view.separate_alpha;
+			background_alpha = true;
+		}
+	}
+#endif
 	const bool observed = layout.format != RD::INVALID_FORMAT_ID;
 	const bool defer_fog = observed && !alpha && view.defer_fog;
 	const auto version = after_dof
@@ -2104,6 +2188,9 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 
 	// is_valid(), get_shader_variant() and get_vertex_input_mask() can join a
 	// running worker. Only harvest finished groups and read the validated RID.
+#ifdef ANDROID_ENABLED
+	shader->qa_warmup_state |= 1u | (observed ? 2u : 0u) | (surface ? 4u : 0u) | (alpha ? 8u : 0u);
+#endif
 	shader->kick_shader_variant(version, false);
 	shader->poll_completed_shader_groups();
 	RID native_shader;
@@ -2113,10 +2200,12 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 		return status;
 	}
 	r_shader_ready = true;
-	// Forward and alpha shading depend on per-instance light/probe pairings.
-	// A framebuffer match alone is insufficient. An unpaired guess can occupy
-	// the driver compiler while an actual shadow draw waits for its PSO.
-	if (!surface || shader->single_layer_water || after_dof || !gbuffer) {
+#ifdef ANDROID_ENABLED
+	shader->qa_warmup_state |= 16u;
+#endif
+	// The culled draw still requests the exact key for each instance.
+	// Avoid speculative forward and inline alpha work in the driver queue.
+	if (!surface || shader->single_layer_water || after_dof || (!gbuffer && !background_alpha)) {
 		return OK;
 	}
 
@@ -2132,18 +2221,28 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 	key.primitive_type = meshes->mesh_surface_get_primitive(surface);
 	const bool mirrored = bool(p_request.get(SNAME("mirrored"), false)) != view.reverse_cull;
 	key.cull_mode = shader->get_cull_mode_from_cull_variant(mirrored ? ShaderData::CULL_VARIANT_REVERSED : ShaderData::CULL_VARIANT_NORMAL);
-	key.forward_features = _spatial_view_features(view.features, true, false);
+	key.forward_features = _spatial_view_features(view.features, gbuffer, false);
 	if (key.forward_features & SceneShaderAngeUnified::FWD_CAMERA_WATER) {
 		key.forward_features |= view.features & SceneShaderAngeUnified::FWD_WATER_SHAFTS_PRECOMPUTED;
 	}
 
-	// Only unpaired GBuffer surfaces can be prepared from a material
-	// request. Decal pairings use the exact key from the culled list.
 	auto &spec = key.shader_specialization;
 	spec = view.specialization;
-	_specialize_gbuffer(spec);
-	if (shader->unshaded && !defer_fog && spec.use_fog_sun_scatter) {
-		spec.directional_lights = view.specialization.directional_lights;
+	if (gbuffer) {
+		_specialize_gbuffer(spec);
+		if (shader->unshaded && !defer_fog && spec.use_fog_sun_scatter) {
+			spec.directional_lights = view.specialization.directional_lights;
+		}
+	} else {
+		// Match a normal transparent draw with no instance pairings. Keep
+		// directional lighting, fog and all other view specialization.
+		spec.use_light_projector = false;
+		spec.use_light_soft_shadows = false;
+		spec.omni_lights = 0;
+		spec.spot_lights = 0;
+		spec.area_lights = 0;
+		spec.reflection_probes = 0;
+		spec.decals = false;
 	}
 	spec.multimesh = bool(p_request.get(SNAME("multimesh"), false));
 	spec.multimesh_format_2d = spec.multimesh && bool(p_request.get(SNAME("multimesh_2d"), false));
@@ -2154,7 +2253,25 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 	if (key.vertex_format_id == RD::INVALID_FORMAT_ID) {
 		return ERR_INVALID_DATA;
 	}
+#ifdef ANDROID_ENABLED
+	shader->qa_warmup_state |= 32u | (background_alpha ? 64u : 0u);
+	if (background_alpha && (!shader->qa_offer_frame || shader->qa_last_offer != key.hash())) {
+		shader->qa_last_offer = key.hash();
+		shader->qa_offered_key = key;
+		++shader->qa_offer_count;
+		shader->qa_offer_frame = RSG::rasterizer->get_frame_number();
+		shader->qa_ready_frame = 0;
+	}
+#endif
 	const Error pipeline = shader->pipeline_hash_map.request_pipeline(key, RSE::PIPELINE_SOURCE_SURFACE);
+#ifdef ANDROID_ENABLED
+	if (background_alpha && pipeline == OK) {
+		shader->qa_warmup_state |= 128u;
+		if (!shader->qa_ready_frame) {
+			shader->qa_ready_frame = RSG::rasterizer->get_frame_number();
+		}
+	}
+#endif
 	r_pipeline_ready = pipeline == OK;
 	r_observed_layout = observed;
 	return pipeline;
