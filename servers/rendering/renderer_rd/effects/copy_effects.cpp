@@ -31,7 +31,6 @@
 #include "copy_effects.h"
 
 #include "core/config/project_settings.h"
-#include "core/profiling/qa_pipeline_interval.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -889,9 +888,6 @@ void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffe
 	const bool full_fb = (p_rect == Rect2i()) || (p_rect.position == Point2i() && p_rect.size == fb_size);
 	BitField<RD::DrawFlags> draw_flags = full_fb ? RD::DRAW_IGNORE_COLOR_ALL : RD::DRAW_DEFAULT_ALL;
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_framebuffer, draw_flags, Vector<Color>(), 1.0f, 0, p_rect);
-	QA_PIPELINE_SCOPE(qa_copy_target, "copy/rect/%u/b%llu/d%u/%dx%d", unsigned(mode),
-			(unsigned long long)RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer),
-			unsigned(p_dither_levels != 0), fb_size.x, fb_size.y);
 	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, copy_to_fb.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer), false, 0, p_dither_levels ? 1 : 0));
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
 	if (p_secondary.is_valid()) {
