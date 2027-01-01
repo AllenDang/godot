@@ -10,7 +10,7 @@ Import("env")
 env_apple_embedded = env.Clone()
 
 # Use textual headers when a remote compiler cannot share the local module cache.
-if env.get("ios_clang_modules", True):
+if env["apple_clang_modules"]:
     env_apple_embedded.Append(CCFLAGS=["-fmodules", "-fcxx-modules"])
 
 # Configure Swift builder

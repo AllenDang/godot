@@ -31,11 +31,6 @@ def get_opts():
         (("APPLE_SDK_PATH", "IOS_SDK_PATH"), "Path to the iOS SDK", ""),
         (("apple_target_triple", "ios_triple"), "Triple for the corresponding target Apple platform toolchain", ""),
         BoolVariable(("simulator", "ios_simulator"), "Build for Simulator", False),
-        BoolVariable(
-            "ios_clang_modules",
-            "Use implicit Clang modules for iOS Objective-C++ and Metal drivers",
-            os.environ.get("BUILD_CLUSTER_ROUTE") != "remote",
-        ),
         BoolVariable("generate_bundle", "Generate an APP bundle after building iOS/macOS binaries", False),
     ]
 
