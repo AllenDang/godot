@@ -429,14 +429,6 @@ public:
 		uint32_t ubo_size = 0;
 
 		String code;
-#ifdef ANDROID_ENABLED
-		uint32_t qa_warmup_state = 0;
-		uint32_t qa_last_offer = 0;
-		uint64_t qa_offer_frame = 0;
-		uint64_t qa_ready_frame = 0;
-		PipelineKey qa_offered_key = {};
-		uint32_t qa_offer_count = 0;
-#endif
 
 		bool single_layer_water = false;
 		bool water_bounded_lights = false;
