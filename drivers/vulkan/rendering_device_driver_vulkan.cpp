@@ -8411,6 +8411,7 @@ bool RenderingDeviceDriverVulkan::command_pool_reset(CommandPoolID p_cmd_pool) {
 	CommandPool *command_pool = (CommandPool *)(p_cmd_pool.id);
 	for (CommandBufferInfo *command_buffer : command_pool->command_buffers_created) {
 		command_buffer->needs_bda_host_read_barrier = false;
+		command_buffer->is_secondary = false;
 		command_buffer->uses_swap_chain_framebuffer = false;
 		if (!command_buffer->pending_wave_completions.is_empty()) {
 			LocalVector<PendingWaveCompletion> aborted = std::move(command_buffer->pending_wave_completions);
@@ -8506,6 +8507,7 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin(CommandBufferID p_cmd_buf
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
 	command_buffer->reset_compute_bind_cache();
 	command_buffer->needs_bda_host_read_barrier = false;
+	command_buffer->is_secondary = false;
 	command_buffer->uses_swap_chain_framebuffer = false;
 	if (!command_buffer->pending_wave_completions.is_empty()) {
 		LocalVector<PendingWaveCompletion> aborted = std::move(command_buffer->pending_wave_completions);
@@ -8527,6 +8529,7 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin_secondary(CommandBufferID
 	RenderPassInfo *render_pass = (RenderPassInfo *)(p_render_pass.id);
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
 	command_buffer->needs_bda_host_read_barrier = false;
+	command_buffer->is_secondary = true;
 	command_buffer->uses_swap_chain_framebuffer = false;
 
 	VkCommandBufferInheritanceInfo inheritance_info = {};
@@ -8550,7 +8553,7 @@ void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffe
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
 	// Vulkan spec 7.9: flush compute shader and transfer fallback writes to HOST_VISIBLE
 	// readback buffers once at command-buffer end instead of stalling mid-frame between waves.
-	if (unlikely(qualcomm_vk11_barrier_errata)) {
+	if (unlikely(qualcomm_vk11_barrier_errata) && !command_buffer->is_secondary) {
 		VkMemoryBarrier end_mb = {};
 		end_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		end_mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -8564,7 +8567,7 @@ void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffe
 				end_dst_stages,
 				0, 1, &end_mb, 0, nullptr, 0, nullptr);
 		command_buffer->needs_bda_host_read_barrier = false;
-	} else if (command_buffer->needs_bda_host_read_barrier) {
+	} else if (command_buffer->needs_bda_host_read_barrier && !command_buffer->is_secondary) {
 		VkMemoryBarrier host_mb = {};
 		host_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		host_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -8574,6 +8577,8 @@ void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffe
 				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 				VK_PIPELINE_STAGE_HOST_BIT,
 				0, 1, &host_mb, 0, nullptr, 0, nullptr);
+		command_buffer->needs_bda_host_read_barrier = false;
+	} else {
 		command_buffer->needs_bda_host_read_barrier = false;
 	}
 	vkEndCommandBuffer(command_buffer->vk_command_buffer);

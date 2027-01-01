@@ -596,6 +596,8 @@ private:
 		// barrier for BDA batch transfers and transfer fallbacks targeting HOST_VISIBLE readback buffers;
 		// flushed once at command_buffer_end.
 		bool needs_bda_host_read_barrier = false;
+		// True for secondary command buffers executing inside a render pass instance.
+		bool is_secondary = false;
 		// True when this command buffer recorded a render pass targeting an acquired swapchain framebuffer.
 		bool uses_swap_chain_framebuffer = false;
 		// Per-command-buffer compute state cache to elide redundant Vulkan binds.
