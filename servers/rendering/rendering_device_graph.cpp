@@ -1170,13 +1170,15 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 			}
 			const bool different_usage = resource_tracker->usage != new_resource_usage;
 			const int32_t prev_write_cmd = resource_tracker->write_command_or_list_index;
-			if (different_usage || (write_usage && prev_write_cmd >= 0)) {
+			const bool prev_frame_write = resource_tracker->written_in_previous_frame && _is_write_usage(resource_tracker->usage);
+			if (different_usage || (write_usage && prev_write_cmd >= 0) || prev_frame_write) {
 #if USE_BUFFER_BARRIERS
 				_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, resource_tracker->usage_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
 #endif
 				r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | resource_tracker->usage_access;
 				r_command->memory_barrier.dst_access = r_command->memory_barrier.dst_access | new_usage_access;
 			}
+			resource_tracker->written_in_previous_frame = false;
 			resource_tracker->usage_access = new_usage_access;
 			resource_tracker->current_frame_stages = resource_tracker->current_frame_stages | r_command->self_stages;
 			if (!resource_tracker->previous_frame_stages.is_empty()) {
@@ -1383,7 +1385,9 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 		bool resource_has_parent = resource_tracker->parent != nullptr;
 		ResourceTracker *search_tracker = resource_has_parent ? resource_tracker->parent : resource_tracker;
 		bool different_usage = resource_tracker->usage != new_resource_usage;
-		bool write_usage_after_write = (write_usage && search_tracker->write_command_or_list_index >= 0);
+		const bool prev_frame_write = search_tracker->written_in_previous_frame &&
+				(resource_tracker->texture_driver_id.id != 0 || _is_write_usage(resource_tracker->usage) || _is_write_usage(search_tracker->usage));
+		bool write_usage_after_write = (write_usage && search_tracker->write_command_or_list_index >= 0) || prev_frame_write;
 		if (different_usage || write_usage_after_write) {
 			// A barrier must be pushed if the usage is different of it's a write usage and there was already a command that wrote to this resource previously.
 			if (resource_tracker->texture_driver_id.id != 0) {
@@ -1412,6 +1416,7 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 				DEV_ASSERT(false && "Resource tracker does not contain a valid buffer or texture ID.");
 			}
 		}
+		search_tracker->written_in_previous_frame = false;
 
 		// Always update the access of the tracker according to the latest usage.
 		resource_tracker->usage_access = new_usage_access;
