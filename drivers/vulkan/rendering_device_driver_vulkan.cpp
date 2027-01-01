@@ -7016,6 +7016,10 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		src_stage_flags |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 		dst_stage_flags |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	}
+	if ((src_stage_flags & (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)) != 0 &&
+			(dst_stage_flags & (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)) != 0) {
+		((CommandBufferInfo *)p_cmd_buffer.id)->compute_dispatch_pending = false;
+	}
 
 	VkBufferMemoryBarrier *vk_accel_barriers = ALLOCA_ARRAY(VkBufferMemoryBarrier, p_acceleration_structure_barriers.size());
 	for (uint32_t i = 0; i < p_acceleration_structure_barriers.size(); i++) {
@@ -8509,6 +8513,7 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin(CommandBufferID p_cmd_buf
 	command_buffer->needs_bda_host_read_barrier = false;
 	command_buffer->is_secondary = false;
 	command_buffer->uses_swap_chain_framebuffer = false;
+	command_buffer->compute_dispatch_pending = false;
 	if (!command_buffer->pending_wave_completions.is_empty()) {
 		LocalVector<PendingWaveCompletion> aborted = std::move(command_buffer->pending_wave_completions);
 		_dispatch_wave_completions(aborted, false);
@@ -8531,6 +8536,7 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin_secondary(CommandBufferID
 	command_buffer->needs_bda_host_read_barrier = false;
 	command_buffer->is_secondary = true;
 	command_buffer->uses_swap_chain_framebuffer = false;
+	command_buffer->compute_dispatch_pending = false;
 
 	VkCommandBufferInheritanceInfo inheritance_info = {};
 	inheritance_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
@@ -8556,8 +8562,12 @@ void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffe
 	if (unlikely(qualcomm_vk11_barrier_errata) && !command_buffer->is_secondary) {
 		VkMemoryBarrier end_mb = {};
 		end_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		end_mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-		end_mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+		end_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+				VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+				VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		end_mb.dstAccessMask = VkAccessFlags(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+						VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+						VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) |
 				(command_buffer->needs_bda_host_read_barrier ? VkAccessFlags(VK_ACCESS_HOST_READ_BIT) : VkAccessFlags(0));
 		const VkPipelineStageFlags end_dst_stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT |
 				(command_buffer->needs_bda_host_read_barrier ? VkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) : VkPipelineStageFlags(0));
@@ -11104,7 +11114,9 @@ void RenderingDeviceDriverVulkan::command_clear_buffer(CommandBufferID p_cmd_buf
 	if (unlikely(qualcomm_vk11_barrier_errata) && p_size > 0u) {
 		VkMemoryBarrier pre = {};
 		pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
@@ -11116,8 +11128,11 @@ void RenderingDeviceDriverVulkan::command_clear_buffer(CommandBufferID p_cmd_buf
 	if (unlikely(qualcomm_vk11_barrier_errata) && p_size > 0u) {
 		VkMemoryBarrier post = {};
 		post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+				VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -11142,7 +11157,9 @@ void RenderingDeviceDriverVulkan::_command_clear_buffer_batch_transfer(CommandBu
 	if (p_wrap_compute_barriers) {
 		VkMemoryBarrier pre = {};
 		pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
@@ -11221,8 +11238,11 @@ void RenderingDeviceDriverVulkan::_command_clear_buffer_batch_transfer(CommandBu
 	if (p_wrap_compute_barriers) {
 		VkMemoryBarrier post = {};
 		post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+				VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -11437,7 +11457,9 @@ void RenderingDeviceDriverVulkan::command_copy_buffer(CommandBufferID p_cmd_buff
 	if (unlikely(qualcomm_vk11_barrier_errata) && p_regions.size() > 0) {
 		VkMemoryBarrier pre = {};
 		pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
@@ -11449,8 +11471,11 @@ void RenderingDeviceDriverVulkan::command_copy_buffer(CommandBufferID p_cmd_buff
 	if (unlikely(qualcomm_vk11_barrier_errata) && p_regions.size() > 0) {
 		VkMemoryBarrier post = {};
 		post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+				VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -11477,7 +11502,9 @@ void RenderingDeviceDriverVulkan::_command_copy_buffer_batch_transfer(CommandBuf
 	if (p_wrap_compute_barriers) {
 		VkMemoryBarrier pre = {};
 		pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
@@ -11526,8 +11553,11 @@ void RenderingDeviceDriverVulkan::_command_copy_buffer_batch_transfer(CommandBuf
 	if (p_wrap_compute_barriers) {
 		VkMemoryBarrier post = {};
 		post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+				VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -12453,8 +12483,34 @@ void RenderingDeviceDriverVulkan::pipeline_free(PipelineID p_pipeline) {
 
 void RenderingDeviceDriverVulkan::command_bind_push_constants(CommandBufferID p_cmd_buffer, ShaderID p_shader, uint32_t p_dst_first_index, VectorView<uint32_t> p_data) {
 	ERR_FAIL_COND(p_data.size() > 0 && !p_data.ptr());
-	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
 	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
+	if (unlikely(qualcomm_vk11_barrier_errata) &&
+			!command_buffer->active_render_pass &&
+			!command_buffer->is_secondary &&
+			command_buffer->compute_dispatch_pending &&
+			(shader_info->vk_push_constant_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) {
+		// Adreno 730 (0615.95 / Qualcomm VK 1.1) erratum: back-to-back compute
+		// dispatches without an intervening compute barrier can race on HLSQ
+		// push-constant state (CP overwrites push constants before an in-flight
+		// wavefront reads them; see copy_effects.cpp:52-58). Drain prior compute
+		// execution before updating compute push constants.
+		static constexpr VkMemoryBarrier kComputePcBarrier = {
+			VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+			nullptr,
+			VK_ACCESS_SHADER_WRITE_BIT,
+			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+		};
+		vkCmdPipelineBarrier(
+				command_buffer->vk_command_buffer,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				0, 1, &kComputePcBarrier, 0, nullptr, 0, nullptr);
+		if (command_buffer->bound_compute_pipeline != VK_NULL_HANDLE) {
+			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, command_buffer->bound_compute_pipeline);
+		}
+		command_buffer->compute_dispatch_pending = false;
+	}
 	vkCmdPushConstants(command_buffer->vk_command_buffer, shader_info->vk_pipeline_layout, shader_info->vk_push_constant_stages, p_dst_first_index * sizeof(uint32_t), p_data.size() * sizeof(uint32_t), p_data.ptr());
 }
 
@@ -14575,28 +14631,36 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 }
 
 void RenderingDeviceDriverVulkan::command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
-	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
 	vkCmdDispatch(command_buffer->vk_command_buffer, p_x_groups, p_y_groups, p_z_groups);
+	command_buffer->compute_dispatch_pending = true;
 }
 
 void RenderingDeviceDriverVulkan::command_compute_dispatch_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset) {
-	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *buf_info = (const BufferInfo *)p_indirect_buffer.id;
 	vkCmdDispatchIndirect(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset);
+	command_buffer->compute_dispatch_pending = true;
 }
 
 void RenderingDeviceDriverVulkan::command_compute_memory_barrier(CommandBufferID p_cmd_buffer) {
-	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
+	command_buffer->compute_dispatch_pending = false;
 	if (unlikely(qualcomm_vk11_barrier_errata)) {
 		static constexpr VkMemoryBarrier kFullBarrier = {
 			VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 			nullptr,
-			VK_ACCESS_MEMORY_WRITE_BIT,
-			VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+			VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+					VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+					VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+					VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+					VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+					VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
 		};
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				0,
 				1,
@@ -14629,17 +14693,23 @@ void RenderingDeviceDriverVulkan::command_compute_memory_barrier(CommandBufferID
 }
 
 void RenderingDeviceDriverVulkan::command_compute_memory_barrier_compute_only(CommandBufferID p_cmd_buffer) {
-	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
+	command_buffer->compute_dispatch_pending = false;
 	if (unlikely(qualcomm_vk11_barrier_errata)) {
 		static constexpr VkMemoryBarrier kFullBarrier = {
 			VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 			nullptr,
-			VK_ACCESS_MEMORY_WRITE_BIT,
-			VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+			VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+					VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+					VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+					VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+					VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+					VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
 		};
 		vkCmdPipelineBarrier(
 				command_buffer->vk_command_buffer,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				0,
 				1,
