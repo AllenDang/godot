@@ -600,6 +600,10 @@ private:
 		bool is_secondary = false;
 		// True when this command buffer recorded a render pass targeting an acquired swapchain framebuffer.
 		bool uses_swap_chain_framebuffer = false;
+		// True after a compute dispatch until the next compute barrier or command buffer begin;
+		// used on Adreno 730 (0615.95 / Qualcomm VK 1.1) to drain prior compute waves before
+		// updating compute push constants (see copy_effects.cpp:52-58).
+		bool compute_dispatch_pending = false;
 		// Per-command-buffer compute state cache to elide redundant Vulkan binds.
 		static constexpr uint32_t MAX_TRACKED_COMPUTE_SETS = 8;
 		VkPipeline bound_compute_pipeline = VK_NULL_HANDLE;
