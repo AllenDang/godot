@@ -1243,7 +1243,21 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			}
 		}
 
-		RENDER_TIMESTAMP("Tonemap");
+#ifdef ANDROID_ENABLED
+		if (!can_use_storage && tonemap.use_fxaa && tonemap.view_count == 1) {
+			static thread_local uint32_t paired_index = 0;
+			// ABBA BAAB, then its complement, to balance frame parity and slow drift.
+			tonemap.paired_center = (0x6996u & (1u << (paired_index++ & 15u))) != 0;
+			if (tonemap.paired_center) {
+				RENDER_TIMESTAMP("CenterB");
+			} else {
+				RENDER_TIMESTAMP("CenterA");
+			}
+		} else
+#endif
+		{
+			RENDER_TIMESTAMP("Tonemap");
+		}
 		if (can_use_storage) {
 			tone_mapper->tonemapper(color_texture, dest_fb, tonemap);
 		} else {

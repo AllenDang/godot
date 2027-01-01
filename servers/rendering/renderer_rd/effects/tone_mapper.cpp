@@ -30,6 +30,10 @@
 
 #include "tone_mapper.h"
 
+#if defined(ANDROID_ENABLED)
+#include <android/log.h>
+#endif
+
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -54,6 +58,10 @@ ToneMapper::ToneMapper(bool p_use_mobile_version) {
 		tonemap_modes.push_back(fp16_def + "\n#define USE_MULTIVIEW\n#define SUBPASS\n");
 		tonemap_modes.push_back(fp16_def + "\n#define USE_MULTIVIEW\n#define SUBPASS\n#define USE_1D_LUT\n");
 
+#ifdef ANDROID_ENABLED
+		tonemap_modes.push_back(fp16_def + "\n#define RR_PAIR_CENTER\n");
+		tonemap_modes.push_back(fp16_def + "\n#define USE_1D_LUT\n#define RR_PAIR_CENTER\n");
+#endif
 		tonemap_mobile.shader.initialize(tonemap_modes);
 
 		if (!RendererCompositorRD::get_singleton()->is_xr_enabled()) {
@@ -65,7 +73,7 @@ ToneMapper::ToneMapper(bool p_use_mobile_version) {
 
 		tonemap_mobile.shader_version = tonemap_mobile.shader.version_create();
 
-		for (int i = 0; i < TONEMAP_MODE_MAX; i++) {
+		for (int i = 0; i < TONEMAP_MOBILE_MODE_MAX; i++) {
 			if (tonemap_mobile.shader.is_variant_enabled(i)) {
 				tonemap_mobile.pipelines[i].setup(tonemap_mobile.shader.version_get_shader(tonemap_mobile.shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(), 0);
 			} else {
@@ -302,6 +310,14 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	spec_constant |= p_settings.use_glow ? TONEMAP_MOBILE_FLAG_USE_GLOW : 0;
 	spec_constant |= p_settings.glow_map_strength > 0.01 ? TONEMAP_MOBILE_FLAG_USE_GLOW_MAP : 0;
 	spec_constant |= p_settings.use_fxaa ? TONEMAP_MOBILE_FLAG_USE_FXAA : 0;
+#if defined(ANDROID_ENABLED)
+	static thread_local uint32_t measure_count = 0;
+	if ((++measure_count % 120U) == 1U) {
+		__android_log_print(ANDROID_LOG_INFO, "godot", "ToneFlags aa=%d src=%dx%d dst=%dx%d",
+				int(p_settings.use_fxaa), p_settings.texture_size.x, p_settings.texture_size.y,
+				p_settings.dest_texture_size.x, p_settings.dest_texture_size.y);
+	}
+#endif
 	spec_constant |= p_settings.sharpen > 0.0f ? TONEMAP_MOBILE_FLAG_USE_RCAS : 0;
 	spec_constant |= p_settings.mean.is_valid() ? TONEMAP_MOBILE_FLAG_USE_PHYSICAL_GLOW : 0;
 	spec_constant |= p_settings.local_grid[0].is_valid() ? TONEMAP_MOBILE_FLAG_USE_LOCAL_EXPOSURE : 0;
@@ -371,6 +387,11 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	}
 
 	int mode = p_settings.use_1d_color_correction ? TONEMAP_MOBILE_MODE_1D_LUT : TONEMAP_MOBILE_MODE_NORMAL;
+#ifdef ANDROID_ENABLED
+	if (p_settings.paired_center) {
+		mode = p_settings.use_1d_color_correction ? TONEMAP_MOBILE_MODE_PAIR_LUT : TONEMAP_MOBILE_MODE_PAIR;
+	}
+#endif
 
 	if (p_settings.view_count > 1) {
 		// Use USE_MULTIVIEW versions

@@ -64,6 +64,10 @@ private:
 		TONEMAP_MOBILE_MODE_SUBPASS_MULTIVIEW,
 		TONEMAP_MOBILE_MODE_SUBPASS_1D_LUT_MULTIVIEW,
 
+#ifdef ANDROID_ENABLED
+		TONEMAP_MOBILE_MODE_PAIR,
+		TONEMAP_MOBILE_MODE_PAIR_LUT,
+#endif
 		TONEMAP_MOBILE_MODE_MAX
 	};
 
@@ -277,6 +281,9 @@ public:
 		RID color_correction_texture;
 
 		bool use_fxaa = false;
+#ifdef ANDROID_ENABLED
+		bool paired_center = false;
+#endif
 		enum DebandingMode {
 			DEBANDING_MODE_DISABLED,
 			DEBANDING_MODE_8_BIT = 255,
