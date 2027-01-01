@@ -11283,7 +11283,6 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 		if (likely(_bda_scratch_upload(command_buffer, tls_small_descs.ptr(), bytes, &desc_addr))) {
 			BdaTransferPushConstants pc{ desc_addr, tls_small_descs.size(), 0u };
 			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_scatter_copy_pipeline);
-			const bool full_post_barrier = _bda_needs_full_post_barrier(physical_device_properties);
 			vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 			vkCmdDispatch(command_buffer->vk_command_buffer, (tls_small_descs.size() + 3u) / 4u, 1u, 1u);
 			if (unlikely(full_post_barrier)) {
