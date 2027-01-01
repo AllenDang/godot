@@ -30,6 +30,10 @@
 
 #include "tone_mapper.h"
 
+#if defined(ANDROID_ENABLED)
+#include <android/log.h>
+#endif
+
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -302,6 +306,14 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	spec_constant |= p_settings.use_glow ? TONEMAP_MOBILE_FLAG_USE_GLOW : 0;
 	spec_constant |= p_settings.glow_map_strength > 0.01 ? TONEMAP_MOBILE_FLAG_USE_GLOW_MAP : 0;
 	spec_constant |= p_settings.use_fxaa ? TONEMAP_MOBILE_FLAG_USE_FXAA : 0;
+#if defined(ANDROID_ENABLED)
+	static thread_local uint32_t measure_count = 0;
+	if ((++measure_count % 120U) == 1U) {
+		__android_log_print(ANDROID_LOG_INFO, "godot", "ToneFlags aa=%d src=%dx%d dst=%dx%d",
+				int(p_settings.use_fxaa), p_settings.texture_size.x, p_settings.texture_size.y,
+				p_settings.dest_texture_size.x, p_settings.dest_texture_size.y);
+	}
+#endif
 	spec_constant |= p_settings.sharpen > 0.0f ? TONEMAP_MOBILE_FLAG_USE_RCAS : 0;
 	spec_constant |= p_settings.mean.is_valid() ? TONEMAP_MOBILE_FLAG_USE_PHYSICAL_GLOW : 0;
 	spec_constant |= p_settings.local_grid[0].is_valid() ? TONEMAP_MOBILE_FLAG_USE_LOCAL_EXPOSURE : 0;
