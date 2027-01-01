@@ -434,6 +434,9 @@ CopyEffects::~CopyEffects() {
 		RD::get_singleton()->free_rid(filter.uniform_set);
 	}
 
+#ifdef ANDROID_ENABLED
+	copy_to_fb.back_depth_copy.free();
+#endif
 	copy_to_fb.shader.version_free(copy_to_fb.shader_version);
 	cube_to_dp.shader.version_free(cube_to_dp.shader_version);
 	cube_to_octmap.shader.version_free(cube_to_octmap.shader_version);
@@ -781,6 +784,34 @@ void CopyEffects::composite_premul_bilateral_to_fb(RID p_source_color_texture, R
 	RD::get_singleton()->draw_list_end();
 }
 
+#ifdef ANDROID_ENABLED
+void CopyEffects::prepare_back_depth_copy(RD::DataFormat p_format, uint32_t p_usage) {
+	if (copy_to_fb.back_depth_format != RD::INVALID_FORMAT_ID || copy_to_fb.shader_version.is_null()) {
+		return;
+	}
+	RD::AttachmentFormat attachment;
+	attachment.format = p_format;
+	attachment.samples = RD::TEXTURE_SAMPLES_1;
+	attachment.usage_flags = p_usage;
+	Vector<RD::AttachmentFormat> layout;
+	layout.push_back(attachment);
+	const RD::FramebufferFormatID format = RD::get_singleton()->framebuffer_format_create(layout);
+	if (format == RD::INVALID_FORMAT_ID) {
+		return;
+	}
+
+	const RID shader = copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, COPY_TO_FB_COPY);
+	if (shader.is_null()) {
+		return;
+	}
+	// PipelineDeferredRD compiles off-thread without holding the shared
+	// copy cache's spin lock. Only an exact first use can wait for the job.
+	copy_to_fb.back_depth_format = format;
+	copy_to_fb.back_depth_copy.create_render_pipeline(shader, format, RD::INVALID_ID, RD::RENDER_PRIMITIVE_TRIANGLES,
+			RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(1));
+}
+#endif
+
 void CopyEffects::warm_particle_depth_copy_pipeline() {
 	RD *rd = RD::get_singleton();
 	if (!rd || copy_to_fb.shader_version.is_null()) {
@@ -888,7 +919,17 @@ void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffe
 	const bool full_fb = (p_rect == Rect2i()) || (p_rect.position == Point2i() && p_rect.size == fb_size);
 	BitField<RD::DrawFlags> draw_flags = full_fb ? RD::DRAW_IGNORE_COLOR_ALL : RD::DRAW_DEFAULT_ALL;
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_framebuffer, draw_flags, Vector<Color>(), 1.0f, 0, p_rect);
-	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, copy_to_fb.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer), false, 0, p_dither_levels ? 1 : 0));
+	const RD::FramebufferFormatID format = RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer);
+	RID pipeline;
+#ifdef ANDROID_ENABLED
+	if (mode == COPY_TO_FB_COPY && !p_dither_levels && format != RD::INVALID_FORMAT_ID && format == copy_to_fb.back_depth_format) {
+		pipeline = copy_to_fb.back_depth_copy.get_rid();
+	}
+#endif
+	if (pipeline.is_null()) {
+		pipeline = copy_to_fb.pipelines[mode].get_render_pipeline(RD::INVALID_ID, format, false, 0, p_dither_levels ? 1 : 0);
+	}
+	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, pipeline);
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
 	if (p_secondary.is_valid()) {
 		// TODO may need to do this differently when reading from depth buffer for multiview

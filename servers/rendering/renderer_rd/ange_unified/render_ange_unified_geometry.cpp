@@ -2295,6 +2295,15 @@ Error RenderAngeUnified::_spatial_prewarm_request(const Dictionary &p_request, b
 		return ERR_INVALID_DATA;
 	}
 	const Error pipeline = shader->pipeline_hash_map.request_pipeline(key, RSE::PIPELINE_SOURCE_SURFACE);
+#ifdef ANDROID_ENABLED
+	// The raster depth copy uses an independent pipeline, keyed by the
+	// actual back-depth attachment contract. No texture is allocated here.
+	if (background_alpha && pipeline == OK && shader->uses_depth_texture &&
+			views == 1 && msaa == RSE::VIEWPORT_MSAA_DISABLED && !_render_buffers_can_be_storage() &&
+			rb.is_valid() && !rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH) && copy_effects) {
+		copy_effects->prepare_back_depth_copy(BACK_DEPTH_FORMAT, BACK_DEPTH_RASTER_USAGE);
+	}
+#endif
 	r_pipeline_ready = pipeline == OK;
 	r_observed_layout = observed;
 	return pipeline;
