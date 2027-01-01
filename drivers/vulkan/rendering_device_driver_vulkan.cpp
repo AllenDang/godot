@@ -8566,8 +8566,8 @@ void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffe
 				VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
 				VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
 		end_mb.dstAccessMask = VkAccessFlags(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-						VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-						VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) |
+									   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+									   VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) |
 				(command_buffer->needs_bda_host_read_barrier ? VkAccessFlags(VK_ACCESS_HOST_READ_BIT) : VkAccessFlags(0));
 		const VkPipelineStageFlags end_dst_stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT |
 				(command_buffer->needs_bda_host_read_barrier ? VkPipelineStageFlags(VK_PIPELINE_STAGE_HOST_BIT) : VkPipelineStageFlags(0));
