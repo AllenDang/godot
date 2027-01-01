@@ -196,6 +196,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	RenderingShaderContainerFormatVulkan shader_container_format;
 	bool buffer_device_address_support = false;
 	bool bda_transfer_capable = false;
+	bool qualcomm_vk11_barrier_errata = false;
 	bool bda_transfer_supported = false;
 	std::atomic<uint8_t> bda_pipelines_init_state{ 0 };
 	Mutex bda_transfer_init_mutex;
