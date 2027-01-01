@@ -795,15 +795,13 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't get Vulkan device extension properties (VkResult error %d).", err));
 
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
+	// Enable extensions requested by Swappy if supported by the physical device.
 	if (swappy_frame_pacer_enable) {
-		char **swappy_required_extensions;
 		uint32_t swappy_required_extensions_count = 0;
-		// Determine number of extensions required by Swappy frame pacer.
 		SwappyVk_determineDeviceExtensions(physical_device, device_extension_count, device_extensions.ptr(), &swappy_required_extensions_count, nullptr);
 
-		if (swappy_required_extensions_count < device_extension_count) {
-			// Determine the actual extensions.
-			swappy_required_extensions = (char **)malloc(swappy_required_extensions_count * sizeof(char *));
+		if (swappy_required_extensions_count > 0 && swappy_required_extensions_count <= device_extension_count) {
+			char **swappy_required_extensions = (char **)malloc(swappy_required_extensions_count * sizeof(char *));
 			char *pRequiredExtensionsData = (char *)malloc(swappy_required_extensions_count * (VK_MAX_EXTENSION_NAME_SIZE + 1));
 			for (uint32_t i = 0; i < swappy_required_extensions_count; i++) {
 				swappy_required_extensions[i] = &pRequiredExtensionsData[i * (VK_MAX_EXTENSION_NAME_SIZE + 1)];
@@ -811,12 +809,33 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 			SwappyVk_determineDeviceExtensions(physical_device, device_extension_count,
 					device_extensions.ptr(), &swappy_required_extensions_count, swappy_required_extensions);
 
-			// Enable extensions requested by Swappy.
+			String enabled_swappy_exts;
 			for (uint32_t i = 0; i < swappy_required_extensions_count; i++) {
 				CharString extension_name(swappy_required_extensions[i]);
-				if (requested_device_extensions.has(extension_name)) {
-					enabled_device_extension_names.insert(extension_name);
+				bool supported = false;
+				for (uint32_t j = 0; j < device_extension_count; j++) {
+					if (strcmp(device_extensions[j].extensionName, extension_name.get_data()) == 0) {
+						supported = true;
+						break;
+					}
 				}
+				if (supported) {
+					enabled_device_extension_names.insert(extension_name);
+					if (!enabled_swappy_exts.is_empty()) {
+						enabled_swappy_exts += ",";
+					}
+					enabled_swappy_exts += String::utf8(extension_name.get_data());
+				}
+			}
+			static std::atomic<bool> s_logged_swappy_exts{ false };
+			if (!s_logged_swappy_exts.load(std::memory_order_relaxed) &&
+					!s_logged_swappy_exts.exchange(true, std::memory_order_relaxed)) {
+				const String swappy_msg = vformat("[SWAPPY_VK] mode=%d requested=%d enabled=[%s]",
+						int64_t(swappy_mode), int64_t(swappy_required_extensions_count), enabled_swappy_exts);
+#ifdef ANDROID_ENABLED
+				__android_log_print(ANDROID_LOG_INFO, "godot", "%s", swappy_msg.utf8().get_data());
+#endif
+				print_line(swappy_msg);
 			}
 
 			free(pRequiredExtensionsData);
@@ -4833,7 +4852,7 @@ void RenderingDeviceDriverVulkan::_probe_bda_transfer_capability() {
 	const NativeDrainDiagnostic::EnvironmentValue disable_bda_env_val("ANGE_VFX_DISABLE_VULKAN_BDA");
 	const char *disable_bda_env = disable_bda_env_val.get();
 	const bool disabled_env = (disable_bda_env != nullptr && disable_bda_env[0] == '1' && disable_bda_env[1] == '\0');
-	const bool disabled_errata = _bda_disabled_by_driver_errata(physical_device_properties);
+	const bool disabled_errata = !disabled_env && _bda_disabled_by_driver_errata(physical_device_properties);
 	const uint32_t api_ver = physical_device_properties.apiVersion;
 	const PFN_vkGetBufferDeviceAddress get_bda_fn = device_functions.GetBufferDeviceAddress;
 	const bool has_get_bda = (get_bda_fn != nullptr);
@@ -4871,6 +4890,7 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 	const PFN_vkGetBufferDeviceAddress get_bda_fn = device_functions.GetBufferDeviceAddress;
 	const bool has_get_bda = (get_bda_fn != nullptr);
 	const bool has_int64 = (requested_device_features.shaderInt64 == VK_TRUE);
+	const bool disabled_errata = !disabled_env && _bda_disabled_by_driver_errata(physical_device_properties);
 
 	auto log_boot_status = [&](const String &p_fail_summary, const char *p_primary_stage, VkResult p_primary_res) {
 		// Only emit WARN_PRINT when core BDA transfer initialization fails and falls back
@@ -4896,13 +4916,14 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 		const String aux_suffix = (!p_fail_summary.is_empty() && bda_transfer_supported)
 				? vformat(" aux_fail=%s", p_fail_summary)
 				: String();
-		const String summary = vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d pipes=%d%d%d%d%s",
+		const String summary = vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d disabled_errata=%d pipes=%d%d%d%d%s",
 				bda_transfer_supported ? 1 : 0,
 				int64_t(api_ver),
 				buffer_device_address_support ? 1 : 0,
 				has_int64 ? 1 : 0,
 				has_get_bda ? 1 : 0,
 				disabled_env ? 1 : 0,
+				disabled_errata ? 1 : 0,
 				p_copy, p_clear, p_guard, p_gather,
 				aux_suffix);
 #ifdef ANDROID_ENABLED
@@ -4913,7 +4934,6 @@ void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines_locked() {
 #endif
 	};
 
-	const bool disabled_errata = _bda_disabled_by_driver_errata(physical_device_properties);
 	const bool has_bda_api = (api_ver >= VK_API_VERSION_1_2) || enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
 	if (disabled_env ||
 			disabled_errata ||
@@ -5406,6 +5426,18 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 		timestamp_valid_bits = 64;
 	}
 
+#if defined(SWAPPY_FRAME_PACING_ENABLED)
+	swappy_frame_pacer_enable = GLOBAL_GET("display/window/frame_pacing/android/enable_frame_pacing");
+	swappy_mode = GLOBAL_GET("display/window/frame_pacing/android/swappy_mode");
+
+	if (VulkanHooks::get_singleton() != nullptr) {
+		// Hooks control device creation & possibly presentation
+		// (e.g. OpenXR) thus it's too risky to use Swappy.
+		swappy_frame_pacer_enable = false;
+		OS::get_singleton()->print("VulkanHooks detected (e.g. OpenXR): Force-disabling Swappy Frame Pacing.\n");
+	}
+#endif
+
 	Error err = _initialize_device_extensions();
 	ERR_FAIL_COND_V_MSG(err != OK, err, "Couldn't initialize Vulkan device extensions. This may be caused by an incompatible or outdated graphics driver.");
 
@@ -5443,18 +5475,6 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	breadcrumb_buffer = buffer_create(2u * sizeof(uint32_t) * BREADCRUMB_BUFFER_ENTRIES, BufferUsageBits::BUFFER_USAGE_TRANSFER_TO_BIT, MemoryAllocationType::MEMORY_ALLOCATION_TYPE_CPU, UINT64_MAX);
-#endif
-
-#if defined(SWAPPY_FRAME_PACING_ENABLED)
-	swappy_frame_pacer_enable = GLOBAL_GET("display/window/frame_pacing/android/enable_frame_pacing");
-	swappy_mode = GLOBAL_GET("display/window/frame_pacing/android/swappy_mode");
-
-	if (VulkanHooks::get_singleton() != nullptr) {
-		// Hooks control device creation & possibly presentation
-		// (e.g. OpenXR) thus it's too risky to use Swappy.
-		swappy_frame_pacer_enable = false;
-		OS::get_singleton()->print("VulkanHooks detected (e.g. OpenXR): Force-disabling Swappy Frame Pacing.\n");
-	}
 #endif
 
 	shader_container_format.set_debug_info_enabled(Engine::get_singleton()->is_generate_spirv_debug_info_enabled());
