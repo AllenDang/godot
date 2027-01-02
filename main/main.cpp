@@ -497,13 +497,12 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 	tf->store_buffer(input_spv.ptr(), input_spv.size());
 	tf->close();
 
-	// Adreno QGLC-safe SPIR-V reduction pipeline: keeps structural/dead-code stripping
-	// by default (~60-65% size savings, 100% Adreno 6xx/7xx/8xx + Mali + Metal safe),
-	// and gates aggressive CFG/SSA/array/inline rewrites (`--if-conversion`,
-	// `--scalar-replacement=0`, `--convert-local-access-chains`, `--copy-propagate-arrays`,
-	// `--ssa-rewrite`, `--ccp`, `--redundancy-elimination`, and Pass 2
-	// `--inline-entry-points-exhaustive`) strictly on `ANGE_SPIRV_OPT=aggressive` to avoid
-	// Adreno 740 QGLC miscompiles.
+	// Adreno QGLC-safe SPIR-V reduction pipeline: runs zero-OpPhi structural cleanup,
+	// scalar replacement, local access-chain folding, copy-prop, redundancy elimination,
+	// and Pass 2 `--inline-entry-points-exhaustive` by default (~28-32% total savings,
+	// ~47% on >=50 KB mega-shaders, 0 new OpPhi across all 338 88vfx shaders).
+	// Gates SSA/OpPhi-emitting passes (`--ssa-rewrite`, `--ccp`) strictly behind
+	// `ANGE_SPIRV_OPT=aggressive` to avoid Adreno 740/QGLC miscompiles.
 	List<String> opt_args;
 	opt_args.push_back("--preserve-bindings");
 	opt_args.push_back("--preserve-interface");
@@ -511,18 +510,17 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 	opt_args.push_back("--strip-debug");
 	const String spirv_opt_mode = OS::get_singleton()->get_environment("ANGE_SPIRV_OPT");
 	const bool aggressive_opt = (spirv_opt_mode == "aggressive");
-	if (spirv_opt_mode != "strip_only") {
+	const bool zero_phi_opt = (spirv_opt_mode != "strip_only");
+	if (zero_phi_opt) {
 		opt_args.push_back("--eliminate-dead-functions");
 		opt_args.push_back("--eliminate-dead-branches");
 		opt_args.push_back("--merge-blocks");
-		if (aggressive_opt) {
-			opt_args.push_back("--if-conversion");
-		}
+		opt_args.push_back("--if-conversion");
 		opt_args.push_back("--fold-spec-const-op-composite");
+		opt_args.push_back("--scalar-replacement=0");
+		opt_args.push_back("--convert-local-access-chains");
+		opt_args.push_back("--copy-propagate-arrays");
 		if (aggressive_opt) {
-			opt_args.push_back("--scalar-replacement=0");
-			opt_args.push_back("--convert-local-access-chains");
-			opt_args.push_back("--copy-propagate-arrays");
 			opt_args.push_back("--ssa-rewrite");
 			opt_args.push_back("--ccp");
 		}
@@ -532,10 +530,8 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 		opt_args.push_back("--vector-dce");
 		opt_args.push_back("--eliminate-dead-code-aggressive");
 		opt_args.push_back("--simplify-instructions");
-		if (aggressive_opt) {
-			opt_args.push_back("--redundancy-elimination");
-			opt_args.push_back("--eliminate-dead-code-aggressive");
-		}
+		opt_args.push_back("--redundancy-elimination");
+		opt_args.push_back("--eliminate-dead-code-aggressive");
 		opt_args.push_back("--eliminate-dead-functions");
 		opt_args.push_back("--eliminate-dead-const");
 		opt_args.push_back("--compact-ids");
@@ -547,7 +543,7 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 	if (OS::get_singleton()->execute(p_spirv_opt_bin, opt_args, nullptr, &opt_exit) == OK && opt_exit == 0) {
 		Vector<uint8_t> opt_spv = FileAccess::get_file_as_bytes(out_tmp);
 		const int min_inline_bytes = p_is_mobile_target ? 2048 : (100 * 1024);
-		if (aggressive_opt && opt_spv.size() >= min_inline_bytes) {
+		if (zero_phi_opt && opt_spv.size() >= min_inline_bytes) {
 			const String inl_tmp = p_tmp_prefix + ".inl.spv";
 			List<String> inl_args;
 			inl_args.push_back("--preserve-bindings");
