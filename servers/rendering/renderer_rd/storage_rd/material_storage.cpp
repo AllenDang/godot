@@ -1615,16 +1615,80 @@ Error MaterialStorage::material_native_hold_release(NativeMaterialHold &r_hold) 
 	return OK;
 }
 
+bool MaterialStorage::MaterialData::_try_patch_single_local_uniform(
+		const StringName &p_param,
+		const HashMap<StringName, Variant> &p_parameters,
+		const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms,
+		const uint32_t *p_uniform_offsets,
+		uint32_t p_ubo_size,
+		bool p_use_linear_color,
+		uint32_t &r_offset,
+		uint32_t &r_size) {
+	if (p_param.is_empty() || !p_uniform_offsets || p_ubo_size == 0 || (uint32_t)ubo_data[p_use_linear_color].size() != p_ubo_size) {
+		return false;
+	}
+	const ShaderLanguage::ShaderNode::Uniform *u = p_uniforms.getptr(p_param);
+	if (!u || u->is_texture() || u->scope != ShaderLanguage::ShaderNode::Uniform::SCOPE_LOCAL || u->array_size > 0 || u->order < 0) {
+		return false;
+	}
+	if (u->hint == ShaderLanguage::ShaderNode::Uniform::HINT_SCREEN_TEXTURE ||
+			u->hint == ShaderLanguage::ShaderNode::Uniform::HINT_DEPTH_TEXTURE ||
+			u->hint == ShaderLanguage::ShaderNode::Uniform::HINT_NORMAL_ROUGHNESS_TEXTURE) {
+		return false;
+	}
+	switch (u->type) {
+		case ShaderLanguage::TYPE_BOOL:
+		case ShaderLanguage::TYPE_INT:
+		case ShaderLanguage::TYPE_UINT:
+		case ShaderLanguage::TYPE_FLOAT:
+		case ShaderLanguage::TYPE_VEC2:
+		case ShaderLanguage::TYPE_VEC3:
+		case ShaderLanguage::TYPE_VEC4:
+			break;
+		default:
+			return false;
+	}
+	const Variant *val = p_parameters.getptr(p_param);
+	if (!val || val->get_type() == Variant::NIL) {
+		return false;
+	}
+	const uint32_t offset = p_uniform_offsets[u->order];
+	const uint32_t size = ShaderLanguage::get_datatype_size(u->type);
+	if (size == 0 || offset + size > p_ubo_size) {
+		return false;
+	}
+	uint8_t *dst = ubo_data[p_use_linear_color].ptrw() + offset;
+	const bool linear = (u->hint == ShaderLanguage::ShaderNode::Uniform::HINT_COLOR_CONVERSION_DISABLED) ? false : p_use_linear_color;
+	_fill_std140_variant_ubo_value(u->type, 0, *val, dst, linear);
+	r_offset = offset;
+	r_size = size;
+	return true;
+}
+
 bool MaterialStorage::MaterialData::update_retained_env_uniform_buffer(const HashMap<StringName, Variant> &p_parameters, const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, uint32_t p_ubo_size, bool p_use_linear_color) {
 	if (p_ubo_size == 0 || (uint32_t)ubo_data[p_use_linear_color].size() != p_ubo_size || uniform_buffer[p_use_linear_color].is_null()) {
 		return false;
 	}
-	update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, ubo_data[p_use_linear_color].ptrw(), p_ubo_size, p_use_linear_color);
-	if (RD::get_singleton()->buffer_update_retained_material_ubo(uniform_buffer[p_use_linear_color], 0, p_ubo_size, ubo_data[p_use_linear_color].ptrw()) != OK) {
+	uint32_t patch_offset = 0;
+	uint32_t patch_size = p_ubo_size;
+	const bool single_patched =
+			(uniform_patch_mode == UniformPatchMode::PATCH_SINGLE_LOCAL && !single_dirty_param.is_empty()) &&
+			_try_patch_single_local_uniform(single_dirty_param, p_parameters, p_uniforms, p_uniform_offsets, p_ubo_size, p_use_linear_color, patch_offset, patch_size);
+	if (!single_patched) {
+		update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, ubo_data[p_use_linear_color].ptrw(), p_ubo_size, p_use_linear_color);
+		patch_offset = 0;
+		patch_size = p_ubo_size;
+	}
+	if (RD::get_singleton()->buffer_update_retained_material_ubo(uniform_buffer[p_use_linear_color], patch_offset, patch_size, ubo_data[p_use_linear_color].ptr() + patch_offset) != OK) {
 		return false;
 	}
-	if (native_uniform_sets[p_use_linear_color].supported && native_uniform_sets[p_use_linear_color].uniform_buffer == uniform_buffer[p_use_linear_color]) {
-		native_uniform_sets[p_use_linear_color].uniform_bytes = ubo_data[p_use_linear_color];
+	auto &state = native_uniform_sets[p_use_linear_color];
+	if (state.supported && state.uniform_buffer == uniform_buffer[p_use_linear_color]) {
+		if (single_patched && (uint32_t)state.uniform_bytes.size() == p_ubo_size) {
+			memcpy(state.uniform_bytes.ptrw() + patch_offset, ubo_data[p_use_linear_color].ptr() + patch_offset, patch_size);
+		} else {
+			state.uniform_bytes = ubo_data[p_use_linear_color];
+		}
 	}
 	return true;
 }
@@ -1633,6 +1697,8 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 	ERR_FAIL_COND_V_MSG(native_immutable_busy(), false, "Material native inputs are immutable while retained.");
 	if ((uint32_t)ubo_data[p_use_linear_color].size() != p_ubo_size || (p_ubo_size && uniform_buffer[p_use_linear_color].is_null()) || (preparing_native_qualification && p_uniform_dirty && p_ubo_size)) {
 		p_uniform_dirty = true;
+		uniform_patch_mode = UniformPatchMode::PATCH_FULL;
+		single_dirty_param = StringName();
 		native_uniform_sets[p_use_linear_color] = {};
 		if (uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(uniform_set)) {
 			RD::get_singleton()->uniform_set_set_invalidation_callback(uniform_set, nullptr, nullptr);
@@ -1667,18 +1733,47 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 		}
 	}
 
-	//check whether buffer changed
-	if (p_uniform_dirty && ubo_data[p_use_linear_color].size()) {
-		update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, ubo_data[p_use_linear_color].ptrw(), ubo_data[p_use_linear_color].size(), p_use_linear_color);
-		if (RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], 0, ubo_data[p_use_linear_color].size(), ubo_data[p_use_linear_color].ptrw()) != OK) {
-			update_retry_pending = true;
-			return false;
-		}
-	}
-
 	uint32_t tex_uniform_count = 0U;
 	for (int i = 0; i < p_texture_uniforms.size(); i++) {
 		tex_uniform_count += uint32_t(p_texture_uniforms[i].array_size > 0 ? p_texture_uniforms[i].array_size : 1);
+	}
+
+	//check whether buffer changed
+	if (p_uniform_dirty && ubo_data[p_use_linear_color].size()) {
+		const bool can_fast_patch =
+				!p_textures_dirty &&
+				!preparing_native_qualification &&
+				uniform_patch_mode == UniformPatchMode::PATCH_SINGLE_LOCAL &&
+				uniform_set.is_valid() &&
+				RD::get_singleton()->uniform_set_is_valid(uniform_set) &&
+				(uint32_t)texture_cache.size() == tex_uniform_count;
+		uint32_t patch_offset = 0;
+		uint32_t patch_size = 0;
+		if (can_fast_patch && _try_patch_single_local_uniform(single_dirty_param, p_parameters, p_uniforms, p_uniform_offsets, p_ubo_size, p_use_linear_color, patch_offset, patch_size)) {
+			if (RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], patch_offset, patch_size, ubo_data[p_use_linear_color].ptr() + patch_offset) != OK) {
+				update_retry_pending = true;
+				uniform_patch_mode = UniformPatchMode::PATCH_FULL;
+				single_dirty_param = StringName();
+				return false;
+			}
+			auto &state = native_uniform_sets[p_use_linear_color];
+			if (state.uniform_set == uniform_set && state.shader == p_shader && state.uniform_set_index == p_shader_uniform_set && state.uniform_buffer == uniform_buffer[p_use_linear_color] && state.uniform_bytes.size() == ubo_data[p_use_linear_color].size()) {
+				memcpy(state.uniform_bytes.ptrw() + patch_offset, ubo_data[p_use_linear_color].ptr() + patch_offset, patch_size);
+				if (state.owner_generation != generation) {
+					state.owner_generation = generation;
+					RD::get_singleton()->_production_output_set_material_origin(uniform_set, self, state.owner_generation);
+				}
+				return false;
+			}
+			// Uniform-set cache missing/mismatched: fall through to capture_native().
+			p_uniform_dirty = false;
+		} else {
+			update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, ubo_data[p_use_linear_color].ptrw(), ubo_data[p_use_linear_color].size(), p_use_linear_color);
+			if (RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], 0, ubo_data[p_use_linear_color].size(), ubo_data[p_use_linear_color].ptrw()) != OK) {
+				update_retry_pending = true;
+				return false;
+			}
+		}
 	}
 
 	if ((uint32_t)texture_cache.size() != tex_uniform_count || p_textures_dirty) {
@@ -2696,6 +2791,10 @@ void MaterialStorage::_update_global_shader_uniforms() {
 			Material *material = material_storage->get_material(E);
 			ERR_CONTINUE(!material); //wtf
 
+			if (material->data) {
+				material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_FULL;
+				material->data->single_dirty_param = StringName();
+			}
 			material_storage->_material_queue_update(material, true, false);
 		}
 
@@ -2862,6 +2961,8 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 		}
 		if (material->data) {
 			material->data->generation = material->generation;
+			material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_FULL;
+			material->data->single_dirty_param = StringName();
 		}
 
 		material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
@@ -2929,6 +3030,8 @@ void MaterialStorage::shader_set_default_texture_parameter(RID p_shader, const S
 			}
 			if (material->data) {
 				material->data->generation = material->generation;
+				material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_FULL;
+				material->data->single_dirty_param = StringName();
 			}
 
 			_material_queue_update(material, false, true);
@@ -3014,6 +3117,24 @@ void MaterialStorage::_material_queue_update(Material *material, bool p_uniform,
 	material_update_list.add(&material->update_element);
 }
 
+void MaterialStorage::_material_queue_single_local_param_update(Material *material, const StringName &p_param) {
+	MutexLock lock(material_update_list_mutex);
+	if (material->data) {
+		if (!material->uniform_dirty && !material->texture_dirty) {
+			material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_SINGLE_LOCAL;
+			material->data->single_dirty_param = p_param;
+		} else if (material->data->uniform_patch_mode != MaterialData::UniformPatchMode::PATCH_SINGLE_LOCAL || material->data->single_dirty_param != p_param) {
+			material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_FULL;
+			material->data->single_dirty_param = StringName();
+		}
+	}
+	material->uniform_dirty = true;
+	if (material->update_element.in_list()) {
+		return;
+	}
+	material_update_list.add(&material->update_element);
+}
+
 void MaterialStorage::_update_queued_materials() {
 	SelfList<Material>::List copy;
 	{
@@ -3043,6 +3164,15 @@ void MaterialStorage::_update_queued_materials() {
 			uniforms_changed = material->data->update_parameters(material->params, material->uniform_dirty, material->texture_dirty);
 		}
 		const bool retry = material->data && material->data->update_retry_pending;
+		if (material->data) {
+			if (retry) {
+				material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_FULL;
+				material->data->single_dirty_param = StringName();
+			} else {
+				material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_NONE;
+				material->data->single_dirty_param = StringName();
+			}
+		}
 		material->texture_dirty = retry;
 		material->uniform_dirty = retry;
 		if (retry) {
@@ -3183,6 +3313,8 @@ void MaterialStorage::_material_set_shader(RID p_material, RID p_shader, bool p_
 	material->data->postfx_translucency_stage = material->postfx_translucency_stage;
 	material->data->postfx_reactive = material->postfx_reactive;
 	material->data->postfx_motion_vectors = material->postfx_motion_vectors;
+	material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_FULL;
+	material->data->single_dirty_param = StringName();
 	//updating happens later
 	material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
 	_material_queue_update(material, true, true);
@@ -3225,7 +3357,14 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 				material->shader->data->uniforms.has(p_param) &&
 				!material->shader->data->is_parameter_texture(p_param)) {
 			material->params[p_param] = p_value;
-			if (material->data->update_retained_env_ubo(material->params)) {
+			const MaterialData::UniformPatchMode prev_mode = material->data->uniform_patch_mode;
+			const StringName prev_param = material->data->single_dirty_param;
+			material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_SINGLE_LOCAL;
+			material->data->single_dirty_param = p_param;
+			const bool updated = material->data->update_retained_env_ubo(material->params);
+			material->data->uniform_patch_mode = prev_mode;
+			material->data->single_dirty_param = prev_param;
+			if (updated) {
 				return;
 			}
 		}
@@ -3257,8 +3396,20 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 
 	if (material->shader && material->shader->data) { //shader is valid
 		bool is_texture = material->shader->data->is_parameter_texture(p_param);
-		_material_queue_update(material, !is_texture, is_texture);
+		if (!is_texture && p_value.get_type() != Variant::NIL) {
+			_material_queue_single_local_param_update(material, p_param);
+		} else {
+			if (material->data) {
+				material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_FULL;
+				material->data->single_dirty_param = StringName();
+			}
+			_material_queue_update(material, !is_texture, is_texture);
+		}
 	} else {
+		if (material->data) {
+			material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_FULL;
+			material->data->single_dirty_param = StringName();
+		}
 		_material_queue_update(material, true, true);
 	}
 	if (material->data) {
@@ -4214,6 +4365,15 @@ Error MaterialStorage::material_prepare_native_qualification(RID p_material) {
 			uniforms_changed = material->data->update_parameters(material->params, uniform_dirty, texture_dirty);
 		}
 		const bool retry = material->data && material->data->update_retry_pending;
+		if (material->data) {
+			if (retry) {
+				material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_FULL;
+				material->data->single_dirty_param = StringName();
+			} else {
+				material->data->uniform_patch_mode = MaterialData::UniformPatchMode::PATCH_NONE;
+				material->data->single_dirty_param = StringName();
+			}
+		}
 		if (retry) {
 			_material_queue_update(material, true, true);
 			return ERR_BUSY;
