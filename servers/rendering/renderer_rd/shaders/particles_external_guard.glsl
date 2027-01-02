@@ -73,10 +73,17 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #endif
 
 #ifdef MODE_VALIDATE
+#if !defined(INSTANCE64_COMPACT) && !defined(MOTION_DISABLED)
 layout(set = 0, binding = 0, std430) coherent restrict buffer CurrentRecords {
 	uint words[];
 }
 current_records;
+#else
+layout(set = 0, binding = 0, std430) restrict buffer CurrentRecords {
+	uint words[];
+}
+current_records;
+#endif
 #ifndef MOTION_DISABLED
 layout(set = 0, binding = 1, std430) restrict readonly buffer PreviousRecords {
 	uint words[];
@@ -349,11 +356,15 @@ uint validate_record(uint ordinal, bool previous, out uint first_failure) {
 	}
 	if (multi_mesh && !previous && ordinal > 0u) {
 		uint prev_word46 = 0u;
+#ifndef MOTION_DISABLED
 		if ((proof.options.w & 1u) != 0u) {
 			prev_word46 = atomicOr(current_records.words[(ordinal - 1u) * RECORD_WORDS + 46u], 0u);
 		} else {
 			prev_word46 = current_records.words[(ordinal - 1u) * RECORD_WORDS + 46u];
 		}
+#else
+		prev_word46 = current_records.words[(ordinal - 1u) * RECORD_WORDS + 46u];
+#endif
 		uint prev_ordinal_mesh = (prev_word46 >> MESH_INDEX_SHIFT) & MESH_INDEX_MASK;
 		if (prev_ordinal_mesh > mesh_index) {
 			record_fault |= META_FAULT;

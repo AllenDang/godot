@@ -1607,10 +1607,10 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 
 	{
 		RD::ComputeListID cl = p_rd->compute_list_begin();
-		// Bind and dispatch clear (0-byte push constant) BEFORE harvest (16-byte push constant)
-		// so compute_list_add_barrier(cl) replays a 16-byte push-constant pipeline and never
-		// triggers DEBUG_ENABLED mismatch on a 0-byte pipeline. Clear writes decals_out and
-		// cluster_elements while harvest writes candidate staging, so they are disjoint.
+		// Bind and dispatch clear (0-byte push constant) BEFORE harvest (16-byte push constant),
+		// separated from top-K emit by an intra-pass compute memory barrier so Metal/Vulkan keep
+		// a single compute encoder/RDG pass. Clear writes decals_out and cluster_elements while
+		// harvest writes candidate staging, so they are disjoint.
 		p_rd->compute_list_bind_compute_pipeline(cl, decal_clear_pipeline);
 		p_rd->compute_list_bind_uniform_set(cl, clear_uset, 0);
 		p_rd->compute_list_dispatch(cl, 1u, 1u, 1u);
@@ -1628,7 +1628,7 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 			p_rd->compute_list_set_push_constant(cl, push, sizeof(push));
 			p_rd->compute_list_dispatch(cl, 1u, 1u, 1u);
 		}
-		p_rd->compute_list_add_barrier(cl);
+		p_rd->compute_list_add_intra_pass_barrier(cl, true);
 		last_dispatch_barrier_count = 1u;
 		const uint32_t max_candidates = MIN(total_valid_cap, MAX_STAGED_DECAL_CANDIDATES);
 		const uint32_t emit_groups = MAX(1u, (max_candidates + 255u) / 256u);

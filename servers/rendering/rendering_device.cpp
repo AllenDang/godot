@@ -1324,6 +1324,9 @@ void RenderingDevice::_trim_idle_staging_buffers(bool p_force) {
 #if defined(IOS_ENABLED)
 	const uint64_t staging_idle_frames = p_force ? uint64_t(0) : (_is_tight_4gb_ios() ? uint64_t(2) : STAGING_IDLE_FRAMES);
 	constexpr uint64_t STAGING_FLOOR_BYTES = 2u * 1024u * 1024u;
+#elif defined(ANDROID_ENABLED)
+	const uint64_t staging_idle_frames = p_force ? uint64_t(0) : STAGING_IDLE_FRAMES;
+	constexpr uint64_t STAGING_FLOOR_BYTES = 4u * 1024u * 1024u;
 #else
 	const uint64_t staging_idle_frames = p_force ? uint64_t(0) : STAGING_IDLE_FRAMES;
 	constexpr uint64_t STAGING_FLOOR_BYTES = 8u * 1024u * 1024u;
@@ -20022,10 +20025,9 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 
 	// Convert staging buffer size from MB.
 	uint32_t staging_max_size_mb = GLOBAL_GET("rendering/rendering_device/staging_buffer/max_size_mb");
-#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
-	staging_max_size_mb = MIN(staging_max_size_mb, 64u);
-#endif
-#ifdef IOS_ENABLED
+#if defined(ANDROID_ENABLED)
+	staging_max_size_mb = MIN(staging_max_size_mb, 32u);
+#elif defined(IOS_ENABLED)
 	staging_max_size_mb = MIN(staging_max_size_mb, _is_tight_4gb_ios() ? 16u : 32u);
 #endif
 	upload_staging_buffers.max_size = MAX(1u, staging_max_size_mb);
