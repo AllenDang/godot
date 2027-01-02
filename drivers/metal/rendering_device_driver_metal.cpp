@@ -4127,7 +4127,22 @@ struct MetalArchiveReleaseJob {
 	uint64_t compute_idle_epoch = 0;
 	bool serialize = false;
 	bool release_archive = false;
+	bool cancelled = false;
 };
+
+// Called under archive_task_mutex, just like the inline worker path with no threads.
+// Closing the last screen can start a segment after exit_languages_threads(). The
+// thread that would finish the pool must not block posting archive maintenance.
+// On rejection run only the normal cleanup, including dirty and pending accounting.
+static void submit_archive_job(WorkerThreadPool *p_pool, LocalVector<WorkerThreadPool::TaskID> &r_pending, void (*p_func)(void *), MetalArchiveReleaseJob *p_job, const String &p_name) {
+	const WorkerThreadPool::TaskID id = p_pool->try_add_native_task(p_func, p_job, false, p_name);
+	if (id == WorkerThreadPool::INVALID_TASK_ID) {
+		p_job->cancelled = true;
+		p_func(p_job);
+	} else {
+		r_pending.push_back(id);
+	}
+}
 
 #ifdef __APPLE__
 // V53-R21: Keep Metal compiler temporaries draining through the local
@@ -5531,7 +5546,7 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 void RenderingDeviceDriverMetal::_flush_compute_archive_task_func(void *p_userdata) {
 	MetalArchiveReleaseJob *job = static_cast<MetalArchiveReleaseJob *>(p_userdata);
 	RenderingDeviceDriverMetal *driver = job->driver;
-	const bool did_serialize = job->serialize && !driver->archive_tearing_down.load(std::memory_order_acquire);
+	const bool did_serialize = job->serialize && !job->cancelled && !driver->archive_tearing_down.load(std::memory_order_acquire);
 	const bool did_release = job->release_archive;
 	{
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -5602,8 +5617,7 @@ void RenderingDeviceDriverMetal::_dispatch_compute_archive_release(NS::SharedPtr
 			// Never launch overlapping compute archive disk serializations or block the render/main thread mid-run.
 			job->serialize = can_serialize && !has_active_flush;
 			job->release_archive = true;
-			pending_compute_archive_flush_tasks.push_back(
-					wtp->add_native_task(&_flush_compute_archive_task_func, job, false, "MetalComputeArchiveRelease"));
+			submit_archive_job(wtp, pending_compute_archive_flush_tasks, &_flush_compute_archive_task_func, job, "MetalComputeArchiveRelease");
 			return;
 		}
 	}
@@ -5955,8 +5969,7 @@ void RenderingDeviceDriverMetal::_maybe_flush_compute_archive() {
 		job->cache_path = cache_path;
 		job->compute_idle_epoch = idle_epoch;
 		job->serialize = true;
-		pending_compute_archive_flush_tasks.push_back(
-				wtp->add_native_task(&_flush_compute_archive_task_func, job, false, "MetalComputeArchiveFlush"));
+		submit_archive_job(wtp, pending_compute_archive_flush_tasks, &_flush_compute_archive_task_func, job, "MetalComputeArchiveFlush");
 		return;
 	}
 	_serialize_compute_archive_to_path(to_flush.get(), cache_path, idle_epoch);
@@ -5965,7 +5978,7 @@ void RenderingDeviceDriverMetal::_maybe_flush_compute_archive() {
 void RenderingDeviceDriverMetal::_release_archive_task_func(void *p_userdata) {
 	MetalArchiveReleaseJob *job = static_cast<MetalArchiveReleaseJob *>(p_userdata);
 	RenderingDeviceDriverMetal *driver = job->driver;
-	const bool did_serialize = job->serialize && !driver->archive_tearing_down.load(std::memory_order_acquire);
+	const bool did_serialize = job->serialize && !job->cancelled && !driver->archive_tearing_down.load(std::memory_order_acquire);
 	const bool did_release = job->release_archive;
 	{
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -6049,8 +6062,7 @@ void RenderingDeviceDriverMetal::_dispatch_pipeline_archive_release(NS::SharedPt
 			if (job->serialize) {
 				archive_pending_flushes.fetch_add(1u, std::memory_order_acq_rel);
 			}
-			pending_archive_release_tasks.push_back(
-					wtp->add_native_task(&_release_archive_task_func, job, false, "MetalArchiveRelease"));
+			submit_archive_job(wtp, pending_archive_release_tasks, &_release_archive_task_func, job, "MetalArchiveRelease");
 			return;
 		}
 	}

@@ -96,6 +96,21 @@ static void static_queued_low_priority(void *p_arg) {
 	data->completed.increment();
 }
 
+TEST_CASE("[WorkerThreadPool] Optional native tasks leave ownership with the caller after language exit") {
+	WorkerThreadPool pool(false);
+	pool.init(2);
+	LowPriorityExitData data;
+	const WorkerThreadPool::TaskID task = pool.try_add_native_task(static_queued_low_priority, &data);
+	REQUIRE(task != WorkerThreadPool::INVALID_TASK_ID);
+	pool.exit_languages_threads();
+	CHECK(pool.wait_for_task_completion(task) == OK);
+	CHECK(data.completed.get() == 1);
+
+	CHECK(pool.try_add_native_task(static_queued_low_priority, &data) == WorkerThreadPool::INVALID_TASK_ID);
+	CHECK(pool.try_add_native_task(static_queued_low_priority, &data, true) == WorkerThreadPool::INVALID_TASK_ID);
+	CHECK(data.completed.get() == 1);
+}
+
 TEST_CASE("[WorkerThreadPool] exit_languages_threads wakes idle threads after low-priority queue drains") {
 	WorkerThreadPool pool(false);
 	pool.init(4, 0.25f);
