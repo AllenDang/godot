@@ -454,7 +454,7 @@ material_feedback;
 
 /* Set 2 Skeleton & Instancing (can change per item) */
 
-layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {
+layout(set = 2, binding = 0, std430) readonly buffer Transforms {
 	vec4 data[];
 }
 transforms;

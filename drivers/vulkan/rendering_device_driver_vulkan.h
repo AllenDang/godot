@@ -256,6 +256,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	Error _initialize_allocator();
 	Error _initialize_pipeline_cache();
 	void _probe_bda_transfer_capability();
+	bool _is_bda_transfer_enabled() const;
 	bool _ensure_bda_transfer_pipelines_initialized();
 	void _initialize_bda_transfer_pipelines_locked();
 	void _destroy_bda_transfer_pipelines_locked();
@@ -609,6 +610,11 @@ private:
 		VkPipeline bound_compute_pipeline = VK_NULL_HANDLE;
 		VkPipelineLayout bound_compute_layout = VK_NULL_HANDLE;
 		uint64_t bound_compute_pc_hash = 0;
+		VkPipelineLayout bound_compute_pc_layout = VK_NULL_HANDLE;
+		uint32_t bound_compute_pc_offset = 0u;
+		uint32_t bound_compute_pc_size = 0u;
+		uint8_t bound_compute_pc_bytes[128] = {};
+		bool bound_compute_pc_valid = false;
 		uint32_t bound_compute_dsl_count = 0;
 		VkDescriptorSetLayout bound_compute_dsl[MAX_TRACKED_COMPUTE_SETS] = {};
 		VkDescriptorSet bound_compute_sets[MAX_TRACKED_COMPUTE_SETS] = {};
@@ -618,6 +624,10 @@ private:
 			bound_compute_pipeline = VK_NULL_HANDLE;
 			bound_compute_layout = VK_NULL_HANDLE;
 			bound_compute_pc_hash = 0;
+			bound_compute_pc_layout = VK_NULL_HANDLE;
+			bound_compute_pc_offset = 0u;
+			bound_compute_pc_size = 0u;
+			bound_compute_pc_valid = false;
 			bound_compute_dsl_count = 0;
 			for (uint32_t i = 0; i < MAX_TRACKED_COMPUTE_SETS; ++i) {
 				bound_compute_dsl[i] = VK_NULL_HANDLE;
@@ -944,7 +954,7 @@ public:
 			VectorView<WaveStatusGatherBatchItem> p_items,
 			VectorView<WaveStatusGatherDesc> p_all_gathers) override final;
 	virtual void poll_wave_completions() override final;
-	virtual bool supports_compute_batch_transfers() const override final { return bda_transfer_capable; }
+	virtual bool supports_compute_batch_transfers() const override final { return _is_bda_transfer_enabled(); }
 	virtual bool supports_particles_external_guard_fused_batch() const override final;
 	virtual void command_particles_external_guard_fused_batch(CommandBufferID p_cmd_buffer, VectorView<ParticlesExternalGuardFusedDesc> p_descs, bool p_any_host_visible_dst) override final;
 

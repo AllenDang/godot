@@ -2024,12 +2024,37 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			}
 		}
 
-		// Stable sort by (wave_level, pipeline_rid) so independent sibling dispatches share 1 pipeline bind.
-		std::stable_sort(bank_disps.ptr(), bank_disps.ptr() + bank_disps.size(), [](const PendingDisp &a, const PendingDisp &c) {
+		// Stable sort by (wave_level, pipeline_rid, push_bytes, push_blob) so independent
+		// sibling dispatches share 1 pipeline bind and keep identical push constants contiguous.
+		std::stable_sort(bank_disps.ptr(), bank_disps.ptr() + bank_disps.size(), [&](const PendingDisp &a, const PendingDisp &c) {
 			if (a.level != c.level) {
 				return a.level < c.level;
 			}
-			return a.pipeline_rid < c.pipeline_rid;
+			if (a.pipeline_rid != c.pipeline_rid) {
+				return a.pipeline_rid < c.pipeline_rid;
+			}
+			const AngeProductionWaveDispatchItemV1 &da = p_input->dispatches[a.orig_index];
+			const AngeProductionWaveDispatchItemV1 &dc = p_input->dispatches[c.orig_index];
+			if (da.push_bytes != dc.push_bytes) {
+				return da.push_bytes < dc.push_bytes;
+			}
+			const bool a_has_blob = (da.push_bytes > 0u && p_input->default_push_blob != nullptr &&
+					da.push_blob_offset != UINT32_MAX);
+			const bool c_has_blob = (dc.push_bytes > 0u && p_input->default_push_blob != nullptr &&
+					dc.push_blob_offset != UINT32_MAX);
+			if (a_has_blob != c_has_blob) {
+				return a_has_blob < c_has_blob;
+			}
+			if (a_has_blob) {
+				const int cmp = memcmp(
+						p_input->default_push_blob + da.push_blob_offset,
+						p_input->default_push_blob + dc.push_blob_offset,
+						da.push_bytes);
+				if (cmp != 0) {
+					return cmp < 0;
+				}
+			}
+			return false;
 		});
 
 		bank.compute_list.instructions.reserve(bank_disps.size() * 192u);
@@ -3493,8 +3518,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 				(OS::get_singleton() != nullptr && OS::get_singleton()->get_environment("ANGE_VFX_DISABLE_METAL_BATCH_STATUS_GATHER") == "1");
 		const bool allow_batch_status_gather = !disable_batch_status_gather &&
 				tls_pending_waves.size() > 1u &&
-				rd->driver != nullptr &&
-				rd->driver->supports_compute_batch_transfers();
+				rd->driver != nullptr;
 
 		thread_local LocalVector<RDD::WaveStatusGatherBatchItem> tls_deferred_gather_items;
 		thread_local LocalVector<RDD::WaveStatusGatherDesc> tls_deferred_gather_descs;

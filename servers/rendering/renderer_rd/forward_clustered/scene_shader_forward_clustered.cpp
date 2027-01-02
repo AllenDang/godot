@@ -615,13 +615,11 @@ SceneShaderForwardClustered::ShaderData::NativePipelineValueState SceneShaderFor
 		sc.bool_value = p_pipeline_key.primitive_type == RSE::PRIMITIVE_TRIANGLES || p_pipeline_key.primitive_type == RSE::PRIMITIVE_TRIANGLE_STRIP;
 		sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
 		specialization_constants.push_back(sc);
-		if (p_pipeline_key.instance64) {
-			sc = {};
-			sc.constant_id = 6;
-			sc.bool_value = true;
-			sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
-			specialization_constants.push_back(sc);
-		}
+		sc = {};
+		sc.constant_id = 6;
+		sc.bool_value = p_pipeline_key.instance64;
+		sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
+		specialization_constants.push_back(sc);
 	}
 
 	NativePipelineValueState state;

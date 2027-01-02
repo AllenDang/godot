@@ -711,7 +711,7 @@ layout(set = 1, binding = 38) uniform texture2D gi_screen_linear_depth;
 
 #ifndef ANGE_TILE_LIGHTING_PASS
 /* Set 2: Skeleton & Instancing */
-layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {
+layout(set = 2, binding = 0, std430) readonly buffer Transforms {
 	vec4 data[];
 }
 transforms;

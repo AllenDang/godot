@@ -31,6 +31,7 @@
 #include "core/extension/gdextension_library_exit_guard.h"
 #include "core/extension/gdextension_scene_late_depth.h"
 #include "core/math/affine_f32.h"
+#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/deferred_shader_warmup.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
@@ -2226,12 +2227,17 @@ Error ParticlesStorage::particles_external_prepare_pipeline(const ExternalSurfac
 		row.prep_fail_site = "missing_pipeline_root";
 	}
 	if (row.backend_error == OK) {
+		Error transforms_err = ERR_BUSY;
 		for (int attempt = 0; attempt < 32; ++attempt) {
-			row.backend_error = _external_transforms_prepare_owned_prefix(row);
-			if (row.backend_error != ERR_BUSY) {
+			transforms_err = _external_transforms_prepare_owned_prefix(row);
+			if (transforms_err != ERR_BUSY) {
 				break;
 			}
+			if (attempt >= 4 && OS::get_singleton() != nullptr) {
+				OS::get_singleton()->delay_usec(100);
+			}
 		}
+		row.backend_error = transforms_err;
 		if (row.backend_error != OK) {
 			row.prep_fail_site = "transforms_set";
 		}
