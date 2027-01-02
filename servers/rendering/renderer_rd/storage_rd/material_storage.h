@@ -312,6 +312,22 @@ public:
 		bool update_retry_pending = false;
 		bool update_uniform_set_changed = false;
 		bool preparing_native_qualification = false;
+		enum class UniformPatchMode : uint8_t {
+			PATCH_NONE = 0,
+			PATCH_SINGLE_LOCAL,
+			PATCH_FULL,
+		};
+		UniformPatchMode uniform_patch_mode = UniformPatchMode::PATCH_NONE;
+		StringName single_dirty_param;
+		bool _try_patch_single_local_uniform(
+				const StringName &p_param,
+				const HashMap<StringName, Variant> &p_parameters,
+				const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms,
+				const uint32_t *p_uniform_offsets,
+				uint32_t p_ubo_size,
+				bool p_use_linear_color,
+				uint32_t &r_offset,
+				uint32_t &r_size);
 		RID self;
 		List<RID>::Element *global_buffer_E = nullptr;
 		List<RID>::Element *global_texture_E = nullptr;
@@ -720,6 +736,7 @@ public:
 	virtual bool material_exists(RID p_material) override { return material_owner.owns(p_material); }
 
 	void _material_queue_update(Material *material, bool p_uniform, bool p_texture);
+	void _material_queue_single_local_param_update(Material *material, const StringName &p_param);
 	void _update_queued_materials();
 
 	virtual RID material_allocate() override;

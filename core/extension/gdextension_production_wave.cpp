@@ -1088,18 +1088,111 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		}
 	}
 
-	// Stage 3: Resolve or create & pin UniformSets.
+	// Stage 3: Resolve or batch-create & pin UniformSets (single Registry unlock/relock/revalidate).
+	struct PendingWaveSetCreate {
+		PersistentSetEntry *entry = nullptr;
+		uint64_t shader_rid = 0ull;
+		uint32_t shader_set = 0u;
+		LocalVector<RenderingDevice::Uniform> create_uniforms;
+		LocalVector<RenderingDevice::ProductionOutputUniformSource> create_sources;
+		LocalVector<QualificationPhysicalReturn *> create_deps;
+		bool has_subrange_source = false;
+		RID rid;
+	};
+	struct ResolvedWaveSetBind {
+		uint32_t resource_slot = 0u;
+		uint32_t unit_slot = 0u;
+		uint32_t shader_set = 0u;
+		PersistentSetEntry *entry = nullptr;
+		bool has_special = false;
+		bool pinned_in_3a = false;
+		uint64_t compiled_sd_depth_rid = 0ull;
+		uint64_t compiled_sd_normal_rid = 0ull;
+	};
+	LocalVector<PendingWaveSetCreate> pending_creates;
+	LocalVector<ResolvedWaveSetBind> resolved_set_binds;
+	pending_creates.reserve(p_input->set_count);
+	resolved_set_binds.reserve(p_input->set_count);
+
+	auto release_pending_creates_unlinked = [&](bool p_att_valid) {
+		for (uint32_t pk = 0; pk < pending_creates.size(); ++pk) {
+			PendingWaveSetCreate &pc = pending_creates[pk];
+			if (!pc.entry) {
+				continue;
+			}
+			if (pc.rid.is_null()) {
+				rd->_qualification_release_free_event(&pc.entry->physical);
+				memdelete(pc.entry);
+				pc.entry = nullptr;
+			} else if (p_att_valid) {
+				pc.entry->rid = pc.rid;
+				pc.entry->physical.rid = pc.rid.get_id();
+				attachment->persistent_set_push_live(pc.entry);
+				production_persistent_set_index_deps_locked(*attachment, *pc.entry);
+				attachment->persistent_set_mark_evicted(pc.entry);
+				pc.entry = nullptr;
+			} else {
+				pc.entry->physical.use_closed.store(true, std::memory_order_release);
+				if (rd != nullptr && pc.entry->physical.event_capacity_reserved) {
+					rd->_qualification_release_free_event(&pc.entry->physical);
+				}
+			}
+		}
+		if (!p_att_valid && rd != nullptr) {
+			struct DetachedFree {
+				RID rid;
+				QualificationPhysicalReturn *phys = nullptr;
+				bool should_free = false;
+			};
+			LocalVector<DetachedFree> to_free;
+			for (uint32_t pk = 0; pk < pending_creates.size(); ++pk) {
+				PendingWaveSetCreate &pc = pending_creates[pk];
+				if (pc.entry && pc.rid.is_valid()) {
+					to_free.push_back({ pc.rid, &pc.entry->physical, false });
+				}
+			}
+			if (!to_free.is_empty()) {
+				unlock_mutex_for_call();
+				{
+					MutexLock rd_lock(rd->_thread_safe_);
+					for (uint32_t fi = 0; fi < to_free.size(); ++fi) {
+						if (RenderingDevice::UniformSet *us_d = rd->uniform_set_owner.get_or_null(to_free[fi].rid)) {
+							if (us_d->qualification_return == to_free[fi].phys) {
+								us_d->qualification_return = nullptr;
+								to_free[fi].should_free = true;
+							}
+						}
+					}
+				}
+				for (uint32_t fi = 0; fi < to_free.size(); ++fi) {
+					if (to_free[fi].should_free) {
+						rd->free_rid(to_free[fi].rid);
+					}
+				}
+				relock_mutex_after_call();
+			}
+			for (uint32_t pk = 0; pk < pending_creates.size(); ++pk) {
+				if (pending_creates[pk].entry) {
+					memdelete(pending_creates[pk].entry);
+					pending_creates[pk].entry = nullptr;
+				}
+			}
+		}
+	};
+
 	for (uint32_t i = 0; i < p_input->set_count; ++i) {
 		const AngeProductionSetCreateItemV1 &item = p_input->sets[i];
 		if (item.reserved || !item.binding_count || item.first_binding > p_input->set_binding_count ||
 				item.binding_count > p_input->set_binding_count - item.first_binding ||
 				item.unit_slot >= resolved_slots.size() || resolved_slots[item.unit_slot].kind != SlotKind::UNIT) {
+			release_pending_creates_unlinked(true);
 			cleanup_wave_on_error();
 			return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
 		}
 		const ResolvedSlot &unit_rs = resolved_slots[item.unit_slot];
 		const RenderingDevice::Shader *shader = unit_rs.shader;
 		if (!shader || item.shader_set >= uint32_t(shader->uniform_sets.size())) {
+			release_pending_creates_unlinked(true);
 			cleanup_wave_on_error();
 			return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
 		}
@@ -1136,6 +1229,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 
 		if (!has_special) {
 			if (uint32_t(shader->uniform_sets[item.shader_set].size()) != b_cnt) {
+				release_pending_creates_unlinked(true);
 				cleanup_wave_on_error();
 				return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
 			}
@@ -1148,6 +1242,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 						bd.resource_slot >= resolved_slots.size() ||
 						resolved_slots[bd.resource_slot].kind != SlotKind::STORAGE ||
 						(b > 0u && bindings[b - 1u].binding >= bd.binding)) {
+					release_pending_creates_unlinked(true);
 					cleanup_wave_on_error();
 					return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
 				}
@@ -1155,6 +1250,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				uint64_t norm_off = 0ull;
 				uint64_t norm_size = 0ull;
 				if (!normalize_persistent_set_range(bd.offset, bd.bytes, st_rs.byte_size, norm_off, norm_size)) {
+					release_pending_creates_unlinked(true);
 					cleanup_wave_on_error();
 					return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
 				}
@@ -1179,6 +1275,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		} else {
 			// Special Set-1: expand sentinel bindings into the exact PersistentSetKey format used by production_owned.cpp.
 			if (item.shader_set != 1u) {
+				release_pending_creates_unlinked(true);
 				cleanup_wave_on_error();
 				return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
 			}
@@ -1191,6 +1288,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			for (uint32_t b = 0; b < b_cnt; ++b) {
 				const auto &bd = bindings[b];
 				if (!production_dto_valid(bd) || bd.set != 1u) {
+					release_pending_creates_unlinked(true);
 					cleanup_wave_on_error();
 					return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
 				}
@@ -1201,6 +1299,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					}
 				} else if (bd.resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT) {
 					if (!lut_zero_rid) {
+						release_pending_creates_unlinked(true);
 						cleanup_wave_on_error();
 						return fail(31u, wave_result(ERR_UNAVAILABLE, 16u));
 					}
@@ -1210,6 +1309,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					b_cursor = MAX(b_cursor, bd.binding + 1u);
 				} else if (bd.resource_slot == RECORD_RING_STATS_RESOURCE_SLOT) {
 					if (!ring_stats_rid) {
+						release_pending_creates_unlinked(true);
 						cleanup_wave_on_error();
 						return fail(32u, wave_result(ERR_UNAVAILABLE, 16u));
 					}
@@ -1219,6 +1319,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					b_cursor = MAX(b_cursor, bd.binding + 1u);
 				} else if (bd.resource_slot == RECORD_RING_PAYLOAD_RESOURCE_SLOT) {
 					if (!ring_payload_rid) {
+						release_pending_creates_unlinked(true);
 						cleanup_wave_on_error();
 						return fail(33u, wave_result(ERR_UNAVAILABLE, 16u));
 					}
@@ -1231,6 +1332,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					uint64_t norm_off = 0ull;
 					uint64_t norm_size = 0ull;
 					if (!normalize_persistent_set_range(bd.offset, bd.bytes, st_rs.byte_size, norm_off, norm_size)) {
+						release_pending_creates_unlinked(true);
 						cleanup_wave_on_error();
 						return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
 					}
@@ -1251,6 +1353,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					}
 					b_cursor = MAX(b_cursor, bd.binding + 1u);
 				} else {
+					release_pending_creates_unlinked(true);
 					cleanup_wave_on_error();
 					return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
 				}
@@ -1274,10 +1377,15 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		}
 
 		PersistentSetEntry *entry = nullptr;
+		bool pinned_in_3a = false;
 		if (!has_scene_depth) {
 			if (PersistentSetEntry **found = attachment->persistent_set_lookup.getptr(key)) {
 				if (*found && !(*found)->evicted && !(*found)->physical.use_closed.load(std::memory_order_acquire)) {
 					entry = *found;
+					++entry->pin_count;
+					wave->pinned_set_serials.push_back(entry->serial);
+					attachment->persistent_set_lru_touch(entry);
+					pinned_in_3a = true;
 				}
 			}
 		}
@@ -1444,6 +1552,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 						sd_att_ok = (production_attachment_locked(p_input->attachment, true, rechecked_sd, rechecked_sd_rd) == OK &&
 								rechecked_sd == attachment && rechecked_sd_rd == rd && attachment->serial == saved_att_serial);
 					}
+					release_pending_creates_unlinked(sd_att_ok);
 					cleanup_wave_on_error(sd_att_ok);
 					return fail(acq_err != OK ? 37u : 38u, wave_result(acq_err != OK ? acq_err : ERR_BUSY, 16u));
 				}
@@ -1518,9 +1627,23 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				if (PersistentSetEntry **found_sd = attachment->persistent_set_lookup.getptr(key)) {
 					if (*found_sd && !(*found_sd)->evicted && !(*found_sd)->physical.use_closed.load(std::memory_order_acquire)) {
 						entry = *found_sd;
+						++entry->pin_count;
+						wave->pinned_set_serials.push_back(entry->serial);
+						attachment->persistent_set_lru_touch(entry);
+						pinned_in_3a = true;
 					}
 				}
 				can_create_on_miss = true;
+			}
+		}
+
+		// Coalesce duplicate cache misses within the same wave.
+		if (!entry) {
+			for (uint32_t pk = 0; pk < pending_creates.size(); ++pk) {
+				if (pending_creates[pk].entry && pending_creates[pk].entry->key == key) {
+					entry = pending_creates[pk].entry;
+					break;
+				}
 			}
 		}
 
@@ -1528,10 +1651,12 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			if (!can_create_on_miss || create_uniforms.is_empty() ||
 					uint32_t(shader->uniform_sets[item.shader_set].size()) != create_uniforms.size()) {
 				const uint32_t sub = !can_create_on_miss ? 34u : (create_uniforms.is_empty() ? 35u : 36u);
+				release_pending_creates_unlinked(true);
 				cleanup_wave_on_error();
 				return fail(sub, wave_result(ERR_UNAVAILABLE, 16u));
 			}
 			if (production_serials.exhausted || production_serials.next > UINT64_MAX - 2u) {
+				release_pending_creates_unlinked(true);
 				cleanup_wave_on_error();
 				return fail(3u, wave_result(ERR_OUT_OF_MEMORY, 16u));
 			}
@@ -1545,123 +1670,140 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			entry->external_rids = create_external_rids;
 			if (!rd->_qualification_reserve_free_event(&entry->physical)) {
 				memdelete(entry);
+				release_pending_creates_unlinked(true);
 				cleanup_wave_on_error();
 				return fail(3u, wave_result(ERR_BUSY, 16u));
 			}
-			const uint64_t saved_att_serial = attachment->serial;
-			unlock_mutex_for_call();
-			if (unlikely(rd->_recording_error() == ERR_BUSY &&
-						rd->_recording_fatal_error() == OK &&
-						!rd->frame_wait_native_code_valid.load(std::memory_order_acquire) &&
-						!rd->frame_wait_draining.load(std::memory_order_acquire) &&
-						!rd->draw_list.active && !rd->compute_list.active && !rd->raytracing_list.active &&
-						!rd->production_recording_request)) {
-				(void)rd->_ensure_recording_ready();
-			}
-			const VectorView<RenderingDevice::ProductionOutputUniformSource> create_sources_view(create_sources.ptr(), create_sources.size());
-			const RID rid = rd->_uniform_set_create_qualification(
-					VectorView(create_uniforms.ptr(), create_uniforms.size()),
-					RID::from_uint64(unit_rs.secondary_rid),
-					item.shader_set,
+			PendingWaveSetCreate pc;
+			pc.entry = entry;
+			pc.shader_rid = unit_rs.secondary_rid;
+			pc.shader_set = item.shader_set;
+			pc.create_uniforms = std::move(create_uniforms);
+			pc.create_sources = std::move(create_sources);
+			pc.create_deps = std::move(create_deps);
+			pc.has_subrange_source = has_subrange_source;
+			pending_creates.push_back(std::move(pc));
+		}
+
+		ResolvedWaveSetBind bind;
+		bind.resource_slot = item.resource_slot;
+		bind.unit_slot = item.unit_slot;
+		bind.shader_set = item.shader_set;
+		bind.entry = entry;
+		bind.has_special = has_special;
+		bind.pinned_in_3a = pinned_in_3a;
+		bind.compiled_sd_depth_rid = compiled_sd_depth_rid;
+		bind.compiled_sd_normal_rid = compiled_sd_normal_rid;
+		resolved_set_binds.push_back(bind);
+	}
+
+	// Pass 3B: Create all cache-missed UniformSets in ONE Registry unlock/relock batch.
+	if (!pending_creates.is_empty()) {
+		const uint64_t saved_att_serial = attachment->serial;
+		unlock_mutex_for_call();
+		if (unlikely(rd->_recording_error() == ERR_BUSY &&
+					rd->_recording_fatal_error() == OK &&
+					!rd->frame_wait_native_code_valid.load(std::memory_order_acquire) &&
+					!rd->frame_wait_draining.load(std::memory_order_acquire) &&
+					!rd->draw_list.active && !rd->compute_list.active && !rd->raytracing_list.active &&
+					!rd->production_recording_request)) {
+			(void)rd->_ensure_recording_ready();
+		}
+		bool any_null_rid = false;
+		for (uint32_t pk = 0; pk < pending_creates.size(); ++pk) {
+			PendingWaveSetCreate &pc = pending_creates[pk];
+			const VectorView<RenderingDevice::ProductionOutputUniformSource> create_sources_view(pc.create_sources.ptr(), pc.create_sources.size());
+			pc.rid = rd->_uniform_set_create_qualification(
+					VectorView(pc.create_uniforms.ptr(), pc.create_uniforms.size()),
+					RID::from_uint64(pc.shader_rid),
+					pc.shader_set,
 					false,
-					&entry->physical,
-					&create_deps,
+					&pc.entry->physical,
+					&pc.create_deps,
 					nullptr,
 					nullptr,
-					has_subrange_source ? &create_sources_view : nullptr);
-			relock_mutex_after_call();
-			// Re-verify attachment and physical epoch after temporary Registry unlock.
-			ProductionAttachment *rechecked = nullptr;
-			RenderingDevice *rechecked_rd = nullptr;
-			const bool recheck_ok = (production_attachment_locked(p_input->attachment, true, rechecked, rechecked_rd) == OK &&
-					rechecked == attachment && rechecked_rd == rd && attachment->serial == saved_att_serial);
-			if (rid.is_null()) {
-				rd->_qualification_release_free_event(&entry->physical);
-				memdelete(entry);
-				cleanup_wave_on_error(recheck_ok);
-				return fail(3u, wave_result(ERR_CANT_CREATE, 16u));
+					pc.has_subrange_source ? &create_sources_view : nullptr);
+			if (pc.rid.is_null()) {
+				any_null_rid = true;
+				break;
 			}
-			if (!recheck_ok || production_attachment_is_closing_locked(*attachment, rd) ||
-					!revalidate_wave_compile_resources_locked()) {
-				entry->rid = rid;
-				entry->physical.rid = rid.get_id();
-				if (recheck_ok) {
-					// Hand off to normal persistent-set reaper so entry->physical stays alive until GPU disposal completes.
-					attachment->persistent_set_push_live(entry);
-					production_persistent_set_index_deps_locked(*attachment, *entry);
-					attachment->persistent_set_mark_evicted(entry);
-					cleanup_wave_on_error(true);
-				} else {
-					// Attachment was already closed; detach qualification return under RD lock, free RID/entry, and clear wave without touching attachment.
-					entry->physical.use_closed.store(true, std::memory_order_release);
-					if (rd != nullptr) {
-						if (entry->physical.event_capacity_reserved) {
-							rd->_qualification_release_free_event(&entry->physical);
-						}
-						unlock_mutex_for_call();
-						bool should_free = false;
-						{
-							MutexLock rd_lock(rd->_thread_safe_);
-							if (RenderingDevice::UniformSet *us = rd->uniform_set_owner.get_or_null(rid)) {
-								if (us->qualification_return == &entry->physical) {
-									us->qualification_return = nullptr;
-								}
-								should_free = true;
-							}
-						}
-						if (should_free) {
-							rd->free_rid(rid);
-						}
-						relock_mutex_after_call();
-					}
-					memdelete(entry);
-					cleanup_wave_on_error(false);
-				}
-				return fail(3u, wave_result(ERR_BUSY, 16u));
-			}
-			entry->rid = rid;
-			entry->physical.rid = rid.get_id();
-			fill_persistent_set_meta(entry, rd->uniform_set_owner.get_or_null(rid));
+		}
+		relock_mutex_after_call();
+
+		// Pass 3C: Single attachment/epoch/resource revalidation pass.
+		ProductionAttachment *rechecked = nullptr;
+		RenderingDevice *rechecked_rd = nullptr;
+		const bool recheck_ok = (production_attachment_locked(p_input->attachment, true, rechecked, rechecked_rd) == OK &&
+				rechecked == attachment && rechecked_rd == rd && attachment->serial == saved_att_serial);
+		if (any_null_rid || !recheck_ok || production_attachment_is_closing_locked(*attachment, rd) ||
+				!revalidate_wave_compile_resources_locked()) {
+			release_pending_creates_unlinked(recheck_ok);
+			cleanup_wave_on_error(recheck_ok);
+			return fail(3u, wave_result(any_null_rid ? ERR_CANT_CREATE : ERR_BUSY, 16u));
+		}
+
+		for (uint32_t pk = 0; pk < pending_creates.size(); ++pk) {
+			PendingWaveSetCreate &pc = pending_creates[pk];
+			PersistentSetEntry *entry = pc.entry;
+			entry->rid = pc.rid;
+			entry->physical.rid = pc.rid.get_id();
+			fill_persistent_set_meta(entry, rd->uniform_set_owner.get_or_null(pc.rid));
 			entry->last_used_tick = ++attachment->persistent_set_tick;
 			attachment->persistent_set_push_live(entry);
 			production_persistent_set_index_deps_locked(*attachment, *entry);
 			if (!attachment->persistent_set_lookup.has(entry->key)) {
 				attachment->persistent_set_lookup.insert(entry->key, entry);
 				attachment->persistent_set_lru_touch(entry);
-				production_persistent_sets_evict_lru_locked(*attachment);
+				pc.entry = nullptr;
 			} else {
 				attachment->persistent_set_mark_evicted(entry);
+				pc.entry = nullptr;
+				release_pending_creates_unlinked(true);
 				cleanup_wave_on_error();
 				return fail(3u, wave_result(ERR_BUSY, 16u));
 			}
 		}
+	}
 
+	// Pass 3D: Validate, pin, and bind all resolved UniformSets into resolved_slots.
+	for (uint32_t i = 0; i < resolved_set_binds.size(); ++i) {
+		const ResolvedWaveSetBind &bind = resolved_set_binds[i];
+		PersistentSetEntry *entry = bind.entry;
+		if (!entry || entry->evicted || entry->physical.use_closed.load(std::memory_order_acquire)) {
+			cleanup_wave_on_error();
+			return fail(3u, wave_result(ERR_BUSY, 16u));
+		}
 		RenderingDevice::UniformSet *us = rd->uniform_set_owner.get_or_null(entry->rid);
 		if (!us || !us->driver_id || !us->shared_textures_to_update.is_empty() || !us->pending_clear_textures.is_empty()) {
 			cleanup_wave_on_error();
 			return fail(3u, wave_result(ERR_INVALID_DATA, 16u));
 		}
 		fill_persistent_set_meta(entry, us);
-		++entry->pin_count;
-		wave->pinned_set_serials.push_back(entry->serial);
-		attachment->persistent_set_lru_touch(entry);
-		if (has_special) {
-			if (CompiledProductionWave::DynamicSetTemplate *tmpl_ptr = wave->dynamic_set_templates.getptr(item.resource_slot)) {
+		if (!bind.pinned_in_3a) {
+			++entry->pin_count;
+			wave->pinned_set_serials.push_back(entry->serial);
+			attachment->persistent_set_lru_touch(entry);
+		}
+		if (bind.has_special) {
+			if (CompiledProductionWave::DynamicSetTemplate *tmpl_ptr = wave->dynamic_set_templates.getptr(bind.resource_slot)) {
 				tmpl_ptr->default_set_serial = entry->serial;
-				if (compiled_sd_depth_rid != 0ull && compiled_sd_normal_rid != 0ull) {
-					store_cached_normal_rid(*tmpl_ptr, compiled_sd_depth_rid, compiled_sd_normal_rid);
+				if (bind.compiled_sd_depth_rid != 0ull && bind.compiled_sd_normal_rid != 0ull) {
+					store_cached_normal_rid(*tmpl_ptr, bind.compiled_sd_depth_rid, bind.compiled_sd_normal_rid);
 				}
 			}
 		}
 
-		ResolvedSlot &rs = resolved_slots[item.resource_slot];
+		ResolvedSlot &rs = resolved_slots[bind.resource_slot];
 		rs.kind = SlotKind::SET;
 		rs.primary_rid = entry->rid.get_id();
 		rs.backing_serial = entry->serial;
-		rs.unit_slot = item.unit_slot;
-		rs.shader_set = item.shader_set;
+		rs.unit_slot = bind.unit_slot;
+		rs.shader_set = bind.shader_set;
 		rs.uniform_set = us;
 		rs.set_entry = entry;
+	}
+	if (!pending_creates.is_empty()) {
+		production_persistent_sets_evict_lru_locked(*attachment);
 	}
 
 	const uint32_t bank_count = wave->dual_parity ? 2u : 1u;
