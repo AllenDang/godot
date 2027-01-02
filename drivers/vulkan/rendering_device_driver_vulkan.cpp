@@ -12630,6 +12630,20 @@ void RenderingDeviceDriverVulkan::command_bind_push_constants(CommandBufferID p_
 	ERR_FAIL_COND(p_data.size() > 0 && !p_data.ptr());
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
 	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
+	const uint32_t pc_offset = p_dst_first_index * uint32_t(sizeof(uint32_t));
+	const uint32_t pc_size = p_data.size() * uint32_t(sizeof(uint32_t));
+	const bool is_compute_only_pc =
+			!command_buffer->active_render_pass &&
+			!command_buffer->is_secondary &&
+			shader_info->vk_push_constant_stages == VK_SHADER_STAGE_COMPUTE_BIT;
+	if (is_compute_only_pc &&
+			command_buffer->bound_compute_pc_valid &&
+			command_buffer->bound_compute_pc_layout == shader_info->vk_pipeline_layout &&
+			command_buffer->bound_compute_pc_offset == pc_offset &&
+			command_buffer->bound_compute_pc_size == pc_size &&
+			(pc_size == 0u || memcmp(command_buffer->bound_compute_pc_bytes, p_data.ptr(), pc_size) == 0)) {
+		return;
+	}
 	if (unlikely(qualcomm_vk11_barrier_errata) &&
 			!command_buffer->active_render_pass &&
 			!command_buffer->is_secondary &&
@@ -12637,7 +12651,18 @@ void RenderingDeviceDriverVulkan::command_bind_push_constants(CommandBufferID p_
 			(shader_info->vk_push_constant_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) {
 		_emit_qcom_vk11_compute_pc_sync(command_buffer->vk_command_buffer, command_buffer->compute_dispatch_pending, command_buffer->bound_compute_pipeline);
 	}
-	vkCmdPushConstants(command_buffer->vk_command_buffer, shader_info->vk_pipeline_layout, shader_info->vk_push_constant_stages, p_dst_first_index * sizeof(uint32_t), p_data.size() * sizeof(uint32_t), p_data.ptr());
+	vkCmdPushConstants(command_buffer->vk_command_buffer, shader_info->vk_pipeline_layout, shader_info->vk_push_constant_stages, pc_offset, pc_size, p_data.ptr());
+	if (is_compute_only_pc && pc_size <= sizeof(command_buffer->bound_compute_pc_bytes)) {
+		command_buffer->bound_compute_pc_layout = shader_info->vk_pipeline_layout;
+		command_buffer->bound_compute_pc_offset = pc_offset;
+		command_buffer->bound_compute_pc_size = pc_size;
+		if (pc_size > 0u) {
+			memcpy(command_buffer->bound_compute_pc_bytes, p_data.ptr(), pc_size);
+		}
+		command_buffer->bound_compute_pc_valid = true;
+	} else {
+		command_buffer->bound_compute_pc_valid = false;
+	}
 }
 
 // ----- CACHE -----
@@ -13433,6 +13458,7 @@ void RenderingDeviceDriverVulkan::command_begin_render_pass(CommandBufferID p_cm
 
 	command_buffer->active_framebuffer = framebuffer;
 	command_buffer->active_render_pass = render_pass;
+	command_buffer->bound_compute_pc_valid = false;
 
 #if PRINT_NATIVE_COMMANDS
 	print_line(vformat("vkCmdBeginRenderPass Pass 0x%uX Framebuffer 0x%uX", p_render_pass.id, p_framebuffer.id));
@@ -13469,6 +13495,7 @@ void RenderingDeviceDriverVulkan::command_end_render_pass(CommandBufferID p_cmd_
 
 	command_buffer->active_render_pass = nullptr;
 	command_buffer->active_framebuffer = nullptr;
+	command_buffer->bound_compute_pc_valid = false;
 
 #if PRINT_NATIVE_COMMANDS
 	print_line("vkCmdEndRenderPass");
@@ -14638,6 +14665,7 @@ void RenderingDeviceDriverVulkan::command_bind_compute_pipeline(CommandBufferID 
 		return;
 	}
 	command_buffer->bound_compute_pipeline = vk_pipeline;
+	command_buffer->bound_compute_pc_valid = false;
 	vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, vk_pipeline);
 }
 
@@ -14729,6 +14757,7 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 		}
 		command_buffer->bound_compute_layout = vk_layout;
 		command_buffer->bound_compute_pc_hash = new_pc_hash;
+		command_buffer->bound_compute_pc_valid = false;
 		const uint32_t tracked_dsl_count = MIN(new_dsl_count, CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS);
 		command_buffer->bound_compute_dsl_count = tracked_dsl_count;
 		for (uint32_t s = 0; s < tracked_dsl_count; ++s) {

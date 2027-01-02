@@ -4393,16 +4393,6 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 				total_omni_lights += particle_omni_lights;
 			}
 		}
-		// Quantize dynamic particle light counts to a single stable specialized ceiling
-		// (MAX_RDL_CULL) instead of forcing the bloated Forward Mobile ubershader on every
-		// opaque scene mesh. When no paired scene light casts shadows (always true for
-		// particle lights), select SHADER_COUNT_MULTIPLE_NO_SHADOW so RESPV/SPIR-V dead-code-
-		// eliminates the paraboloid/PCF shadow blocks and avoids Adreno/Mali GPR LMEM spill.
-		const uint32_t effective_omni_lights =
-				particle_omni_lights > 0 ? uint32_t(MAX_RDL_CULL) : total_omni_lights;
-		specialization.omni_lights = (effective_omni_lights > 1 && !inst->omni_light_has_shadow)
-				? SceneShaderForwardMobile::SHADER_COUNT_MULTIPLE_NO_SHADOW
-				: SceneShaderForwardMobile::shader_count_for(effective_omni_lights);
 		uint32_t total_spot_lights = MIN(uint32_t(MAX_RDL_CULL), inst->spot_light_count);
 		uint32_t particle_spot_lights = 0;
 		if (elem_info.particle_counts_valid) {
@@ -4414,11 +4404,6 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 				total_spot_lights += particle_spot_lights;
 			}
 		}
-		const uint32_t effective_spot_lights =
-				particle_spot_lights > 0 ? uint32_t(MAX_RDL_CULL) : total_spot_lights;
-		specialization.spot_lights = (effective_spot_lights > 1 && !inst->spot_light_has_shadow)
-				? SceneShaderForwardMobile::SHADER_COUNT_MULTIPLE_NO_SHADOW
-				: SceneShaderForwardMobile::shader_count_for(effective_spot_lights);
 		specialization.area_lights = SceneShaderForwardMobile::shader_count_for(inst->area_light_count);
 		specialization.reflection_probes = SceneShaderForwardMobile::shader_count_for(inst->reflection_probe_count);
 		const bool allow_decals = !(inst->data && inst->data->base_type == RSE::INSTANCE_PARTICLES);
@@ -4430,8 +4415,25 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 				particle_decals = ts->count_intersecting_particle_decals(inst->transformed_aabb, nullptr, 1);
 			}
 		}
-		specialization.decals = allow_decals && ((inst->decals_count > 0) || (particle_decals > 0));
-		uses_dynamic_particle_lighting = color_pass && (particle_omni_lights > 0 || particle_spot_lights > 0 || particle_decals > 0);
+		// Quantize dynamic particle light/decal tuples onto the single prewarmed
+		// ceiling (omni=MULT_NO_SHADOW, spot=MULT_NO_SHADOW, decals=allow_decals)
+		// compiled by warmup_second_draw so staggered VFX lights/decals never trigger
+		// mid-play RenderThread vkCreateGraphicsPipelines storms. Unused slots break
+		// immediately on 0xFF inside scene_forward_mobile.glsl.
+		const bool any_particle_light_or_decal =
+				(particle_omni_lights > 0 || particle_spot_lights > 0 || particle_decals > 0);
+		const uint32_t effective_omni_lights =
+				any_particle_light_or_decal ? uint32_t(MAX_RDL_CULL) : total_omni_lights;
+		specialization.omni_lights = (effective_omni_lights > 1 && !inst->omni_light_has_shadow)
+				? SceneShaderForwardMobile::SHADER_COUNT_MULTIPLE_NO_SHADOW
+				: SceneShaderForwardMobile::shader_count_for(effective_omni_lights);
+		const uint32_t effective_spot_lights =
+				any_particle_light_or_decal ? uint32_t(MAX_RDL_CULL) : total_spot_lights;
+		specialization.spot_lights = (effective_spot_lights > 1 && !inst->spot_light_has_shadow)
+				? SceneShaderForwardMobile::SHADER_COUNT_MULTIPLE_NO_SHADOW
+				: SceneShaderForwardMobile::shader_count_for(effective_spot_lights);
+		specialization.decals = allow_decals && ((inst->decals_count > 0) || any_particle_light_or_decal);
+		uses_dynamic_particle_lighting = color_pass && any_particle_light_or_decal;
 		(void)uses_dynamic_particle_lighting;
 		selected.material_uniform_set = allow_override ? p_override.material_uniform_set : surf->material_uniform_set;
 		selected.shader = allow_override ? p_override.shader : surf->shader;

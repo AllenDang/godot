@@ -40,7 +40,7 @@
 // materials must remain compilable in that group, although the C++ material
 // gate refuses selecting this profile for them. Never #error on material flags.
 
-layout(set = 2, binding = 1, std430) restrict readonly buffer Instance192Previous {
+layout(set = 2, binding = 1, std430) readonly buffer Instance192Previous {
 	vec4 data[];
 }
 instance192_previous;
@@ -172,7 +172,25 @@ Instance192Record instance192_read(uint index, bool previous) {
 		return record;
 	}
 	// Invalid history uses current geometry and never fetches stale previous.
-	previous = previous && instance192_has_history(instance192_flags(index));
+	if (!previous) {
+		uint base = index * 12u;
+		record.model = transpose(mat4(transforms.data[base + 0u], transforms.data[base + 1u], transforms.data[base + 2u], vec4(0.0, 0.0, 0.0, 1.0)));
+#if INSTANCE192_NEEDS_NORMAL
+		record.normal = transpose(mat3(transforms.data[base + 3u].xyz, transforms.data[base + 4u].xyz, transforms.data[base + 5u].xyz));
+#else
+		record.normal = mat3(1.0);
+#endif
+#if INSTANCE192_NEEDS_INVERSE
+		record.inverse_model = transpose(mat4(transforms.data[base + 6u], transforms.data[base + 7u], transforms.data[base + 8u], vec4(0.0, 0.0, 0.0, 1.0)));
+#else
+		record.inverse_model = mat4(1.0);
+#endif
+		record.color = transforms.data[base + 9u];
+		record.custom = transforms.data[base + 10u];
+		record.flags = floatBitsToUint(transforms.data[base + 11u].z);
+		return record;
+	}
+	previous = instance192_has_history(instance192_flags(index));
 	record.model = transpose(mat4(instance192_row(index, 0u, previous), instance192_row(index, 1u, previous), instance192_row(index, 2u, previous), vec4(0.0, 0.0, 0.0, 1.0)));
 #if INSTANCE192_NEEDS_NORMAL
 	record.normal = transpose(mat3(instance192_row(index, 3u, previous).xyz, instance192_row(index, 4u, previous).xyz, instance192_row(index, 5u, previous).xyz));

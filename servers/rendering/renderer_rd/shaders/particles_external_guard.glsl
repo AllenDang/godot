@@ -73,7 +73,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #endif
 
 #ifdef MODE_VALIDATE
-layout(set = 0, binding = 0, std430) restrict buffer CurrentRecords {
+layout(set = 0, binding = 0, std430) coherent restrict buffer CurrentRecords {
 	uint words[];
 }
 current_records;
@@ -116,7 +116,7 @@ layout(set = 0, binding = 11, std430) readonly buffer SourceInstanceGate {
 }
 source_instance_gate;
 #endif
-layout(set = 0, binding = 4, std430) restrict buffer GuardScratch {
+layout(set = 0, binding = 4, std430) coherent restrict buffer GuardScratch {
 	uint words[];
 }
 scratch;
@@ -194,12 +194,6 @@ const uint MULTI_MESH_FLAGS_MASK = 255u;
 const uint MESH_INDEX_SHIFT = 5u;
 const uint MESH_INDEX_MASK = 7u;
 const float ROUNDING_FLOOR = 0.00000095367431640625; // 2^-20
-
-#ifdef MODE_VALIDATE
-shared uint s_soft_reject;
-shared uint s_mesh_first[MAX_MESH_VARIANTS];
-shared uint s_mesh_count[MAX_MESH_VARIANTS];
-#endif
 
 void fault(uint bits, uint ordinal) {
 	atomicOr(scratch.words[8], bits);
@@ -354,9 +348,12 @@ uint validate_record(uint ordinal, bool previous, out uint first_failure) {
 		record_fault |= NUMERIC_FAULT;
 	}
 	if (multi_mesh && !previous && ordinal > 0u) {
-		uint prev_word46 = ((proof.options.w & 1u) != 0u)
-				? atomicOr(current_records.words[(ordinal - 1u) * RECORD_WORDS + 46u], 0u)
-				: current_records.words[(ordinal - 1u) * RECORD_WORDS + 46u];
+		uint prev_word46 = 0u;
+		if ((proof.options.w & 1u) != 0u) {
+			prev_word46 = atomicOr(current_records.words[(ordinal - 1u) * RECORD_WORDS + 46u], 0u);
+		} else {
+			prev_word46 = current_records.words[(ordinal - 1u) * RECORD_WORDS + 46u];
+		}
 		uint prev_ordinal_mesh = (prev_word46 >> MESH_INDEX_SHIFT) & MESH_INDEX_MASK;
 		if (prev_ordinal_mesh > mesh_index) {
 			record_fault |= META_FAULT;
@@ -629,19 +626,6 @@ void main() {
 			scratch.words[10] != 0u) {
 		return;
 	}
-	uint lid = gl_LocalInvocationID.x;
-	// Uniformly initialize workgroup-local atomic accumulators so 64 threads
-	// coalesce into at most 1 global atomic per mesh variant (64x less mobile
-	// L2 atomic contention on Adreno/Mali/Apple).
-	if (lid == 0u) {
-		s_soft_reject = 0u;
-	}
-	if (lid < MAX_MESH_VARIANTS) {
-		s_mesh_first[lid] = 0xffffffffu;
-		s_mesh_count[lid] = 0u;
-	}
-	barrier();
-
 	uint ordinal = params.record_base + lane;
 	// Never fetch uninitialized tails, or a source/meta/header-faulted packet.
 	bool active_lane = lane < params.record_count && ordinal < scratch.words[0];
@@ -715,24 +699,16 @@ void main() {
 				atomicAnd(current_records.words[base + 46u], ~2u);
 			}
 #endif
-			atomicAdd(s_soft_reject, 1u);
+			atomicAdd(scratch.words[13], 1u);
 			bits = 0u;
 		}
 		if (bits != 0u) {
 			fault(bits, first_failure);
 		} else if (proof.options.z != 0u) {
 			uint mesh_index = (flags >> MESH_INDEX_SHIFT) & MESH_INDEX_MASK;
-			atomicMin(s_mesh_first[mesh_index], ordinal);
-			atomicAdd(s_mesh_count[mesh_index], 1u);
+			atomicMin(scratch.words[MESH_FIRST_OFFSET + mesh_index], ordinal);
+			atomicAdd(scratch.words[MESH_COUNT_OFFSET + mesh_index], 1u);
 		}
-	}
-	barrier();
-	if (lid == 0u && s_soft_reject != 0u) {
-		atomicAdd(scratch.words[13], s_soft_reject);
-	}
-	if (lid < MAX_MESH_VARIANTS && s_mesh_count[lid] != 0u) {
-		atomicMin(scratch.words[MESH_FIRST_OFFSET + lid], s_mesh_first[lid]);
-		atomicAdd(scratch.words[MESH_COUNT_OFFSET + lid], s_mesh_count[lid]);
 	}
 #endif
 #ifdef MODE_FINALIZE
