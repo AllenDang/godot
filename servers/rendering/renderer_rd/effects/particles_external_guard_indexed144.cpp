@@ -1325,7 +1325,7 @@ Error ParticlesExternalGuardIndexed144::record(
 	rd->compute_list_bind_uniform_set(p_list, p_init_uniform_set, 0);
 	rd->compute_list_set_push_constant(p_list, &p_plan.initialize, sizeof(PushConstant));
 	rd->compute_list_dispatch(p_list, 1, 1, 1);
-	rd->compute_list_add_barrier(p_list);
+	rd->compute_list_add_intra_pass_barrier(p_list, true);
 
 	for (int i = 0; i < p_plan.validation_chunks.size(); i++) {
 		rd->compute_list_bind_compute_pipeline(p_list, validate_pipe);
@@ -1334,7 +1334,7 @@ Error ParticlesExternalGuardIndexed144::record(
 		rd->compute_list_dispatch(p_list, p_plan.validation_groups_x[i], 1, 1);
 	}
 	if (!p_plan.validation_chunks.is_empty()) {
-		rd->compute_list_add_barrier(p_list);
+		rd->compute_list_add_intra_pass_barrier(p_list, true);
 	}
 
 	rd->compute_list_bind_compute_pipeline(p_list, finalize_pipe);

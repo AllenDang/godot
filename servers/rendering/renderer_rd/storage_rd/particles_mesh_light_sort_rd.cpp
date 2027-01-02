@@ -2379,9 +2379,10 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	p_rd->buffer_update(light_emit_params_ubo, 0, sizeof(emit_params), &emit_params);
 
 	// Single-encoder clear + atomic harvest across all emitters + ONE barrier before parallel omni/spot top-K emit.
-	// Clear (0-byte push constant) precedes harvest (16-byte push constant) so compute_list_add_barrier(cl)
-	// replays a 16-byte push-constant pipeline without DEBUG_ENABLED mismatch; clear writes omni/spot/cluster
-	// output buffers while harvest writes candidate staging, so they are disjoint.
+	// Clear (0-byte push constant) precedes harvest (16-byte push constant), separated from
+	// parallel omni/spot top-K emit by an intra-pass compute memory barrier so Metal/Vulkan keep
+	// a single compute encoder/RDG pass; clear writes omni/spot/cluster output buffers while
+	// harvest writes candidate staging, so they are disjoint.
 	{
 		RD::ComputeListID cl = p_rd->compute_list_begin();
 		p_rd->compute_list_bind_compute_pipeline(cl, light_clear_pipeline);
@@ -2408,7 +2409,7 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 			p_rd->compute_list_set_push_constant(cl, push, sizeof(push));
 			p_rd->compute_list_dispatch(cl, 1u, 1u, 1u);
 		}
-		p_rd->compute_list_add_barrier(cl);
+		p_rd->compute_list_add_intra_pass_barrier(cl, true);
 		last_dispatch_barrier_count = 1u;
 		const uint32_t max_candidates = MIN(total_valid_cap, MAX_STAGED_LIGHT_CANDIDATES);
 		const uint32_t emit_groups = MAX(1u, (max_candidates + 255u) / 256u);
