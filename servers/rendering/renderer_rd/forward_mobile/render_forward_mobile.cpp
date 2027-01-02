@@ -6902,6 +6902,35 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 				? RendererRD::ExternalPacketPass::TRANSPARENT
 				: RendererRD::ExternalPacketPass::OPAQUE;
 		first_error = warm_single_pass(color_version, color_pass, color_fb_format, color_subpass, false);
+		if (!transparent) {
+			// Also warm SHADER_VERSION_COLOR_PASS (1 color attachment, output_mask=1) against
+			// the non-merged opaque framebuffer format (use_post_pass=false, subpass=0) used
+			// when a depth_texture/screen_texture VFX disables merge_transparent_pass mid-run.
+			// Never cross-pair COLOR_FOG_MASK (output_mask=3, 2 attachments) with a 1-attachment
+			// FB or COLOR_PASS with a 2-attachment MobileFog FB.
+			const bool buffers_can_be_storage = _render_buffers_can_be_storage();
+			const bool use_vrs = global_pipeline_data_required.use_vrs;
+			const bool use_hdr = global_pipeline_data_required.use_hdr_render_target;
+			const bool resolve_target = RD::TextureSamples(global_pipeline_data_required.texture_samples) > RD::TEXTURE_SAMPLES_1;
+			const bool supports_packed_hdr = RD::get_singleton()->texture_is_format_supported_for_usage(
+					RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32,
+					RenderSceneBuffersRD::get_color_usage_bits(resolve_target, false, buffers_can_be_storage));
+			const RD::DataFormat buffers_color_format = _select_external_warmup_color_format(use_hdr, supports_packed_hdr, _render_buffers_get_preferred_color_format());
+			const RD::FramebufferFormatID unmerged_fb_format = _get_color_framebuffer_format_for_pipeline(
+					buffers_color_format,
+					buffers_can_be_storage,
+					RD::TextureSamples(global_pipeline_data_required.texture_samples),
+					RD::TextureSamples(global_pipeline_data_required.target_samples),
+					use_vrs,
+					false,
+					use_hdr,
+					1);
+			if (unmerged_fb_format != RD::INVALID_FORMAT_ID &&
+					(color_version != SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS ||
+							unmerged_fb_format != color_fb_format)) {
+				(void)warm_single_pass(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS, color_pass, unmerged_fb_format, 0u, false);
+			}
+		}
 		if (transparent) {
 			// Also warm the non-merged transparent framebuffer format (use_post_pass=false, subpass=0)
 			// used when refraction/screen_texture or depth_texture disables merge_transparent_pass.
